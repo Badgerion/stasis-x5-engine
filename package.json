@@ -1,5 +1,5 @@
 {
-  "name": "hollow-snapshot-experiment",
+  "name": "stasis-engine",
   "version": "0.1.0",
   "description": "Research experiment: JavaScript runtime snapshots via QuickJS in WebAssembly linear memory",
   "scripts": {

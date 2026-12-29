@@ -1,6 +1,8 @@
-# hollow-snapshot-experiment
+# Stasis Engine
 
-Research experiment, not production code. Can a JavaScript runtime be frozen,
+Freeze a running JavaScript runtime. Revive it in another process.
+
+Research-stage engine, not production code yet. Can a JavaScript runtime be frozen,
 serialized, destroyed, and restored in a different process with closures,
 listeners, framework state, and object identity intact?
 
