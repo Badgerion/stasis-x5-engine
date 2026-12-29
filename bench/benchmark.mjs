@@ -1,47 +1,64 @@
-// Measured snapshot economics through the Phase 1 API.
+// Measured snapshot economics: shared base image plus dirty-page tab diffs.
 // Numbers are from this machine at run time. Million-tab figures are
-// projections: measured bytes per tab multiplied out, labeled as such.
+// projections: measured per-tab stored bytes multiplied out, labeled as
+// such. The shared base is stored once, so per-tab storage is the diff.
 import { performance } from 'node:perf_hooks';
-import { createEngine, restoreEngine } from '../src/index.js';
+import { createBaseImage, createEngine, restoreEngine, decodeSnapshot } from '../src/index.js';
 
 const host = { ping: (s) => 'pong:' + s };
 
-async function measure(label, setupCode) {
-  const engine = await createEngine({ host });
-  if (setupCode) engine.eval(setupCode);
-  let t = performance.now();
-  const snap = engine.snapshot();
+function mib(bytes) { return +(bytes / 1048576).toFixed(2); }
+function kib(bytes) { return +(bytes / 1024).toFixed(1); }
+function millionGiB(bytesPerTab) { return +(bytesPerTab * 1_000_000 / 1073741824).toFixed(1); }
+
+let t = performance.now();
+const base = await createBaseImage({ host });
+const baseCreateMs = performance.now() - t;
+
+async function measureTab(label, setupCode) {
+  t = performance.now();
+  const tab = await createEngine({ host, base });
+  const forkMs = performance.now() - t;
+  if (setupCode) tab.eval(setupCode);
+  const dirty = tab.dirtyPages();
+  t = performance.now();
+  const diff = tab.snapshot({ rebase: false });
   const freezeMs = performance.now() - t;
+  const stats = { ...tab.lastFreezeStats };
   t = performance.now();
-  const restored = await restoreEngine(snap, { host });
+  const full = tab.snapshotFull();
+  const fullFreezeMs = performance.now() - t;
+  t = performance.now();
+  const restored = await restoreEngine(diff, { host, base });
   const restoreMs = performance.now() - t;
-  // One interaction, then incremental against the full base.
-  restored.eval('globalThis.__benchClicks = (globalThis.__benchClicks || 0) + 1');
-  t = performance.now();
-  const inc = restored.snapshotIncremental(snap);
-  const incrementalMs = performance.now() - t;
   const check = restored.eval('document.body ? "dom-ok" : "dom-missing"');
-  engine.dispose();
+  tab.dispose();
   restored.dispose();
   return {
     label,
-    snapshotBytes: snap.length,
-    snapshotKiB: +(snap.length / 1024).toFixed(1),
+    forkMs: +forkMs.toFixed(1),
+    dirtyPages: dirty.dirtyCount,
+    totalPages: dirty.totalPages,
+    tabDiffBytes: diff.length,
+    tabDiffKiB: kib(diff.length),
     freezeMs: +freezeMs.toFixed(1),
-    restoreMs: +restoreMs.toFixed(1),
-    incrementalBytes: inc.length,
-    incrementalMs: +incrementalMs.toFixed(1),
-    projectionMillionTabsGiB: +(snap.length * 1_000_000 / 1073741824).toFixed(1),
+    scanMs: stats.scanMs !== undefined ? +stats.scanMs.toFixed(1) : null,
+    fullSnapshotKiB: kib(full.length),
+    fullFreezeMs: +fullFreezeMs.toFixed(1),
+    restoreBasePlusDiffMs: +restoreMs.toFixed(1),
+    projectionMillionTabsGiB: millionGiB(diff.length),
     check,
   };
 }
 
-const small = await measure('small state (guest DOM v1, no app state)', `
-  document.body.innerHTML = '<button id="btn">Go</button>';
+const small = await measureTab('small tab forked from shared base', `
+  document.body.innerHTML = '<button id="btn">Go</button><p>hello</p>';
   globalThis.counter = (() => { let n = 0; return { inc() { return ++n; } }; })();
+  document.getElementById('btn').addEventListener('click', () => counter.inc());
+  document.getElementById('btn').click();
 `);
 
-const fiveMiB = await measure('5 MiB page-like guest state', `
+const fiveMiB = await measureTab('5 MiB page-like guest state tab', `
   globalThis.state = [];
   let seed = 12345;
   const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
@@ -55,9 +72,22 @@ const fiveMiB = await measure('5 MiB page-like guest state', `
   state.length;
 `);
 
+// Rebase behaviour at 5 MiB: default snapshot() leaves the base.
+const rebaseTab = await createEngine({ host, base });
+rebaseTab.eval('globalThis.blob = "x".repeat(1024); globalThis.arr = Array.from({length: 200000}, (_, i) => ({ i, t: "item-" + i + "-" + blob.slice(0, 20) }));');
+const rebased = rebaseTab.snapshot();
+const rebase = {
+  kind: decodeSnapshot(rebased).header.kind,
+  bytes: rebased.length,
+  note: 'default snapshot() past the rebase threshold stores a fresh full image',
+};
+rebaseTab.dispose();
+
 console.log(JSON.stringify({
   node: process.version, arch: process.arch, platform: process.platform,
-  note: 'million-tab figures are projections from measured per-tab bytes, not a million-tab run',
+  note: 'million-tab figures are projections from measured per-tab diff bytes, shared base stored once, not a million-tab run',
+  sharedBase: { bytes: base.length, kiB: kib(base.length), createMs: +baseCreateMs.toFixed(1) },
   results: [small, fiveMiB],
+  rebase,
 }, null, 2));
 process.exit(0);

@@ -40,7 +40,7 @@ test('counter, listener, DOM identity survive 100 snapshot/restore cycles', asyn
 test('snapshot header carries format, host hash, checksums', async () => {
   const engine = await counterEngine();
   const { header } = decodeSnapshot(engine.snapshot());
-  assert.equal(header.formatVersion, 1);
+  assert.equal(header.formatVersion, 2);
   assert.equal(header.kind, 'full');
   assert.equal(header.chainDepth, 0);
   assert.match(header.hostTableHash, /^[0-9a-f]{64}$/);

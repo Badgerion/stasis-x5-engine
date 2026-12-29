@@ -18,16 +18,29 @@ guest heap objects.
 ## Architecture
 
 - **Engine (`src/engine.js`)**: guest runtime lifecycle. `createEngine`,
-  `eval`, `tick`, `snapshot`, `snapshotIncremental`, `restore`, `dispose`.
+  `createBaseImage`, `eval`, `tick`, `snapshot`, `snapshotFull`,
+  `snapshotIncremental`, `compactChain`, `dirtyPages`, `restore`, `dispose`.
 - **Guest bootstrap (`src/guest.js`)**: everything that must live inside
   snapshotable memory. Guest DOM v1 and a guest timer queue driven by an
   injected host clock. The host supplies exactly one primitive here,
   `__stasisNow()`.
-- **Snapshot format v1 (`src/format.js`)**: magic, JSON header, brotli
-  payload. Header carries format version, kind (full or incremental), host
-  table version and hash, memory size, base linkage for incrementals, chain
-  depth, and sha256 checksums. Incremental payload is bytewise XOR against
-  the base image plus brotli, so it compresses to the changed regions.
+- **Snapshot format v2 (`src/format.js`, decodes v1)**: magic, JSON header,
+  brotli payload. Kinds: `full`, `base` (shared bootstrap image),
+  `pagediff` (dirty-page XOR against a base), and v1 `incremental`. Header
+  carries format version, host table version and hash, memory size, base
+  identity and bootstrap version, page size, dirty page count, chain depth,
+  and sha256 checksums.
+- **Shared base image**: the bootstrapped engine, guest DOM included, is
+  frozen once as a base. Tabs fork from it and each tab snapshot is only a
+  dirty-page diff against the base, so the DOM cost is paid once per base,
+  not once per tab. One materialized base image plus page-hash index is
+  cached per distinct base in a process (cap 4) and shared by its tabs.
+- **Dirty-page tracking**: page-hash and memcmp scan at freeze time, 4 KiB
+  pages. WASM linear memory gives the host no write barrier, and guest
+  allocator hooks would miss writes through existing references, so the
+  scan is the honest mechanism: native memcmp per page against the retained
+  base image, hash only dirty pages, XOR and brotli only dirty pages.
+  Freeze stops paying full-memory compression for small tabs.
 - **Host shell (yours)**: network, cookies, files, rendering, capability
   policy. Host functions are not in the snapshot. The guest heap stores
   host-ref ids, so registration order is part of the format: the table is
@@ -42,21 +55,34 @@ guest heap objects.
 ## API
 
 ```js
-import { createEngine, restoreEngine } from 'stasis-x5-engine';
+import { createBaseImage, createEngine, restoreEngine, compactChain } from 'stasis-x5-engine';
 
 const host = { ping: (s) => 'pong:' + s };
-const engine = await createEngine({ host });        // clock injectable too
-engine.eval('document.body.innerHTML = "<button id=b>Go</button>"');
-engine.eval('globalThis.n = 0; document.getElementById("b").addEventListener("click", () => n++)');
-const snap = engine.snapshot();                      // Buffer, format v1
-engine.dispose();
+const base = await createBaseImage({ host });        // store once, share
+const tab = await createEngine({ host, base });      // fork, no bootstrap eval
+tab.eval('document.body.innerHTML = "<button id=b>Go</button>"');
+tab.eval('globalThis.n = 0; document.getElementById("b").addEventListener("click", () => n++)');
+const diff = tab.snapshot();                         // dirty-page diff vs base
+tab.dispose();
 
-const revived = await restoreEngine(snap, { host }); // fresh process works too
-revived.eval('document.getElementById("b").click(); n'); // 1
+const revived = await restoreEngine(diff, { host, base }); // or [base, diff]
+revived.eval('document.getElementById("b").click(); n');   // 1
+revived.snapshot();                                  // still diffs vs base
 
-const inc = revived.snapshotIncremental(snap);       // XOR diff vs base
-const again = await restoreEngine([snap, inc], { host }); // chain, depth limit 16
+const full = revived.snapshotFull();                 // standalone image
+const inc = revived.snapshotIncremental([base, diff]); // chained pagediff
+const compacted = compactChain([base, diff, inc], { host }); // one diff vs base
+tab.dirtyPages();                                    // { dirtyCount, totalPages, against }
 ```
+
+A tab diff that dirties over 25 percent of pages, or whose payload exceeds
+60 percent of the base artifact, rebases instead: `snapshot()` stores a
+fresh full image with `rebasedFrom` in the header and the tab leaves the
+base. Past that point the diff no longer pays. `{ rebase: false }` forces a
+diff, `{ full: true }` forces a full image. A diff restored against the
+wrong base, a base from another bootstrap version, or no base is refused
+with a named error. Engines created without a base snapshot full images,
+as before.
 
 Host functions cross the boundary with primitive arguments and returns
 (string, number, boolean, null, undefined). Object returns cross as JSON.
@@ -89,23 +115,36 @@ due timers. Pending timers and promises survive snapshot and restore.
 
 ## Measured
 
-Phase 1 benchmark, one x86_64 Linux machine, Node v24, `npm run bench`.
-Million-tab figures are projections from measured per-tab bytes, not a
-million-tab run.
+One x86_64 Linux machine, Node v24, `npm run bench` and
+`npm run bench:pagesize`. Million-tab figures are projections from measured
+per-tab stored bytes, not a million-tab run. The shared base is stored once,
+so per-tab storage is the diff.
 
-| State | Snapshot | Freeze | Restore | Incremental | 1M tabs projected |
-|---|---|---|---|---|---|
-| Small (guest DOM v1, no app state) | 250 KiB | about 140 ms | about 150 ms | 1.7 KiB | 239 GiB |
-| 5 MiB page-like guest state | 2.04 MiB | about 350 ms | about 150 ms | 1.8 KiB | 1.94 TiB |
+| State | Stored per tab | Freeze | Restore base+diff | 1M tabs projected |
+|---|---|---|---|---|
+| Shared base image (once) | 249 KiB | about 350 ms create | fork about 280 ms | shared |
+| Small tab forked from base | 10.0 KiB diff, 66 of 4096 pages dirty | 7.8 ms | about 220 ms | 9.5 GiB |
+| 5 MiB page-like guest state | 2.0 MiB forced diff, 2112 pages dirty | 326 ms | about 316 ms | 1.9 TiB, rebases by default |
 
-Guest DOM completeness costs snapshot size: the DOM implementation itself
-lives in the heap, so the small-state snapshot grew from 98.9 KiB (v0) to
-about 250 KiB (v1), while incremental snapshots stayed about 1.7 KiB. The
-structural fix is a shared base image: tabs forked from one base snapshot
-store only their incremental diff, so the DOM cost is paid once per base,
-not once per tab. That plus dirty-page tracking is the economics roadmap.
-Compression over the full 16 MiB linear memory is the freeze tax today.
-Restore itself is instance creation plus memory overwrite.
+Comparison: before shared base, a small tab stored a 250 KiB full snapshot
+(239 GiB per million projected) and freeze paid full-memory brotli at about
+140 to 168 ms. Now the small tab stores a 10.0 KiB diff and freeze is
+7.8 ms, of which the dirty scan is about 3 ms. Restore is still dominated
+by WASM instance creation, not by diff application.
+
+Page size sweep (`bench:pagesize`): with XOR payloads, stored bytes are
+nearly page-size insensitive, small tab 8.7 KiB at 1 KiB pages to 8.9 KiB at
+64 KiB pages, because unchanged bytes inside a dirty page XOR to zero and
+compress away. Page size sets freeze CPU through raw XOR input size:
+103 KiB at 1 KiB pages, 260 KiB at 4 KiB, 768 KiB at 64 KiB for the small
+tab. `PAGE_SIZE` is 4096, near the byte minimum with a quarter of the index
+entries of 1 KiB pages.
+
+Large state honesty: a 5 MiB tab dirties over half of all pages, its forced
+diff is about the size of a full snapshot, and default `snapshot()`
+rebases to a full image. Shared base economics apply to the many small
+tabs, not to tabs carrying megabytes of unique state. Those pay for their
+state either way.
 
 Earlier experiment results (100/100 destroy/restore cycles, Preact state,
 429-byte raw incremental diff, argv and host-order hazards) are in
@@ -115,7 +154,7 @@ Earlier experiment results (100/100 destroy/restore cycles, Preact state,
 
 Restore is code execution. A snapshot can contain authentication tokens,
 personal data, and half-completed forms that never appear in serialized
-HTML. Format v1 carries sha256 checksums, which detect corruption; they do
+HTML. Format v2 carries sha256 checksums, which detect corruption; they do
 not authenticate against an attacker and they do not encrypt. The production
 envelope must be authenticated encryption with per-profile keys, isolation,
 expiry, and real deletion, wrapping this format. Key management is out of
@@ -128,21 +167,23 @@ separate layer and remains required.
 
 ## Status and roadmap
 
-Phase 1 engine core and guest DOM v1 are built and tested: API, format v1,
-incremental chains, guest timers, host table verification, cross-process
-restore, and the DOM surface in the table above. `npm test` runs 19 tests,
-including 100 snapshot/restore cycles, Preact state across restore, and
-per-area DOM tests with restore checks.
+Engine core, guest DOM v1, shared base images, and dirty-page tracking are
+built and tested: API, format v2 with v1 decode, base plus diff restore,
+rebase and compaction, guest timers, host table verification, cross-process
+restore, and the DOM surface in the table above. `npm test` runs 26 tests,
+including 100 snapshot/restore cycles, 100 base+diff cycles, Preact state
+across restore, and per-area DOM tests with restore checks.
 
 Unproven, in order:
 
-1. Dirty-page tracking and shared base images, so freeze stops paying
-   full-memory compression and the DOM cost is shared across tabs.
-2. Real site bundles. QuickJS performance and compatibility on production
+1. Real site bundles. QuickJS performance and compatibility on production
    bundles is untested.
-3. ARM restore. Theory is favorable, wasm32 memory image is little-endian
+2. ARM restore. Theory is favorable, wasm32 memory image is little-endian
    with offset pointers, but no ARM machine has run it. No portability claim
    until tested.
+3. Restore latency. Fork and restore are about 220 to 280 ms, dominated by
+   WASM instance creation. Pooling pre-created instances is the obvious
+   lever, unbuilt.
 4. Layout. Geometry is honest zeros today; a layout engine is its own phase.
 5. Authenticated encryption envelope with key management, expiry, deletion.
 6. Browser integration: snapshot plus journal as checkpoint, replay as
