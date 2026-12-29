@@ -1,8 +1,8 @@
-# Stasis Engine
+# Stasis X5 Engine
 
 Freeze a running JavaScript runtime. Revive it in another process.
 
-Stasis is a portable runtime engine built toward one goal: cheaply serialize
+Stasis X5 is a portable runtime engine built toward one goal: cheaply serialize
 a fully functioning browser runtime, so a million suspended browsers can sit
 in storage consuming no active compute, and only the ones that need to act
 wake up.
@@ -20,7 +20,7 @@ guest heap objects.
 - **Engine (`src/engine.js`)**: guest runtime lifecycle. `createEngine`,
   `eval`, `tick`, `snapshot`, `snapshotIncremental`, `restore`, `dispose`.
 - **Guest bootstrap (`src/guest.js`)**: everything that must live inside
-  snapshotable memory. Guest DOM v0 and a guest timer queue driven by an
+  snapshotable memory. Guest DOM v1 and a guest timer queue driven by an
   injected host clock. The host supplies exactly one primitive here,
   `__stasisNow()`.
 - **Snapshot format v1 (`src/format.js`)**: magic, JSON header, brotli
@@ -34,7 +34,7 @@ guest heap objects.
   sorted by name, internal primitives first, hashed into the header, and
   restore with a different table is refused with a named error rather than
   silently binding ids to the wrong functions.
-- **Browser layer (future)**: a browser built on Stasis keeps perceive and
+- **Browser layer (future)**: a browser built on Stasis X5 keeps perceive and
   act outside, checkpoint becomes snapshot plus interaction journal, and
   selective replay becomes the reconciliation layer for an external world
   that does not freeze. Not built yet.
@@ -42,7 +42,7 @@ guest heap objects.
 ## API
 
 ```js
-import { createEngine, restoreEngine } from 'stasis-engine';
+import { createEngine, restoreEngine } from 'stasis-x5-engine';
 
 const host = { ping: (s) => 'pong:' + s };
 const engine = await createEngine({ host });        // clock injectable too
@@ -62,21 +62,26 @@ Host functions cross the boundary with primitive arguments and returns
 (string, number, boolean, null, undefined). Object returns cross as JSON.
 Guest errors throw with the guest error name and message.
 
-## Guest DOM v0
+## Guest DOM v1
 
-Inside snapshotable memory: document, element and text nodes,
-`createElement`, `appendChild`/`insertBefore`/`removeChild`, `textContent`,
-attributes, `id`, `className`, `classList`, `addEventListener` with bubbling
-and `stopPropagation`, `click()`, `getElementById`, `querySelector(All)` for
-tag, `#id`, `.class`, compounds, descendant combinator and comma groups, and
-`innerHTML` get/set with a minimal parser (elements, quoted, unquoted and
-boolean attributes, text, comments skipped, void tags, self-closing, five
-common entities).
+Everything below lives inside snapshotable memory and survives freeze and
+revive: form state, custom element state, shadow trees, storage, cookies.
 
-Honest subset: no child/sibling/attribute selectors, no layout or computed
-style, no raw-text script/style parsing, no optional end-tag inference, no
-form semantics, no shadow DOM, no custom elements yet. Preact with hooks
-runs on it and its state survives restore, tested.
+| Area | Status |
+|---|---|
+| HTML parser | Raw-text script/style, RCDATA textarea/title, void elements, optional end-tag inference (p, li, dt/dd, tr, td/th, option, optgroup, table sections, head/body), implied tbody, named and numeric entities, comments as nodes, doctype skipped, duplicate attributes first-wins, misnested end tags pop to match. No adoption-agency reconstruction, foreign content parses as generic elements. |
+| Selectors | Tag, universal, id, class, attribute (all operators, i flag), descendant, child, adjacent and general sibling combinators, comma groups, :first/last/nth-child, of-type variants, :only-child, :empty, :root, :checked, :disabled, :enabled, :required, :not, :is, :where, :has basics, matches, closest. |
+| Forms | Input value/checked/disabled with dirty tracking, radio groups, select/option selected and selectedIndex, textarea, form.elements, submit and reset events, requestSubmit, constraint validation (required, email, url, number range, pattern, length, custom validity), FormData construction from form. No navigation on submit: submission is recorded, the host shell decides what it means. |
+| Custom elements | customElements.define/get/whenDefined/upgrade, constructor on parse and createElement, connected/disconnected/attributeChanged callbacks, observedAttributes. Late define upgrades prototype and fires callbacks; the constructor is not re-run on late upgrade. |
+| Shadow DOM | attachShadow open and closed, query isolation, slot assignedNodes/assignedElements with flatten, event retargeting, composed vs non-composed propagation. Shadow trees are not cloned by cloneNode. |
+| Events | Capture, target, and bubble phases, once, passive flag, stopPropagation, stopImmediatePropagation, preventDefault, Event and CustomEvent with detail, composedPath, focus/blur/focusin/focusout with activeElement, click activation behaviour for checkbox, radio, submit, and reset. |
+| DOM APIs | cloneNode deep, insertAdjacentHTML/Element/Text, outerHTML, dataset, inline style with cssText and setProperty, append/prepend/before/after/replaceWith/remove, getElementsByTagName/ClassName. |
+| Computed style | Inline style plus a simple stylesheet cascade subset (specificity and order, simple selectors). No layout: geometry APIs return honest zeros, not fabricated boxes. |
+| MutationObserver | childList, attributes with filter and old value, characterData, subtree, microtask delivery, takeRecords, disconnect. Pending records and observers are guest heap state and survive restore. |
+| TreeWalker / NodeIterator | whatToShow bitmask, filter function or object, accept/reject/skip, next/previous, parent, child, sibling navigation. |
+| Range / Selection | setStart/setEnd/selectNode/selectNodeContents/collapse, commonAncestorContainer, toString, clone/extract/delete contents for whole-child ranges and single text slices. Cross-parent partial extraction throws as a documented gap. |
+| Document | readyState lifecycle through open/write/close with DOMContentLoaded then load on a guest timer, title, forms/images/links/scripts collections, cookie jar with expiry and max-age, localStorage and sessionStorage guest-side. |
+| Platform basics | URL and URLSearchParams subset, navigator, location and history stubs, matchMedia stub, requestAnimationFrame on the guest timer queue, queueMicrotask, btoa/atob. |
 
 Timers: `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` on a
 guest queue. The host injects the clock and calls `engine.tick()` to fire
@@ -90,12 +95,17 @@ million-tab run.
 
 | State | Snapshot | Freeze | Restore | Incremental | 1M tabs projected |
 |---|---|---|---|---|---|
-| Small (guest DOM, no app state) | 98.9 KiB | about 120 ms | about 140 ms | 1.7 KiB | 94 GiB |
-| 5 MiB page-like guest state | 1.93 MiB | about 335 ms | about 130 ms | 1.9 KiB | 1.84 TiB |
+| Small (guest DOM v1, no app state) | 250 KiB | about 140 ms | about 150 ms | 1.7 KiB | 239 GiB |
+| 5 MiB page-like guest state | 2.04 MiB | about 350 ms | about 150 ms | 1.8 KiB | 1.94 TiB |
 
-Compression over the full 16 MiB linear memory is the current tax, in both
-freeze and incremental paths. Dirty-page tracking is the fix and is on the
-roadmap. Restore itself is instance creation plus memory overwrite.
+Guest DOM completeness costs snapshot size: the DOM implementation itself
+lives in the heap, so the small-state snapshot grew from 98.9 KiB (v0) to
+about 250 KiB (v1), while incremental snapshots stayed about 1.7 KiB. The
+structural fix is a shared base image: tabs forked from one base snapshot
+store only their incremental diff, so the DOM cost is paid once per base,
+not once per tab. That plus dirty-page tracking is the economics roadmap.
+Compression over the full 16 MiB linear memory is the freeze tax today.
+Restore itself is instance creation plus memory overwrite.
 
 Earlier experiment results (100/100 destroy/restore cycles, Preact state,
 429-byte raw incremental diff, argv and host-order hazards) are in
@@ -118,22 +128,22 @@ separate layer and remains required.
 
 ## Status and roadmap
 
-Phase 1 engine core is built and tested: API, format v1, incremental chains,
-guest DOM v0, guest timers, host table verification, cross-process restore.
-`npm test` runs the suite, including 100 snapshot/restore cycles and Preact
-state across restore.
+Phase 1 engine core and guest DOM v1 are built and tested: API, format v1,
+incremental chains, guest timers, host table verification, cross-process
+restore, and the DOM surface in the table above. `npm test` runs 19 tests,
+including 100 snapshot/restore cycles, Preact state across restore, and
+per-area DOM tests with restore checks.
 
 Unproven, in order:
 
-1. ARM restore. Theory is favorable, wasm32 memory image is little-endian
-   with offset pointers, but no ARM machine has run it. No portability claim
-   until tested.
+1. Dirty-page tracking and shared base images, so freeze stops paying
+   full-memory compression and the DOM cost is shared across tabs.
 2. Real site bundles. QuickJS performance and compatibility on production
    bundles is untested.
-3. Guest DOM completeness. Layout, forms, shadow DOM, custom elements,
-   richer selectors and parsing.
-4. Dirty-page tracking, so freeze and incremental stop paying full-memory
-   compression.
+3. ARM restore. Theory is favorable, wasm32 memory image is little-endian
+   with offset pointers, but no ARM machine has run it. No portability claim
+   until tested.
+4. Layout. Geometry is honest zeros today; a layout engine is its own phase.
 5. Authenticated encryption envelope with key management, expiry, deletion.
 6. Browser integration: snapshot plus journal as checkpoint, replay as
    reconciliation.

@@ -1,6 +1,10 @@
 // Guest-side bootstrap source. Everything defined here lives inside the
 // snapshotable QuickJS heap, so a snapshot captures DOM, listeners, timers,
-// and application state together. The host only supplies __stasisNow().
+// storage, and application state together. The host only supplies
+// __stasisNow(). Guest DOM v1: parser with raw-text and optional end tags,
+// full selector basics, forms, custom elements, shadow DOM, mutation
+// observation, tree walking, ranges. No layout: geometry is not computed,
+// getComputedStyle is inline style plus a simple stylesheet cascade subset.
 export const GUEST_BOOTSTRAP = String.raw`
 'use strict';
 // ---- Timers: guest queue, host clock ----
@@ -29,132 +33,551 @@ globalThis.__stasisRunTimers = function () {
   }
   return fired;
 };
+if (typeof globalThis.queueMicrotask !== 'function') {
+  globalThis.queueMicrotask = function (fn) { Promise.resolve().then(fn); };
+}
+globalThis.requestAnimationFrame = function (fn) {
+  return __stasisSchedule(function () { fn(__stasisNow()); }, 16, false, []);
+};
+globalThis.cancelAnimationFrame = globalThis.clearTimeout;
+if (typeof globalThis.console === 'undefined') {
+  globalThis.console = { log: function () {}, warn: function () {}, error: function () {}, info: function () {}, debug: function () {} };
+}
 
-// ---- Guest DOM v0 ----
-const VOID_TAGS = { AREA:1, BASE:1, BR:1, COL:1, EMBED:1, HR:1, IMG:1, INPUT:1, LINK:1, META:1, SOURCE:1, TRACK:1, WBR:1 };
+// ---- Small platform basics real bundles expect ----
+globalThis.btoa = globalThis.btoa || function (s) {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let out = '';
+  const str = String(s);
+  for (let i = 0; i < str.length; i += 3) {
+    const a = str.charCodeAt(i), b = i + 1 < str.length ? str.charCodeAt(i + 1) : 0, c = i + 2 < str.length ? str.charCodeAt(i + 2) : 0;
+    out += chars[a >> 2] + chars[((a & 3) << 4) | (b >> 4)] + (i + 1 < str.length ? chars[((b & 15) << 2) | (c >> 6)] : '=') + (i + 2 < str.length ? chars[c & 63] : '=');
+  }
+  return out;
+};
+globalThis.atob = globalThis.atob || function (s) {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const clean = String(s).replace(/[^A-Za-z0-9+/]/g, '');
+  let out = '';
+  for (let i = 0; i < clean.length; i += 4) {
+    const a = chars.indexOf(clean[i]), b = chars.indexOf(clean[i + 1]), c = chars.indexOf(clean[i + 2]), d = chars.indexOf(clean[i + 3]);
+    out += String.fromCharCode((a << 2) | (b >> 4));
+    if (c >= 0) out += String.fromCharCode(((b & 15) << 4) | (c >> 2));
+    if (d >= 0) out += String.fromCharCode(((c & 3) << 6) | d);
+  }
+  return out;
+};
+class StasisURLSearchParams {
+  constructor(init) {
+    this._pairs = [];
+    if (typeof init === 'string') {
+      const q = init.replace(/^\?/, '');
+      if (q) for (const part of q.split('&')) {
+        const eq = part.indexOf('=');
+        const k = eq < 0 ? part : part.slice(0, eq);
+        const v = eq < 0 ? '' : part.slice(eq + 1);
+        this._pairs.push([decodeURIComponent(k.replace(/\+/g, ' ')), decodeURIComponent(v.replace(/\+/g, ' '))]);
+      }
+    } else if (init && typeof init === 'object') {
+      for (const k of Object.keys(init)) this._pairs.push([k, String(init[k])]);
+    }
+  }
+  get(name) { const p = this._pairs.find(x => x[0] === name); return p ? p[1] : null; }
+  getAll(name) { return this._pairs.filter(x => x[0] === name).map(x => x[1]); }
+  has(name) { return this._pairs.some(x => x[0] === name); }
+  set(name, value) { this.delete(name); this._pairs.push([String(name), String(value)]); }
+  append(name, value) { this._pairs.push([String(name), String(value)]); }
+  delete(name) { this._pairs = this._pairs.filter(x => x[0] !== name); }
+  toString() { return this._pairs.map(p => encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1])).join('&'); }
+  entries() { return this._pairs.slice()[Symbol.iterator](); }
+  keys() { return this._pairs.map(p => p[0])[Symbol.iterator](); }
+  values() { return this._pairs.map(p => p[1])[Symbol.iterator](); }
+  forEach(fn) { for (const p of this._pairs) fn(p[1], p[0], this); }
+}
+class StasisURL {
+  constructor(url, base) {
+    let href = String(url);
+    if (base && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href)) {
+      const b = new StasisURL(base);
+      if (href.startsWith('//')) href = b.protocol + href;
+      else if (href.startsWith('/')) href = b.origin + href;
+      else if (href.startsWith('?') || href.startsWith('#')) href = b.origin + b.pathname + href;
+      else href = b.origin + b.pathname.replace(/[^/]*$/, '') + href;
+    }
+    const m = href.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)(\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?$/);
+    if (!m) throw new TypeError('Invalid URL: ' + href);
+    this.protocol = m[1].toLowerCase();
+    this.host = m[3] || '';
+    const colon = this.host.lastIndexOf(':');
+    this.hostname = colon > 0 ? this.host.slice(0, colon) : this.host;
+    this.port = colon > 0 ? this.host.slice(colon + 1) : '';
+    this.pathname = m[4] || (this.host ? '/' : '');
+    this.search = m[5] || '';
+    this.hash = m[6] || '';
+    this.origin = this.host ? this.protocol + '//' + this.host : 'null';
+    this.searchParams = new StasisURLSearchParams(this.search);
+  }
+  get href() {
+    const q = this.searchParams.toString();
+    return this.protocol + (this.host ? '//' + this.host : '') + this.pathname + (q ? '?' + q : '') + this.hash;
+  }
+  set href(v) { const u = new StasisURL(v); Object.assign(this, u); }
+  toString() { return this.href; }
+}
+globalThis.URL = StasisURL;
+globalThis.URLSearchParams = StasisURLSearchParams;
+globalThis.navigator = { userAgent: 'StasisEngine/0.3 (QuickJS; guest DOM)', language: 'en', languages: ['en'], platform: 'stasis', onLine: true };
+globalThis.location = { href: 'about:blank', protocol: 'about:', host: '', hostname: '', pathname: 'blank', search: '', hash: '', origin: 'null',
+  assign: function () {}, replace: function () {}, reload: function () {}, toString: function () { return this.href; } };
+globalThis.history = { length: 1, state: null,
+  pushState: function (state, title, url) { this.state = state; if (url) globalThis.location.href = String(url); },
+  replaceState: function (state, title, url) { this.state = state; if (url) globalThis.location.href = String(url); },
+  back: function () {}, forward: function () {}, go: function () {} };
+globalThis.matchMedia = function (query) {
+  return { matches: false, media: String(query), addEventListener: function () {}, removeEventListener: function () {}, addListener: function () {}, removeListener: function () {} };
+};
+
+// ---- Entities ----
+const NAMED_ENTITIES = { amp:'&', lt:'<', gt:'>', quot:'"', apos:"'", nbsp:' ', copy:'©', reg:'®', trade:'™',
+  hellip:'…', mdash:'—', ndash:'–', lsquo:'‘', rsquo:'’', ldquo:'“', rdquo:'”', laquo:'«', raquo:'»',
+  deg:'°', plusmn:'±', times:'×', divide:'÷', frac12:'½', frac14:'¼', frac34:'¾', sup1:'¹', sup2:'²', sup3:'³',
+  micro:'µ', para:'¶', middot:'·', bull:'•', dagger:'†', permil:'‰', euro:'€', pound:'£', yen:'¥', cent:'¢',
+  curren:'¤', brvbar:'¦', sect:'§', uml:'¨', ordf:'ª', ordm:'º', iexcl:'¡', iquest:'¿', szlig:'ß',
+  agrave:'à', aacute:'á', acirc:'â', atilde:'ã', auml:'ä', aring:'å', aelig:'æ', ccedil:'ç', egrave:'è',
+  eacute:'é', ecirc:'ê', euml:'ë', igrave:'ì', iacute:'í', icirc:'î', iuml:'ï', ntilde:'ñ', ograve:'ò',
+  oacute:'ó', ocirc:'ô', otilde:'õ', ouml:'ö', oslash:'ø', ugrave:'ù', uacute:'ú', ucirc:'û', uuml:'ü',
+  yacute:'ý', yuml:'ÿ', Agrave:'À', Aacute:'Á', Acirc:'Â', Atilde:'Ã', Auml:'Ä', Aring:'Å', AElig:'Æ',
+  Ccedil:'Ç', Egrave:'È', Eacute:'É', Ecirc:'Ê', Euml:'Ë', Ntilde:'Ñ', Ouml:'Ö', Uuml:'Ü',
+  alpha:'α', beta:'β', gamma:'γ', delta:'δ', epsilon:'ε', lambda:'λ', mu:'μ', pi:'π', sigma:'σ', omega:'ω',
+  Alpha:'Α', Beta:'Β', Gamma:'Γ', Delta:'Δ', Lambda:'Λ', Pi:'Π', Sigma:'Σ', Omega:'Ω',
+  infin:'∞', ne:'≠', le:'≤', ge:'≥', minus:'−', lowast:'∗', radic:'√', prop:'∝', part:'∂', int:'∫',
+  asymp:'≈', equiv:'≡', sum:'∑', prod:'∏',larr:'←', uarr:'↑', rarr:'→', darr:'↓', harr:'↔',
+  spades:'♠', clubs:'♣', hearts:'♥', diams:'♦', check:'✓', cross:'✗', star:'★' };
+function decodeEntities(s) {
+  return String(s).replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]+);/g, function (whole, body) {
+    if (body[0] === '#') {
+      const code = body[1] === 'x' || body[1] === 'X' ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+      if (!isFinite(code) || code <= 0) return whole;
+      try { return String.fromCodePoint(code); } catch (e) { return whole; }
+    }
+    return body in NAMED_ENTITIES ? NAMED_ENTITIES[body] : whole;
+  });
+}
 function escapeText(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
 function escapeAttr(s) { return escapeText(s).replace(/"/g, '&quot;'); }
-function decodeEntities(s) {
-  return String(s).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+
+// ---- Events ----
+class StasisEvent {
+  constructor(type, options) {
+    options = options || {};
+    this.type = String(type);
+    this.bubbles = !!options.bubbles;
+    this.cancelable = !!options.cancelable;
+    this.composed = !!options.composed;
+    this.defaultPrevented = false;
+    this.target = null;
+    this.currentTarget = null;
+    this.eventPhase = 0;
+    this.timeStamp = __stasisNow();
+    this._stop = false;
+    this._stopImmediate = false;
+    this._path = [];
+    this.isTrusted = false;
+  }
+  preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
+  stopPropagation() { this._stop = true; }
+  stopImmediatePropagation() { this._stop = true; this._stopImmediate = true; }
+  composedPath() { return this._path.slice(); }
+}
+StasisEvent.NONE = 0; StasisEvent.CAPTURING_PHASE = 1; StasisEvent.AT_TARGET = 2; StasisEvent.BUBBLING_PHASE = 3;
+class StasisCustomEvent extends StasisEvent {
+  constructor(type, options) { super(type, options); this.detail = options && 'detail' in options ? options.detail : null; }
+}
+function normalizeListenerOptions(options) {
+  if (typeof options === 'boolean') return { capture: options, once: false, passive: false };
+  options = options || {};
+  return { capture: !!options.capture, once: !!options.once, passive: !!options.passive };
+}
+function rootOf(node) {
+  let n = node;
+  while (n && n.parentNode) n = n.parentNode;
+  return n;
+}
+function retargetTarget(originalTarget, currentTarget) {
+  let target = originalTarget;
+  let root = rootOf(target);
+  while (root && root.nodeType === 11 && root.host) {
+    // If currentTarget lives inside this shadow tree, no retargeting.
+    let n = currentTarget;
+    let inside = false;
+    while (n) { if (n === root) { inside = true; break; } n = n.parentNode; }
+    if (inside) break;
+    target = root.host;
+    root = rootOf(target);
+  }
+  return target;
+}
+function dispatchEventImpl(targetNode, event) {
+  if (typeof event === 'string') event = new StasisEvent(event, { bubbles: true, cancelable: true, composed: true });
+  if (!event || !event.type) throw new TypeError('dispatchEvent requires an event with a type');
+  const originalTarget = targetNode;
+  const path = [];
+  let node = targetNode;
+  while (node) {
+    path.push(node);
+    if (node.parentNode) node = node.parentNode;
+    else if (node.nodeType === 11 && node.host && event.composed) node = node.host;
+    else if (node.nodeType === 9) node = globalThis;
+    else node = null;
+  }
+  event._path = path;
+  event._stop = false;
+  event._stopImmediate = false;
+  const invoke = function (current, phase) {
+    event.currentTarget = current;
+    event.eventPhase = phase;
+    event.target = retargetTarget(originalTarget, current === globalThis ? null : current);
+    const list = ((current._listeners || {})[event.type] || []).slice();
+    for (const entry of list) {
+      if (event._stopImmediate) break;
+      if (phase === 1 && !entry.capture) continue;
+      if (phase === 3 && entry.capture) continue;
+      if (entry.once) removeListenerImpl(current, event.type, entry.fn, entry.capture);
+      entry.fn.call(current, event);
+    }
+  };
+  // Capture: outermost down to but excluding target.
+  for (let i = path.length - 1; i >= 1 && !event._stop; i--) invoke(path[i], 1);
+  if (!event._stop) invoke(path[0], 2);
+  if (event.bubbles && !event._stop) {
+    for (let i = 1; i < path.length && !event._stop; i++) invoke(path[i], 3);
+  }
+  event.currentTarget = null;
+  event.eventPhase = 0;
+  event.target = originalTarget;
+  return !event.defaultPrevented;
+}
+function addListenerImpl(node, type, fn, options) {
+  if (typeof fn !== 'function') return;
+  const opts = normalizeListenerOptions(options);
+  node._listeners = node._listeners || {};
+  const list = node._listeners[type] = node._listeners[type] || [];
+  if (!list.some(e => e.fn === fn && e.capture === opts.capture)) {
+    list.push({ fn, capture: opts.capture, once: opts.once, passive: opts.passive });
+  }
+}
+function removeListenerImpl(node, type, fn, options) {
+  const opts = normalizeListenerOptions(options);
+  const list = (node._listeners || {})[type] || [];
+  const i = list.findIndex(e => e.fn === fn && e.capture === opts.capture);
+  if (i >= 0) list.splice(i, 1);
+}
+globalThis._listeners = {};
+globalThis.addEventListener = function (type, fn, options) { addListenerImpl(globalThis, type, fn, options); };
+globalThis.removeEventListener = function (type, fn, options) { removeListenerImpl(globalThis, type, fn, options); };
+globalThis.dispatchEvent = function (event) { return dispatchEventImpl(globalThis, event); };
+// ---- Mutation observation ----
+const __stasisObservers = [];
+let __stasisSuppressMutations = 0;
+function queueMutation(record) {
+  if (__stasisSuppressMutations > 0) return;
+  for (const observer of __stasisObservers.slice()) {
+    for (const entry of observer._targets) {
+      const opts = entry.options;
+      let relevant = false;
+      if (record.type === 'childList' && opts.childList) relevant = true;
+      if (record.type === 'attributes' && opts.attributes) {
+        relevant = !opts.attributeFilter || opts.attributeFilter.includes(record.attributeName);
+      }
+      if (record.type === 'characterData' && opts.characterData) relevant = true;
+      if (!relevant) continue;
+      if (record.target !== entry.target) {
+        if (!opts.subtree) continue;
+        let n = record.target.parentNode;
+        let inside = false;
+        while (n) { if (n === entry.target) { inside = true; break; } n = n.parentNode; }
+        if (!inside) continue;
+      }
+      const copy = Object.assign({}, record);
+      if (record.type === 'attributes' && !opts.attributeOldValue) copy.oldValue = null;
+      if (record.type === 'characterData' && !opts.characterDataOldValue) copy.oldValue = null;
+      observer._queue.push(copy);
+      if (!observer._scheduled) {
+        observer._scheduled = true;
+        queueMicrotask(function () {
+          observer._scheduled = false;
+          const records = observer._queue;
+          observer._queue = [];
+          if (records.length) observer._callback(records, observer);
+        });
+      }
+      break;
+    }
+  }
+}
+class StasisMutationObserver {
+  constructor(callback) { this._callback = callback; this._targets = []; this._queue = []; this._scheduled = false; }
+  observe(target, options) {
+    options = options || {};
+    if (!options.childList && !options.attributes && !options.characterData) {
+      throw new TypeError('MutationObserver.observe requires childList, attributes, or characterData');
+    }
+    this._targets = this._targets.filter(t => t.target !== target);
+    this._targets.push({ target, options });
+    if (!__stasisObservers.includes(this)) __stasisObservers.push(this);
+  }
+  disconnect() {
+    this._targets = [];
+    this._queue = [];
+    const i = __stasisObservers.indexOf(this);
+    if (i >= 0) __stasisObservers.splice(i, 1);
+  }
+  takeRecords() { const r = this._queue; this._queue = []; return r; }
+}
+
+// ---- Nodes ----
+const VOID_TAGS = { AREA:1, BASE:1, BR:1, COL:1, EMBED:1, HR:1, IMG:1, INPUT:1, LINK:1, META:1, SOURCE:1, TRACK:1, WBR:1 };
+const RAW_TEXT_TAGS = { SCRIPT:1, STYLE:1 };
+const RCDATA_TAGS = { TEXTAREA:1, TITLE:1 };
+function isConnectedNode(node) {
+  let n = node;
+  while (n) {
+    if (n.nodeType === 9) return true;
+    if (n.parentNode) n = n.parentNode;
+    else if (n.nodeType === 11 && n.host) n = n.host;
+    else return false;
+  }
+  return false;
+}
+function fireConnected(node) {
+  if (node.nodeType === 1 && node._isCustom && !node._connectedFired) {
+    node._connectedFired = true;
+    if (typeof node.connectedCallback === 'function') node.connectedCallback();
+  }
+  for (const child of node.childNodes.slice()) fireConnected(child);
+  if (node._shadowRoot) for (const child of node._shadowRoot.childNodes.slice()) fireConnected(child);
+}
+function fireDisconnected(node) {
+  if (node.nodeType === 1 && node._isCustom && node._connectedFired) {
+    node._connectedFired = false;
+    if (typeof node.disconnectedCallback === 'function') node.disconnectedCallback();
+  }
+  for (const child of node.childNodes.slice()) fireDisconnected(child);
+  if (node._shadowRoot) for (const child of node._shadowRoot.childNodes.slice()) fireDisconnected(child);
+}
+function setOwnerDocumentDeep(node, doc) {
+  if (node.nodeType === 1 || node.nodeType === 11) node.ownerDocument = doc;
+  for (const child of node.childNodes) setOwnerDocumentDeep(child, doc);
+  if (node._shadowRoot) setOwnerDocumentDeep(node._shadowRoot, doc);
 }
 class StasisNode {
-  constructor(nodeType) { this.nodeType = nodeType; this.parentNode = null; this.childNodes = []; this._listeners = {}; }
+  constructor(nodeType) {
+    this.nodeType = nodeType;
+    this.parentNode = null;
+    this.childNodes = [];
+    this._listeners = {};
+    this.ownerDocument = null;
+  }
   get firstChild() { return this.childNodes[0] || null; }
   get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
-  get nextSibling() { if (!this.parentNode) return null; const i = this.parentNode.childNodes.indexOf(this); return this.parentNode.childNodes[i + 1] || null; }
-  get previousSibling() { if (!this.parentNode) return null; const i = this.parentNode.childNodes.indexOf(this); return this.parentNode.childNodes[i - 1] || null; }
-  appendChild(child) {
-    if (child.parentNode) child.parentNode.removeChild(child);
-    child.parentNode = this; this.childNodes.push(child); return child;
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.childNodes.indexOf(this);
+    return this.parentNode.childNodes[i + 1] || null;
   }
+  get previousSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.childNodes.indexOf(this);
+    return this.parentNode.childNodes[i - 1] || null;
+  }
+  get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null; }
+  get children() { return this.childNodes.filter(c => c.nodeType === 1); }
+  get childElementCount() { return this.children.length; }
+  get firstElementChild() { return this.children[0] || null; }
+  get lastElementChild() { const c = this.children; return c[c.length - 1] || null; }
+  get nextElementSibling() {
+    let n = this.nextSibling;
+    while (n && n.nodeType !== 1) n = n.nextSibling;
+    return n;
+  }
+  get previousElementSibling() {
+    let n = this.previousSibling;
+    while (n && n.nodeType !== 1) n = n.previousSibling;
+    return n;
+  }
+  get isConnected() { return isConnectedNode(this); }
+  getRootNode() { return rootOf(this); }
+  hasChildNodes() { return this.childNodes.length > 0; }
+  contains(other) {
+    let n = other;
+    while (n) { if (n === this) return true; n = n.parentNode; }
+    return false;
+  }
+  appendChild(child) { return this.insertBefore(child, null); }
   insertBefore(child, ref) {
+    if (child === this) throw new Error('HierarchyRequestError: cannot insert a node into itself');
+    if (child.nodeType === 11 && !child.host) {
+      // DocumentFragment insertion moves its children.
+      const moved = child.childNodes.slice();
+      for (const c of moved) this.insertBefore(c, ref);
+      return child;
+    }
+    const wasConnected = isConnectedNode(child);
     if (child.parentNode) child.parentNode.removeChild(child);
     child.parentNode = this;
     const i = ref ? this.childNodes.indexOf(ref) : -1;
     if (i < 0) this.childNodes.push(child); else this.childNodes.splice(i, 0, child);
+    if (this.ownerDocument) setOwnerDocumentDeep(child, this.ownerDocument);
+    else if (this.nodeType === 9) setOwnerDocumentDeep(child, this);
+    queueMutation({ type: 'childList', target: this, addedNodes: [child], removedNodes: [], previousSibling: child.previousSibling, nextSibling: child.nextSibling, attributeName: null, oldValue: null });
+    if (!wasConnected && isConnectedNode(child)) fireConnected(child);
     return child;
   }
   removeChild(child) {
     const i = this.childNodes.indexOf(child);
     if (i < 0) throw new Error('NotFoundError: node is not a child');
-    this.childNodes.splice(i, 1); child.parentNode = null; return child;
+    const prev = child.previousSibling, next = child.nextSibling;
+    const wasConnected = isConnectedNode(child);
+    this.childNodes.splice(i, 1);
+    child.parentNode = null;
+    queueMutation({ type: 'childList', target: this, addedNodes: [], removedNodes: [child], previousSibling: prev, nextSibling: next, attributeName: null, oldValue: null });
+    if (wasConnected) fireDisconnected(child);
+    return child;
   }
-  replaceChild(next, old) { this.insertBefore(next, old); this.removeChild(old); return old; }
-  addEventListener(type, fn) { (this._listeners[type] = this._listeners[type] || []).push(fn); }
-  removeEventListener(type, fn) { const l = this._listeners[type] || []; const i = l.indexOf(fn); if (i >= 0) l.splice(i, 1); }
-  dispatchEvent(event) {
-    if (typeof event === 'string') event = { type: event };
-    if (!event.target) event.target = this;
-    event.currentTarget = this;
-    if (event.bubbles === undefined) event.bubbles = true;
-    let stopped = false;
-    event.stopPropagation = function () { stopped = true; };
-    event.preventDefault = event.preventDefault || function () { event.defaultPrevented = true; };
-    let node = this;
-    while (node) {
-      event.currentTarget = node;
-      const list = (node._listeners[event.type] || []).slice();
-      for (const fn of list) fn.call(node, event);
-      if (stopped || !event.bubbles) break;
-      node = node.parentNode;
-    }
-    return !event.defaultPrevented;
+  replaceChild(next, old) {
+    this.insertBefore(next, old);
+    this.removeChild(old);
+    return old;
   }
-  get textContent() { return this.childNodes.map(c => c.textContent).join(''); }
+  append() {
+    for (const item of arguments) this.appendChild(typeof item === 'string' ? new StasisText(item) : item);
+  }
+  prepend() {
+    const ref = this.firstChild;
+    for (const item of arguments) this.insertBefore(typeof item === 'string' ? new StasisText(item) : item, ref);
+  }
+  remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+  before() {
+    if (!this.parentNode) return;
+    for (const item of arguments) this.parentNode.insertBefore(typeof item === 'string' ? new StasisText(item) : item, this);
+  }
+  after() {
+    if (!this.parentNode) return;
+    const ref = this.nextSibling;
+    for (const item of arguments) this.parentNode.insertBefore(typeof item === 'string' ? new StasisText(item) : item, ref);
+  }
+  replaceWith() {
+    if (!this.parentNode) return;
+    this.before.apply(this, arguments);
+    this.remove();
+  }
+  addEventListener(type, fn, options) { addListenerImpl(this, type, fn, options); }
+  removeEventListener(type, fn, options) { removeListenerImpl(this, type, fn, options); }
+  dispatchEvent(event) { return dispatchEventImpl(this, event); }
+  get textContent() {
+    if (this.nodeType === 3 || this.nodeType === 8) return this.data;
+    return this.childNodes.map(c => c.nodeType === 8 ? '' : c.textContent).join('');
+  }
   set textContent(value) {
-    for (const c of this.childNodes) c.parentNode = null;
+    const removed = this.childNodes.slice();
+    for (const c of removed) { c.parentNode = null; }
     this.childNodes = [];
-    if (value !== '' && value !== null && value !== undefined) this.appendChild(new StasisText(String(value)));
+    const added = [];
+    if (value !== '' && value !== null && value !== undefined) {
+      const text = new StasisText(String(value));
+      text.parentNode = this;
+      this.childNodes.push(text);
+      added.push(text);
+    }
+    queueMutation({ type: 'childList', target: this, addedNodes: added, removedNodes: removed, previousSibling: null, nextSibling: null, attributeName: null, oldValue: null });
   }
-}
-class StasisText extends StasisNode {
-  constructor(data) { super(3); this.data = String(data); this.nodeName = '#text'; }
-  get textContent() { return this.data; }
-  set textContent(value) { this.data = String(value); }
-}
-class StasisElement extends StasisNode {
-  constructor(tag) {
-    super(1);
-    this.tagName = String(tag).toUpperCase();
-    this.nodeName = this.tagName;
-    this._attrs = {};
-    this.style = {};
-    this.ownerDocument = null;
+  cloneNode(deep) { return cloneNodeImpl(this, !!deep); }
+  compareDocumentPosition(other) {
+    if (this === other) return 0;
+    if (this.contains(other)) return 16 | 4; // contained by + following
+    if (other.contains(this)) return 8 | 2; // contains + preceding
+    const rootA = rootOf(this), rootB = rootOf(other);
+    if (rootA !== rootB) return 1 | 2; // disconnected + preceding (arbitrary but consistent)
+    const order = [];
+    const walk = function (n) { order.push(n); for (const c of n.childNodes) walk(c); };
+    walk(rootA);
+    return order.indexOf(this) < order.indexOf(other) ? 4 : 2;
   }
-  get children() { return this.childNodes.filter(c => c.nodeType === 1); }
-  get id() { return this._attrs.id || ''; }
-  set id(v) { this._attrs.id = String(v); }
-  get className() { return this._attrs.class || ''; }
-  set className(v) { this._attrs.class = String(v); }
-  get classList() {
-    const el = this;
-    const read = () => (el._attrs.class || '').split(/\s+/).filter(Boolean);
-    const write = (list) => { el._attrs.class = list.join(' '); };
-    return {
-      add(...names) { const l = read(); for (const n of names) if (!l.includes(n)) l.push(n); write(l); },
-      remove(...names) { write(read().filter(n => !names.includes(n))); },
-      contains(name) { return read().includes(name); },
-      toggle(name) { const l = read(); const i = l.indexOf(name); if (i >= 0) { l.splice(i, 1); write(l); return false; } l.push(name); write(l); return true; },
-    };
-  }
-  setAttribute(name, value) { this._attrs[String(name).toLowerCase()] = String(value); }
-  getAttribute(name) { const v = this._attrs[String(name).toLowerCase()]; return v === undefined ? null : v; }
-  hasAttribute(name) { return String(name).toLowerCase() in this._attrs; }
-  removeAttribute(name) { delete this._attrs[String(name).toLowerCase()]; }
-  matches(selector) { return matchSimple(this, selector.trim()); }
   querySelector(selector) { return queryAll(this, selector)[0] || null; }
   querySelectorAll(selector) { return queryAll(this, selector); }
+  getElementsByTagName(tag) {
+    const wanted = String(tag).toUpperCase();
+    return descendants(this, []).filter(el => wanted === '*' || el.tagName === wanted);
+  }
+  getElementsByClassName(names) {
+    const wanted = String(names).split(/\s+/).filter(Boolean);
+    return descendants(this, []).filter(el => wanted.every(n => el.classList.contains(n)));
+  }
   get innerHTML() { return this.childNodes.map(serializeNode).join(''); }
   set innerHTML(html) {
-    for (const c of this.childNodes) c.parentNode = null;
+    const removed = this.childNodes.slice();
+    for (const c of removed) {
+      const was = isConnectedNode(c);
+      c.parentNode = null;
+      if (was) fireDisconnected(c);
+    }
     this.childNodes = [];
-    for (const node of parseHTML(String(html), this.ownerDocument)) this.appendChild(node);
+    const contextTag = this.nodeType === 1 ? this.tagName : null;
+    const nodes = parseHTML(String(html), this.ownerDocument || (this.nodeType === 9 ? this : null), contextTag);
+    __stasisSuppressMutations++;
+    try { for (const node of nodes) this.appendChild(node); }
+    finally { __stasisSuppressMutations--; }
+    queueMutation({ type: 'childList', target: this, addedNodes: nodes, removedNodes: removed, previousSibling: null, nextSibling: null, attributeName: null, oldValue: null });
   }
-  click() { this.dispatchEvent({ type: 'click', bubbles: true }); }
 }
-function serializeNode(node) {
-  if (node.nodeType === 3) return escapeText(node.data);
-  const tag = node.tagName.toLowerCase();
-  const attrs = Object.keys(node._attrs).map(k => ' ' + k + '="' + escapeAttr(node._attrs[k]) + '"').join('');
-  if (VOID_TAGS[node.tagName]) return '<' + tag + attrs + '>';
-  return '<' + tag + attrs + '>' + node.childNodes.map(serializeNode).join('') + '</' + tag + '>';
+StasisNode.ELEMENT_NODE = 1; StasisNode.TEXT_NODE = 3; StasisNode.COMMENT_NODE = 8;
+StasisNode.DOCUMENT_NODE = 9; StasisNode.DOCUMENT_FRAGMENT_NODE = 11;
+class StasisText extends StasisNode {
+  constructor(data) { super(3); this.data = String(data); this.nodeName = '#text'; }
+  get length() { return this.data.length; }
+  get nodeValue() { return this.data; }
+  set nodeValue(v) { this.data = String(v); }
+  splitText(offset) {
+    const rest = new StasisText(this.data.slice(offset));
+    this.data = this.data.slice(0, offset);
+    if (this.parentNode) this.parentNode.insertBefore(rest, this.nextSibling);
+    return rest;
+  }
 }
-function matchSimple(el, simple) {
-  if (!simple || el.nodeType !== 1) return false;
-  // Supports: tag, #id, .class, tag#id, tag.class, .a.b, *
-  let rest = simple;
-  const tagMatch = rest.match(/^(\*|[a-zA-Z][\w-]*)/);
-  if (tagMatch) {
-    if (tagMatch[1] !== '*' && el.tagName !== tagMatch[1].toUpperCase()) return false;
-    rest = rest.slice(tagMatch[1].length);
+class StasisComment extends StasisNode {
+  constructor(data) { super(8); this.data = String(data); this.nodeName = '#comment'; }
+  get length() { return this.data.length; }
+}
+class StasisDocumentFragment extends StasisNode {
+  constructor() { super(11); this.nodeName = '#document-fragment'; this.host = null; this.mode = null; }
+}
+function cloneNodeImpl(node, deep) {
+  let copy;
+  if (node.nodeType === 3) copy = new StasisText(node.data);
+  else if (node.nodeType === 8) copy = new StasisComment(node.data);
+  else if (node.nodeType === 11 && !node.host) copy = new StasisDocumentFragment();
+  else if (node.nodeType === 1) {
+    copy = createElementInternal(node.tagName.toLowerCase(), node.ownerDocument);
+    __stasisSuppressMutations++;
+    try {
+      for (const name of Object.keys(node._attrs)) copy.setAttribute(name, node._attrs[name]);
+    } finally { __stasisSuppressMutations--; }
+    if ('_value' in node) copy._value = node._value;
+    if ('_checked' in node) copy._checked = node._checked;
+    if ('_selected' in node) copy._selected = node._selected;
+    // Shadow trees are not cloned, matching platform behaviour outside
+    // declarative shadow DOM.
+  } else {
+    copy = new StasisNode(node.nodeType);
+    copy.nodeName = node.nodeName;
   }
-  const parts = rest.match(/([#.])([\w-]+)/g) || [];
-  if (parts.join('') !== rest) return false;
-  for (const part of parts) {
-    if (part[0] === '#') { if (el.id !== part.slice(1)) return false; }
-    else if (!el.classList.contains(part.slice(1))) return false;
+  copy.ownerDocument = node.ownerDocument;
+  if (deep) {
+    __stasisSuppressMutations++;
+    try { for (const child of node.childNodes) copy.appendChild(cloneNodeImpl(child, true)); }
+    finally { __stasisSuppressMutations--; }
   }
-  return true;
+  return copy;
 }
 function descendants(root, out) {
   for (const child of root.childNodes) {
@@ -162,40 +585,909 @@ function descendants(root, out) {
   }
   return out;
 }
-function queryAll(root, selector) {
-  // Descendant combinator only, comma groups. No child/sibling/attribute selectors in v0.
-  const results = [];
-  for (const group of String(selector).split(',')) {
-    const steps = group.trim().split(/\s+/).filter(Boolean);
-    if (!steps.length) continue;
-    let current = [root];
-    for (const step of steps) {
-      const next = [];
-      for (const base of current) {
-        for (const el of descendants(base, [])) if (matchSimple(el, step) && !next.includes(el)) next.push(el);
-      }
-      current = next;
-    }
-    for (const el of current) if (!results.includes(el)) results.push(el);
+
+// ---- Inline style ----
+function hyphenate(name) { return String(name).replace(/[A-Z]/g, c => '-' + c.toLowerCase()); }
+function camelize(name) { return String(name).replace(/-([a-z])/g, (m, c) => c.toUpperCase()); }
+class StasisStyleDeclaration {
+  constructor(el) { this._el = el; this._props = {}; }
+  get cssText() {
+    return Object.keys(this._props).map(k => k + ': ' + this._props[k] + ';').join(' ');
   }
-  return results;
+  set cssText(value) {
+    this._props = {};
+    for (const decl of String(value).split(';')) {
+      const colon = decl.indexOf(':');
+      if (colon < 0) continue;
+      const name = decl.slice(0, colon).trim().toLowerCase();
+      const val = decl.slice(colon + 1).trim().replace(/\s*!important\s*$/, '');
+      if (name && val) this._props[name] = val;
+    }
+    this._sync();
+  }
+  _sync() {
+    if (!this._el) return;
+    const text = this.cssText;
+    if (text) this._el._attrs.style = text; else delete this._el._attrs.style;
+  }
+  setProperty(name, value) {
+    name = String(name).trim().toLowerCase();
+    value = String(value).trim().replace(/\s*!important\s*$/, '');
+    if (!value) { delete this._props[name]; } else this._props[name] = value;
+    this._sync();
+  }
+  getPropertyValue(name) { return this._props[String(name).trim().toLowerCase()] || ''; }
+  removeProperty(name) {
+    name = String(name).trim().toLowerCase();
+    const old = this._props[name] || '';
+    delete this._props[name];
+    this._sync();
+    return old;
+  }
+  get length() { return Object.keys(this._props).length; }
+  item(i) { return Object.keys(this._props)[i] || ''; }
 }
-// Minimal HTML parser: elements, quoted/unquoted/boolean attributes, text,
-// comments skipped, void tags, self-closing. No raw-text script/style
-// handling, no optional-end-tag inference (li/p auto-close), no entities
-// beyond the common five. Documented v0 subset.
-function parseHTML(html, doc) {
+function makeStyleProxy(decl) {
+  return new Proxy(decl, {
+    get(target, prop) {
+      if (prop in target || typeof prop === 'symbol') {
+        const v = target[prop];
+        return typeof v === 'function' ? v.bind(target) : v;
+      }
+      return target.getPropertyValue(hyphenate(prop));
+    },
+    set(target, prop, value) {
+      if (prop === 'cssText') { target.cssText = value; return true; }
+      target.setProperty(hyphenate(prop), value);
+      return true;
+    },
+  });
+}
+function makeDatasetProxy(el) {
+  return new Proxy({}, {
+    get(target, prop) {
+      if (typeof prop === 'symbol') return undefined;
+      const name = 'data-' + hyphenate(prop);
+      return name in el._attrs ? el._attrs[name] : undefined;
+    },
+    set(target, prop, value) {
+      el.setAttribute('data-' + hyphenate(prop), value);
+      return true;
+    },
+    deleteProperty(target, prop) {
+      el.removeAttribute('data-' + hyphenate(prop));
+      return true;
+    },
+    has(target, prop) { return ('data-' + hyphenate(prop)) in el._attrs; },
+    ownKeys() {
+      return Object.keys(el._attrs).filter(k => k.startsWith('data-')).map(k => camelize(k.slice(5)));
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      const name = 'data-' + hyphenate(prop);
+      if (name in el._attrs) return { enumerable: true, configurable: true, value: el._attrs[name] };
+      return undefined;
+    },
+  });
+}
+
+// ---- Elements ----
+function initElementFields(el, tag, doc) {
+  el.tagName = String(tag).toUpperCase();
+  el.nodeName = el.tagName;
+  el.localName = String(tag).toLowerCase();
+  if (!el._attrs) el._attrs = {};
+  if (!el._styleDecl) {
+    el._styleDecl = new StasisStyleDeclaration(el);
+    el.style = makeStyleProxy(el._styleDecl);
+  }
+  if (!el.dataset) el.dataset = makeDatasetProxy(el);
+  if (doc) el.ownerDocument = doc;
+  return el;
+}
+class StasisElement extends StasisNode {
+  constructor(tag) {
+    super(1);
+    initElementFields(this, tag || 'div', null);
+    this._shadowRoot = null;
+    this._isCustom = false;
+    this._connectedFired = false;
+  }
+  get id() { return this._attrs.id || ''; }
+  set id(v) { this.setAttribute('id', v); }
+  get className() { return this._attrs.class || ''; }
+  set className(v) { this.setAttribute('class', v); }
+  get classList() {
+    const el = this;
+    const read = () => (el._attrs.class || '').split(/\s+/).filter(Boolean);
+    const write = (list) => { el.setAttribute('class', list.join(' ')); };
+    return {
+      add() { const l = read(); for (const n of arguments) if (!l.includes(n)) l.push(n); write(l); },
+      remove() { const names = Array.prototype.slice.call(arguments); write(read().filter(n => !names.includes(n))); },
+      contains(name) { return read().includes(name); },
+      toggle(name, force) {
+        const l = read(); const i = l.indexOf(name);
+        if (force === true && i < 0) { l.push(name); write(l); return true; }
+        if (force === false && i >= 0) { l.splice(i, 1); write(l); return false; }
+        if (i >= 0) { l.splice(i, 1); write(l); return false; }
+        l.push(name); write(l); return true;
+      },
+      get length() { return read().length; },
+      toString() { return el._attrs.class || ''; },
+    };
+  }
+  get attributes() {
+    return Object.keys(this._attrs).map(name => ({ name, value: this._attrs[name] }));
+  }
+  setAttribute(name, value) {
+    name = String(name).toLowerCase();
+    value = String(value);
+    const old = name in this._attrs ? this._attrs[name] : null;
+    this._attrs[name] = value;
+    if (name === 'style') {
+      const keep = this._styleDecl._props;
+      this._styleDecl._props = {};
+      for (const decl of value.split(';')) {
+        const colon = decl.indexOf(':');
+        if (colon < 0) continue;
+        const n = decl.slice(0, colon).trim().toLowerCase();
+        const v = decl.slice(colon + 1).trim().replace(/\s*!important\s*$/, '');
+        if (n && v) this._styleDecl._props[n] = v;
+      }
+      void keep;
+    }
+    if (name === 'value' && 'value' in this && !this._valueDirty) this._value = value;
+    if (name === 'checked' && '_checked' in this && !this._checkedDirty) this._checked = true;
+    if (name === 'selected' && '_selected' in this) this._selected = true;
+    queueMutation({ type: 'attributes', target: this, attributeName: name, oldValue: old, addedNodes: [], removedNodes: [], previousSibling: null, nextSibling: null });
+    this._attributeChanged(name, old, value);
+  }
+  getAttribute(name) {
+    name = String(name).toLowerCase();
+    return name in this._attrs ? this._attrs[name] : null;
+  }
+  hasAttribute(name) { return String(name).toLowerCase() in this._attrs; }
+  removeAttribute(name) {
+    name = String(name).toLowerCase();
+    if (!(name in this._attrs)) return;
+    const old = this._attrs[name];
+    delete this._attrs[name];
+    if (name === 'checked' && '_checked' in this && !this._checkedDirty) this._checked = false;
+    if (name === 'selected' && '_selected' in this) this._selected = false;
+    queueMutation({ type: 'attributes', target: this, attributeName: name, oldValue: old, addedNodes: [], removedNodes: [], previousSibling: null, nextSibling: null });
+    this._attributeChanged(name, old, null);
+  }
+  toggleAttribute(name, force) {
+    const has = this.hasAttribute(name);
+    if (force === true || (force === undefined && !has)) { this.setAttribute(name, ''); return true; }
+    if (force === false || (force === undefined && has)) { this.removeAttribute(name); return false; }
+    return has;
+  }
+  _attributeChanged(name, oldValue, newValue) {
+    if (!this._isCustom) return;
+    const observed = this.constructor.observedAttributes || [];
+    if (observed.includes(name) && typeof this.attributeChangedCallback === 'function') {
+      this.attributeChangedCallback(name, oldValue, newValue);
+    }
+  }
+  getAttributeNames() { return Object.keys(this._attrs); }
+  matches(selector) { return matchSelector(this, selector); }
+  closest(selector) {
+    let n = this;
+    while (n && n.nodeType === 1) {
+      if (matchSelector(n, selector)) return n;
+      n = n.parentElement;
+    }
+    return null;
+  }
+  get outerHTML() { return serializeNode(this); }
+  set outerHTML(html) {
+    if (!this.parentNode) return;
+    const nodes = parseHTML(String(html), this.ownerDocument, null);
+    for (const node of nodes) this.parentNode.insertBefore(node, this);
+    this.remove();
+  }
+  insertAdjacentHTML(position, html) {
+    const nodes = parseHTML(String(html), this.ownerDocument, this.tagName);
+    this._insertAdjacent(position, nodes);
+  }
+  insertAdjacentElement(position, el) { this._insertAdjacent(position, [el]); return el; }
+  insertAdjacentText(position, text) { this._insertAdjacent(position, [new StasisText(text)]); }
+  _insertAdjacent(position, nodes) {
+    position = String(position).toLowerCase();
+    if (position === 'beforebegin') {
+      if (!this.parentNode) return;
+      for (const n of nodes) this.parentNode.insertBefore(n, this);
+    } else if (position === 'afterbegin') {
+      const ref = this.firstChild;
+      for (const n of nodes) this.insertBefore(n, ref);
+    } else if (position === 'beforeend') {
+      for (const n of nodes) this.appendChild(n);
+    } else if (position === 'afterend') {
+      if (!this.parentNode) return;
+      const ref = this.nextSibling;
+      for (const n of nodes) this.parentNode.insertBefore(n, ref);
+    } else throw new Error('SyntaxError: invalid insertAdjacent position ' + position);
+  }
+  attachShadow(options) {
+    if (this._shadowRoot) throw new Error('NotSupportedError: shadow root already attached');
+    const mode = options && options.mode === 'closed' ? 'closed' : 'open';
+    const root = new StasisDocumentFragment();
+    root.host = this;
+    root.mode = mode;
+    root.ownerDocument = this.ownerDocument;
+    this._shadowRoot = root;
+    return root;
+  }
+  get shadowRoot() {
+    return this._shadowRoot && this._shadowRoot.mode === 'open' ? this._shadowRoot : null;
+  }
+  focus() {
+    const doc = this.ownerDocument;
+    if (doc) doc.activeElement = this;
+    this.dispatchEvent(new StasisEvent('focus', { bubbles: false, composed: true }));
+    this.dispatchEvent(new StasisEvent('focusin', { bubbles: true, composed: true }));
+  }
+  blur() {
+    const doc = this.ownerDocument;
+    if (doc && doc.activeElement === this) doc.activeElement = doc.body;
+    this.dispatchEvent(new StasisEvent('blur', { bubbles: false, composed: true }));
+    this.dispatchEvent(new StasisEvent('focusout', { bubbles: true, composed: true }));
+  }
+  click() {
+    if (this.disabled) return;
+    const proceed = this.dispatchEvent(new StasisEvent('click', { bubbles: true, cancelable: true, composed: true }));
+    if (!proceed) return;
+    if (this.tagName === 'INPUT' && (this.type === 'checkbox' || this.type === 'radio')) {
+      // checked already toggled by activation behaviour below in dispatch order
+    }
+    if ((this.tagName === 'BUTTON' || this.tagName === 'INPUT') && this.type === 'submit') {
+      const form = this.form || this.closest('form');
+      if (form) form.requestSubmit();
+    }
+    if ((this.tagName === 'BUTTON' || this.tagName === 'INPUT') && this.type === 'reset') {
+      const form = this.form || this.closest('form');
+      if (form) form.reset();
+    }
+  }
+  get innerText() { return this.textContent; }
+  set innerText(value) { this.textContent = value; }
+  // No layout in Stasis. Geometry is honestly zero rather than fabricated.
+  getBoundingClientRect() { return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
+  get offsetWidth() { return 0; }
+  get offsetHeight() { return 0; }
+  get clientWidth() { return 0; }
+  get clientHeight() { return 0; }
+  scrollIntoView() {}
+}
+class StasisHTMLElement extends StasisElement {
+  constructor() { super('div'); }
+  get title() { return this._attrs.title || ''; }
+  set title(v) { this.setAttribute('title', v); }
+  get hidden() { return this.hasAttribute('hidden'); }
+  set hidden(v) { if (v) this.setAttribute('hidden', ''); else this.removeAttribute('hidden'); }
+  get tabIndex() { const v = parseInt(this._attrs.tabindex, 10); return isNaN(v) ? -1 : v; }
+  set tabIndex(v) { this.setAttribute('tabindex', v); }
+}
+function reflectString(el, attr) {
+  return el._attrs[attr] || '';
+}
+// Form controls
+class StasisFormControl extends StasisHTMLElement {
+  get name() { return this._attrs.name || ''; }
+  set name(v) { this.setAttribute('name', v); }
+  get disabled() { return this.hasAttribute('disabled'); }
+  set disabled(v) { if (v) this.setAttribute('disabled', ''); else this.removeAttribute('disabled'); }
+  get required() { return this.hasAttribute('required'); }
+  set required(v) { if (v) this.setAttribute('required', ''); else this.removeAttribute('required'); }
+  get form() { return this.closest('form'); }
+  get willValidate() { return !this.disabled && this.type !== 'hidden' && this.type !== 'submit' && this.type !== 'reset' && this.type !== 'button'; }
+  get validity() {
+    const flags = { valueMissing: false, typeMismatch: false, patternMismatch: false, rangeUnderflow: false, rangeOverflow: false, tooShort: false, tooLong: false, stepMismatch: false, badInput: false, customError: !!this._customValidity, valid: true };
+    if (!this.willValidate) return flags;
+    const value = this.value === undefined || this.value === null ? '' : String(this.value);
+    if (this.required) {
+      if (this.type === 'checkbox' || this.type === 'radio') { if (!this.checked) flags.valueMissing = true; }
+      else if (value === '') flags.valueMissing = true;
+    }
+    if (value !== '') {
+      if (this.type === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) flags.typeMismatch = true;
+      if (this.type === 'url' && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value)) flags.typeMismatch = true;
+      if (this.type === 'number') {
+        const n = Number(value);
+        if (isNaN(n)) flags.badInput = true;
+        else {
+          if (this._attrs.min !== undefined && n < Number(this._attrs.min)) flags.rangeUnderflow = true;
+          if (this._attrs.max !== undefined && n > Number(this._attrs.max)) flags.rangeOverflow = true;
+        }
+      }
+      if (this._attrs.pattern) {
+        try {
+          if (!new RegExp('^(?:' + this._attrs.pattern + ')$').test(value)) flags.patternMismatch = true;
+        } catch (e) { /* invalid pattern is ignored, as on the platform */ }
+      }
+      if (this._attrs.minlength && value.length < Number(this._attrs.minlength)) flags.tooShort = true;
+      if (this._attrs.maxlength && value.length > Number(this._attrs.maxlength)) flags.tooLong = true;
+    }
+    flags.valid = !Object.keys(flags).some(k => k !== 'valid' && flags[k]);
+    return flags;
+  }
+  get validationMessage() {
+    if (this._customValidity) return this._customValidity;
+    const v = this.validity;
+    if (v.valid) return '';
+    if (v.valueMissing) return 'Please fill out this field.';
+    if (v.typeMismatch) return 'Please enter a valid value.';
+    if (v.patternMismatch) return 'Please match the requested format.';
+    return 'Invalid value.';
+  }
+  setCustomValidity(message) { this._customValidity = String(message || ''); }
+  checkValidity() {
+    const valid = this.validity.valid;
+    if (!valid) this.dispatchEvent(new StasisEvent('invalid', { bubbles: false, cancelable: true }));
+    return valid;
+  }
+  reportValidity() { return this.checkValidity(); }
+}
+class StasisHTMLInputElement extends StasisFormControl {
+  constructor() {
+    super();
+    this._value = '';
+    this._valueDirty = false;
+    this._checked = false;
+    this._checkedDirty = false;
+    this._customValidity = '';
+  }
+  get type() { return (this._attrs.type || 'text').toLowerCase(); }
+  set type(v) { this.setAttribute('type', v); }
+  get value() {
+    if ((this.type === 'checkbox' || this.type === 'radio') && this._value === '') return 'on';
+    return this._value;
+  }
+  set value(v) { this._value = String(v); this._valueDirty = true; }
+  get defaultValue() { return this._attrs.value || ''; }
+  set defaultValue(v) { this.setAttribute('value', v); }
+  get checked() { return !!this._checked; }
+  set checked(v) {
+    this._checked = !!v;
+    this._checkedDirty = true;
+    if (this._checked && this.type === 'radio' && this.name) {
+      const root = rootOf(this);
+      for (const el of descendants(root.nodeType === 9 ? root : root, [])) {
+        if (el !== this && el.tagName === 'INPUT' && el.type === 'radio' && el.name === this.name) el._checked = false;
+      }
+    }
+  }
+  get defaultChecked() { return this.hasAttribute('checked'); }
+  get placeholder() { return this._attrs.placeholder || ''; }
+  set placeholder(v) { this.setAttribute('placeholder', v); }
+  get readOnly() { return this.hasAttribute('readonly'); }
+  set readOnly(v) { if (v) this.setAttribute('readonly', ''); else this.removeAttribute('readonly'); }
+  click() {
+    if (this.disabled) return;
+    if (this.type === 'checkbox' || this.type === 'radio') {
+      const before = this._checked;
+      this.checked = this.type === 'radio' ? true : !before;
+      const proceed = this.dispatchEvent(new StasisEvent('click', { bubbles: true, cancelable: true, composed: true }));
+      if (!proceed) { this._checked = before; return; }
+      this.dispatchEvent(new StasisEvent('input', { bubbles: true, composed: true }));
+      this.dispatchEvent(new StasisEvent('change', { bubbles: true, composed: true }));
+      return;
+    }
+    super.click();
+  }
+}
+class StasisHTMLTextAreaElement extends StasisFormControl {
+  constructor() { super(); this._value = ''; this._valueDirty = false; this._customValidity = ''; }
+  get type() { return 'textarea'; }
+  get value() { return this._valueDirty ? this._value : this.textContent; }
+  set value(v) { this._value = String(v); this._valueDirty = true; }
+  get defaultValue() { return this.textContent; }
+  set defaultValue(v) { this.textContent = v; }
+  get placeholder() { return this._attrs.placeholder || ''; }
+  set placeholder(v) { this.setAttribute('placeholder', v); }
+}
+class StasisHTMLOptionElement extends StasisHTMLElement {
+  constructor() { super(); this._selected = false; }
+  get value() { return this._attrs.value !== undefined ? this._attrs.value : this.textContent.trim(); }
+  set value(v) { this.setAttribute('value', v); }
+  get text() { return this.textContent.trim(); }
+  set text(v) { this.textContent = v; }
+  get label() { return this._attrs.label || this.text; }
+  get selected() { return !!this._selected; }
+  set selected(v) {
+    this._selected = !!v;
+    const select = this.parentElement;
+    if (select && select.tagName === 'SELECT' && !select.multiple && this._selected) {
+      for (const opt of select.options) if (opt !== this) opt._selected = false;
+    }
+  }
+  get defaultSelected() { return this.hasAttribute('selected'); }
+  get disabled() { return this.hasAttribute('disabled'); }
+  set disabled(v) { if (v) this.setAttribute('disabled', ''); else this.removeAttribute('disabled'); }
+  get index() {
+    const select = this.parentElement;
+    return select ? select.options.indexOf(this) : -1;
+  }
+}
+class StasisHTMLSelectElement extends StasisFormControl {
+  constructor() { super(); this._customValidity = ''; }
+  get type() { return this.multiple ? 'select-multiple' : 'select-one'; }
+  get multiple() { return this.hasAttribute('multiple'); }
+  set multiple(v) { if (v) this.setAttribute('multiple', ''); else this.removeAttribute('multiple'); }
+  get options() { return descendants(this, []).filter(el => el.tagName === 'OPTION'); }
+  get selectedOptions() { return this.options.filter(o => o.selected); }
+  get selectedIndex() {
+    const opts = this.options;
+    const i = opts.findIndex(o => o.selected);
+    if (i >= 0) return i;
+    return opts.length && !this.multiple ? 0 : -1;
+  }
+  set selectedIndex(i) {
+    this.options.forEach((o, idx) => { o._selected = idx === i; });
+  }
+  get value() {
+    const opts = this.options;
+    const sel = opts.find(o => o.selected) || (!this.multiple ? opts[0] : null);
+    return sel ? sel.value : '';
+  }
+  set value(v) {
+    let found = false;
+    for (const opt of this.options) {
+      const match = opt.value === String(v);
+      opt._selected = match && (this.multiple || !found);
+      if (match) found = true;
+    }
+  }
+  add(option, before) {
+    if (before) this.insertBefore(option, before);
+    else this.appendChild(option);
+  }
+  remove(index) {
+    const opt = this.options[index];
+    if (opt) opt.remove();
+  }
+}
+class StasisHTMLButtonElement extends StasisFormControl {
+  constructor() { super(); this._customValidity = ''; }
+  get type() { return (this._attrs.type || 'submit').toLowerCase(); }
+  set type(v) { this.setAttribute('type', v); }
+  get value() { return this._attrs.value || ''; }
+  set value(v) { this.setAttribute('value', v); }
+}
+class StasisHTMLFormElement extends StasisHTMLElement {
+  get elements() {
+    return descendants(this, []).filter(el => ['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON', 'FIELDSET', 'OUTPUT'].includes(el.tagName));
+  }
+  get length() { return this.elements.length; }
+  get action() { return this._attrs.action || ''; }
+  set action(v) { this.setAttribute('action', v); }
+  get method() { return (this._attrs.method || 'get').toLowerCase(); }
+  set method(v) { this.setAttribute('method', v); }
+  get noValidate() { return this.hasAttribute('novalidate'); }
+  set noValidate(v) { if (v) this.setAttribute('novalidate', ''); else this.removeAttribute('novalidate'); }
+  checkValidity() {
+    let valid = true;
+    for (const el of this.elements) {
+      if (typeof el.checkValidity === 'function' && !el.checkValidity()) valid = false;
+    }
+    return valid;
+  }
+  reportValidity() { return this.checkValidity(); }
+  requestSubmit() {
+    if (!this.noValidate && !this.checkValidity()) return false;
+    const proceed = this.dispatchEvent(new StasisEvent('submit', { bubbles: true, cancelable: true }));
+    // No navigation in Stasis. Submission is recorded, not performed; the
+    // host shell decides what a submit means.
+    this._submitted = proceed;
+    return proceed;
+  }
+  submit() { this._submitted = true; }
+  reset() {
+    const proceed = this.dispatchEvent(new StasisEvent('reset', { bubbles: true, cancelable: true }));
+    if (!proceed) return;
+    for (const el of this.elements) {
+      if (el.tagName === 'INPUT') {
+        el._value = el.defaultValue;
+        el._valueDirty = false;
+        el._checked = el.defaultChecked;
+        el._checkedDirty = false;
+      } else if (el.tagName === 'TEXTAREA') {
+        el._value = el.defaultValue;
+        el._valueDirty = false;
+      } else if (el.tagName === 'SELECT') {
+        for (const opt of el.options) opt._selected = opt.defaultSelected;
+      }
+    }
+  }
+}
+class StasisHTMLAnchorElement extends StasisHTMLElement {
+  get href() { return this._attrs.href || ''; }
+  set href(v) { this.setAttribute('href', v); }
+  get target() { return this._attrs.target || ''; }
+  set target(v) { this.setAttribute('target', v); }
+  get rel() { return this._attrs.rel || ''; }
+  set rel(v) { this.setAttribute('rel', v); }
+}
+class StasisHTMLSlotElement extends StasisHTMLElement {
+  get name() { return this._attrs.name || ''; }
+  set name(v) { this.setAttribute('name', v); }
+  assignedNodes(options) {
+    const root = rootOf(this);
+    if (!root || root.nodeType !== 11 || !root.host) return [];
+    const assigned = root.host.childNodes.filter(n => {
+      const slotName = n.nodeType === 1 ? (n._attrs.slot || '') : '';
+      return slotName === this.name;
+    });
+    if (!assigned.length && options && options.flatten) return this.childNodes.slice();
+    return assigned;
+  }
+  assignedElements(options) { return this.assignedNodes(options).filter(n => n.nodeType === 1); }
+}
+class StasisFormData {
+  constructor(form) {
+    this._pairs = [];
+    if (form) {
+      for (const el of form.elements) {
+        if (!el.name || el.disabled) continue;
+        if (el.tagName === 'INPUT') {
+          if (el.type === 'submit' || el.type === 'reset' || el.type === 'button' || el.type === 'file') continue;
+          if ((el.type === 'checkbox' || el.type === 'radio') && !el.checked) continue;
+          this._pairs.push([el.name, el.value]);
+        } else if (el.tagName === 'SELECT') {
+          for (const opt of el.selectedOptions.length ? el.selectedOptions : (el.multiple ? [] : el.options.slice(0, 1))) {
+            this._pairs.push([el.name, opt.value]);
+          }
+        } else if (el.tagName === 'TEXTAREA') {
+          this._pairs.push([el.name, el.value]);
+        }
+      }
+    }
+  }
+  append(name, value) { this._pairs.push([String(name), String(value)]); }
+  set(name, value) { this.delete(name); this._pairs.push([String(name), String(value)]); }
+  get(name) { const p = this._pairs.find(x => x[0] === String(name)); return p ? p[1] : null; }
+  getAll(name) { return this._pairs.filter(x => x[0] === String(name)).map(x => x[1]); }
+  has(name) { return this._pairs.some(x => x[0] === String(name)); }
+  delete(name) { this._pairs = this._pairs.filter(x => x[0] !== String(name)); }
+  entries() { return this._pairs.slice()[Symbol.iterator](); }
+  keys() { return this._pairs.map(p => p[0])[Symbol.iterator](); }
+  values() { return this._pairs.map(p => p[1])[Symbol.iterator](); }
+  forEach(fn) { for (const p of this._pairs) fn(p[1], p[0], this); }
+}
+
+// ---- Selectors ----
+// Compound selectors: tag, *, #id, .class, [attr], [attr=v], [attr*=v],
+// [attr^=v], [attr$=v], [attr~=v], [attr|=v] with optional i flag,
+// :first-child, :last-child, :nth-child(an+b), :nth-last-child,
+// :first-of-type, :last-of-type, :nth-of-type, :only-child, :empty, :root,
+// :checked, :disabled, :enabled, :required, :not(compound), :is(list),
+// :has(relative) basics. Combinators: descendant, child >, adjacent +,
+// general sibling ~. Comma groups.
+function splitSelectorGroups(selector) {
+  const groups = [];
+  let depth = 0, quote = null, current = '';
+  for (const ch of String(selector)) {
+    if (quote) { current += ch; if (ch === quote) quote = null; continue; }
+    if (ch === '"' || ch === "'") { quote = ch; current += ch; continue; }
+    if (ch === '[' || ch === '(') depth++;
+    if (ch === ']' || ch === ')') depth--;
+    if (ch === ',' && depth === 0) { groups.push(current); current = ''; continue; }
+    current += ch;
+  }
+  if (current.trim()) groups.push(current);
+  return groups;
+}
+function parseComplexSelector(group) {
+  // Returns [{compound, combinator}] left to right; combinator links this
+  // compound to the previous one.
+  const parts = [];
+  let i = 0;
+  const s = group.trim();
+  let combinator = null;
+  while (i < s.length) {
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (i >= s.length) break;
+    if (s[i] === '>' || s[i] === '+' || s[i] === '~') {
+      combinator = s[i];
+      i++;
+      continue;
+    }
+    const start = i;
+    let depth = 0, quote = null;
+    while (i < s.length) {
+      const ch = s[i];
+      if (quote) { if (ch === quote) quote = null; i++; continue; }
+      if (ch === '"' || ch === "'") { quote = ch; i++; continue; }
+      if (ch === '[' || ch === '(') depth++;
+      else if (ch === ']' || ch === ')') depth--;
+      else if (depth === 0 && (/\s/.test(ch) || ch === '>' || ch === '+' || ch === '~')) break;
+      i++;
+    }
+    const compound = s.slice(start, i);
+    if (compound) {
+      parts.push({ compound, combinator: parts.length === 0 ? null : (combinator || ' ') });
+      combinator = null;
+    }
+  }
+  return parts;
+}
+function parseNth(expr) {
+  expr = String(expr).trim().toLowerCase().replace(/\s+/g, '');
+  if (expr === 'odd') return { a: 2, b: 1 };
+  if (expr === 'even') return { a: 2, b: 0 };
+  const m = expr.match(/^([+-]?\d*)n([+-]\d+)?$/);
+  if (m) {
+    let a = m[1];
+    a = a === '' || a === '+' ? 1 : a === '-' ? -1 : parseInt(a, 10);
+    return { a, b: m[2] ? parseInt(m[2], 10) : 0 };
+  }
+  const n = parseInt(expr, 10);
+  return isNaN(n) ? null : { a: 0, b: n };
+}
+function nthMatches(index1, nth) {
+  if (!nth) return false;
+  if (nth.a === 0) return index1 === nth.b;
+  const diff = index1 - nth.b;
+  return diff % nth.a === 0 && diff / nth.a >= 0;
+}
+function elementSiblings(el) {
+  return el.parentNode ? el.parentNode.children : [el];
+}
+function matchCompound(el, compound) {
+  if (!el || el.nodeType !== 1) return false;
+  let rest = compound;
+  const tagMatch = rest.match(/^(\*|[a-zA-Z][\w-]*)/);
+  if (tagMatch) {
+    if (tagMatch[1] !== '*' && el.tagName !== tagMatch[1].toUpperCase()) return false;
+    rest = rest.slice(tagMatch[1].length);
+  }
+  while (rest.length) {
+    let m;
+    if ((m = rest.match(/^#([\w-]+)/))) {
+      if (el.id !== m[1]) return false;
+      rest = rest.slice(m[0].length);
+    } else if ((m = rest.match(/^\.([\w-]+)/))) {
+      if (!el.classList.contains(m[1])) return false;
+      rest = rest.slice(m[0].length);
+    } else if (rest[0] === '[') {
+      const end = rest.indexOf(']');
+      if (end < 0) return false;
+      const inner = rest.slice(1, end).trim();
+      const am = inner.match(/^([\w-]+)\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\s\]]+))\s*([isIS])?)?$/);
+      if (!am) return false;
+      const name = am[1].toLowerCase();
+      const actual = el.getAttribute(name);
+      if (actual === null) return false;
+      if (am[2]) {
+        let expected = am[3] !== undefined ? am[3] : am[4] !== undefined ? am[4] : am[5];
+        let value = actual;
+        if (am[6] && am[6].toLowerCase() === 'i') { value = value.toLowerCase(); expected = expected.toLowerCase(); }
+        if (am[2] === '=' && value !== expected) return false;
+        if (am[2] === '*=' && !value.includes(expected)) return false;
+        if (am[2] === '^=' && !value.startsWith(expected)) return false;
+        if (am[2] === '$=' && !value.endsWith(expected)) return false;
+        if (am[2] === '~=' && !value.split(/\s+/).includes(expected)) return false;
+        if (am[2] === '|=' && !(value === expected || value.startsWith(expected + '-'))) return false;
+      }
+      rest = rest.slice(end + 1);
+    } else if (rest[0] === ':') {
+      const pm = rest.match(/^:([\w-]+)(?:\(([^)]*)\))?/);
+      if (!pm) return false;
+      const pseudo = pm[1].toLowerCase();
+      const arg = pm[2];
+      const siblings = elementSiblings(el);
+      const index = siblings.indexOf(el);
+      const ofType = siblings.filter(s => s.tagName === el.tagName);
+      const typeIndex = ofType.indexOf(el);
+      let ok = true;
+      switch (pseudo) {
+        case 'first-child': ok = index === 0; break;
+        case 'last-child': ok = index === siblings.length - 1; break;
+        case 'only-child': ok = siblings.length === 1; break;
+        case 'nth-child': ok = nthMatches(index + 1, parseNth(arg)); break;
+        case 'nth-last-child': ok = nthMatches(siblings.length - index, parseNth(arg)); break;
+        case 'first-of-type': ok = typeIndex === 0; break;
+        case 'last-of-type': ok = typeIndex === ofType.length - 1; break;
+        case 'only-of-type': ok = ofType.length === 1; break;
+        case 'nth-of-type': ok = nthMatches(typeIndex + 1, parseNth(arg)); break;
+        case 'nth-last-of-type': ok = nthMatches(ofType.length - typeIndex, parseNth(arg)); break;
+        case 'empty': ok = el.childNodes.every(c => c.nodeType === 8 || (c.nodeType === 3 && c.data === '')); break;
+        case 'root': ok = el.ownerDocument && el === el.ownerDocument.documentElement; break;
+        case 'checked': ok = !!el.checked || !!el.selected; break;
+        case 'disabled': ok = !!el.disabled; break;
+        case 'enabled': ok = el.disabled === false; break;
+        case 'required': ok = !!el.required; break;
+        case 'not': ok = !splitSelectorGroups(arg || '').some(g => matchSelector(el, g)); break;
+        case 'is': case 'where': ok = splitSelectorGroups(arg || '').some(g => matchSelector(el, g)); break;
+        case 'has': {
+          const rel = (arg || '').trim();
+          if (rel.startsWith('>')) ok = el.children.some(c => matchSelector(c, rel.slice(1).trim()));
+          else if (rel.startsWith('+')) ok = !!el.nextElementSibling && matchSelector(el.nextElementSibling, rel.slice(1).trim());
+          else ok = queryAll(el, rel).length > 0;
+          break;
+        }
+        case 'link': ok = el.tagName === 'A' && el.hasAttribute('href'); break;
+        default: ok = false;
+      }
+      if (!ok) return false;
+      rest = rest.slice(pm[0].length);
+    } else return false;
+  }
+  return true;
+}
+function matchComplex(el, parts, index) {
+  if (!matchCompound(el, parts[index].compound)) return false;
+  if (index === 0) return true;
+  const combinator = parts[index].combinator || ' ';
+  if (combinator === '>') {
+    return !!el.parentElement && matchComplex(el.parentElement, parts, index - 1);
+  }
+  if (combinator === '+') {
+    return !!el.previousElementSibling && matchComplex(el.previousElementSibling, parts, index - 1);
+  }
+  if (combinator === '~') {
+    let sib = el.previousElementSibling;
+    while (sib) {
+      if (matchComplex(sib, parts, index - 1)) return true;
+      sib = sib.previousElementSibling;
+    }
+    return false;
+  }
+  let ancestor = el.parentElement;
+  while (ancestor) {
+    if (matchComplex(ancestor, parts, index - 1)) return true;
+    ancestor = ancestor.parentElement;
+  }
+  return false;
+}
+function matchSelector(el, selector) {
+  for (const group of splitSelectorGroups(selector)) {
+    const parts = parseComplexSelector(group);
+    if (parts.length && matchComplex(el, parts, parts.length - 1)) return true;
+  }
+  return false;
+}
+function queryAll(root, selector) {
+  const groups = splitSelectorGroups(selector).map(parseComplexSelector).filter(p => p.length);
+  if (!groups.length) return [];
+  return descendants(root, []).filter(el => groups.some(parts => matchComplex(el, parts, parts.length - 1)));
+}
+
+// ---- Custom elements ----
+const __stasisCustomElements = {};
+const __stasisCustomWaiters = {};
+function defineCustomElement(name, ctor) {
+  name = String(name).toLowerCase();
+  if (!name.includes('-')) throw new Error('SyntaxError: custom element name must contain a hyphen: ' + name);
+  if (__stasisCustomElements[name]) throw new Error('NotSupportedError: custom element already defined: ' + name);
+  __stasisCustomElements[name] = ctor;
+  const waiters = __stasisCustomWaiters[name] || [];
+  delete __stasisCustomWaiters[name];
+  for (const resolve of waiters) resolve(ctor);
+  // Upgrade existing elements in the document. The constructor is not
+  // re-run on late upgrade (documented subset); the prototype is swapped,
+  // observed attributes are reported, and connected fires if connected.
+  if (globalThis.document) {
+    for (const el of descendants(globalThis.document, [])) {
+      if (el.localName === name && !el._isCustom) {
+        Object.setPrototypeOf(el, ctor.prototype);
+        el._isCustom = true;
+        const observed = ctor.observedAttributes || [];
+        for (const attr of observed) {
+          if (el.hasAttribute(attr) && typeof el.attributeChangedCallback === 'function') {
+            el.attributeChangedCallback(attr, null, el.getAttribute(attr));
+          }
+        }
+        if (el.isConnected) fireConnected(el);
+      }
+    }
+  }
+}
+const __stasisElementClasses = {
+  INPUT: StasisHTMLInputElement,
+  TEXTAREA: StasisHTMLTextAreaElement,
+  SELECT: StasisHTMLSelectElement,
+  OPTION: StasisHTMLOptionElement,
+  BUTTON: StasisHTMLButtonElement,
+  FORM: StasisHTMLFormElement,
+  A: StasisHTMLAnchorElement,
+  SLOT: StasisHTMLSlotElement,
+};
+function createElementInternal(tag, doc) {
+  const lower = String(tag).toLowerCase();
+  const upper = lower.toUpperCase();
+  let el;
+  const ctor = __stasisCustomElements[lower];
+  if (ctor) {
+    el = Reflect.construct(ctor, []);
+    if (!el._attrs) { el._attrs = {}; }
+    if (!el.childNodes) { el.childNodes = []; el._listeners = {}; el.nodeType = 1; el.parentNode = null; }
+    initElementFields(el, lower, doc || null);
+    el._isCustom = true;
+    if (!('_connectedFired' in el)) el._connectedFired = false;
+    if (!('_shadowRoot' in el)) el._shadowRoot = null;
+    setOwnerDocumentDeep(el, doc || null);
+    return el;
+  }
+  const Klass = __stasisElementClasses[upper] || StasisHTMLElement;
+  el = new Klass();
+  initElementFields(el, lower, doc || null);
+  el._isCustom = false;
+  el._connectedFired = false;
+  el._shadowRoot = null;
+  return el;
+}
+
+// ---- HTML parser ----
+// Documented subset: raw-text script/style, RCDATA textarea/title, void
+// elements, optional end-tag inference for p/li/dt/dd/tr/td/th/option/
+// optgroup/thead/tbody/tfoot/head/body, implied tbody, entities named and
+// numeric, comments as comment nodes, doctype skipped, duplicate attributes
+// first-wins, misnested end tags pop to the matching open element (no
+// adoption-agency reconstruction), self-closing slash on non-void elements
+// ignored as in HTML. Foreign content (SVG/MathML) parses as generic
+// elements with case preserved only where the source used it in attributes.
+const OPTIONAL_CLOSE = {
+  LI: ['LI'], DT: ['DT', 'DD'], DD: ['DT', 'DD'],
+  TR: ['TR', 'TD', 'TH'], TD: ['TD', 'TH'], TH: ['TD', 'TH'],
+  THEAD: ['THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH'],
+  TBODY: ['THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH'],
+  TFOOT: ['THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH'],
+  OPTION: ['OPTION'], OPTGROUP: ['OPTION', 'OPTGROUP'],
+  BODY: ['HEAD'], HEAD: [],
+};
+const P_CLOSERS = { ADDRESS:1, ARTICLE:1, ASIDE:1, BLOCKQUOTE:1, DETAILS:1, DIV:1, DL:1, FIELDSET:1,
+  FIGCAPTION:1, FIGURE:1, FOOTER:1, FORM:1, H1:1, H2:1, H3:1, H4:1, H5:1, H6:1, HEADER:1, HGROUP:1,
+  HR:1, MAIN:1, MENU:1, NAV:1, OL:1, P:1, PRE:1, SECTION:1, TABLE:1, UL:1 };
+function parseHTML(html, doc, contextTag) {
+  html = String(html);
   const roots = [];
   const stack = [];
-  const attach = (node) => {
-    if (stack.length) stack[stack.length - 1].appendChild(node);
-    else roots.push(node);
+  const attachRaw = function (parent, node) {
+    node.parentNode = parent;
+    parent.childNodes.push(node);
+  };
+  const currentParent = function () { return stack.length ? stack[stack.length - 1] : null; };
+  const attach = function (node) {
+    const parent = currentParent();
+    if (parent) attachRaw(parent, node);
+    else { node.parentNode = null; roots.push(node); }
+    if (doc) setOwnerDocumentDeep(node, doc);
+  };
+  const closeImplied = function (tag) {
+    let closers = OPTIONAL_CLOSE[tag] ? OPTIONAL_CLOSE[tag].slice() : [];
+    if (P_CLOSERS[tag]) closers.push('P');
+    if (!closers.length) return;
+    // Only close if the candidate is open above the nearest scoping element.
+    for (let s = stack.length - 1; s >= 0; s--) {
+      if (closers.includes(stack[s].tagName)) { stack.length = s; return; }
+      if (['TABLE', 'SELECT', 'UL', 'OL', 'DL'].includes(stack[s].tagName) && tag !== 'TR' && tag !== 'TD' && tag !== 'TH') return;
+    }
   };
   let i = 0;
   while (i < html.length) {
     if (html.startsWith('<!--', i)) {
       const end = html.indexOf('-->', i + 4);
+      const data = end < 0 ? html.slice(i + 4) : html.slice(i + 4, end);
+      attach(new StasisComment(data));
       i = end < 0 ? html.length : end + 3;
+      continue;
+    }
+    if (html.startsWith('<![CDATA[', i)) {
+      const end = html.indexOf(']]>', i + 9);
+      const data = end < 0 ? html.slice(i + 9) : html.slice(i + 9, end);
+      if (data) attach(new StasisText(data));
+      i = end < 0 ? html.length : end + 3;
+      continue;
+    }
+    if (/^<!doctype/i.test(html.slice(i, i + 9))) {
+      const end = html.indexOf('>', i);
+      i = end < 0 ? html.length : end + 1;
+      continue;
+    }
+    if (html[i] === '<' && (html[i + 1] === '!' || html[i + 1] === '?')) {
+      const end = html.indexOf('>', i);
+      i = end < 0 ? html.length : end + 1;
       continue;
     }
     if (html[i] === '<') {
@@ -208,57 +1500,552 @@ function parseHTML(html, doc) {
         i += close[0].length;
         continue;
       }
-      const open = html.slice(i).match(/^<([a-zA-Z][\w-]*)((?:\s+[\w-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*)\s*(\/?)>/);
+      const open = html.slice(i).match(/^<([a-zA-Z][\w-]*)((?:\s+[^\s\/>=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*))?)*)\s*(\/?)>/);
       if (open) {
-        const el = new StasisElement(open[1]);
-        el.ownerDocument = doc || null;
-        const attrSrc = open[2] || '';
-        const attrRe = /([\w-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
-        let m;
-        while ((m = attrRe.exec(attrSrc)) !== null) {
-          const value = m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : '';
-          el.setAttribute(m[1], decodeEntities(value));
+        const tag = open[1].toUpperCase();
+        closeImplied(tag);
+        // Implied table structure.
+        const parent = currentParent();
+        if (tag === 'TR' && parent && parent.tagName === 'TABLE') {
+          const tbody = createElementInternal('tbody', doc);
+          attach(tbody);
+          stack.push(tbody);
+        } else if ((tag === 'TD' || tag === 'TH') && parent && parent.tagName === 'TABLE') {
+          const tbody = createElementInternal('tbody', doc);
+          attach(tbody);
+          stack.push(tbody);
+          const tr = createElementInternal('tr', doc);
+          attach(tr);
+          stack.push(tr);
+        } else if ((tag === 'TD' || tag === 'TH') && parent && (parent.tagName === 'TBODY' || parent.tagName === 'THEAD' || parent.tagName === 'TFOOT')) {
+          const tr = createElementInternal('tr', doc);
+          attach(tr);
+          stack.push(tr);
         }
+        const el = createElementInternal(open[1], doc);
+        const attrSrc = open[2] || '';
+        const attrRe = /([^\s\/>=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*)))?/g;
+        let m;
+        __stasisSuppressMutations++;
+        try {
+          while ((m = attrRe.exec(attrSrc)) !== null) {
+            const name = m[1].toLowerCase();
+            if (el.hasAttribute(name)) continue;
+            const value = m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : '';
+            el.setAttribute(name, decodeEntities(value));
+          }
+        } finally { __stasisSuppressMutations--; }
         attach(el);
-        if (!open[3] && !VOID_TAGS[el.tagName]) stack.push(el);
         i += open[0].length;
+        if (RAW_TEXT_TAGS[tag] || RCDATA_TAGS[tag]) {
+          const closeRe = new RegExp('</' + tag.toLowerCase() + '\\s*>', 'i');
+          const rest = html.slice(i);
+          const cm = rest.match(closeRe);
+          const content = cm ? rest.slice(0, cm.index) : rest;
+          if (content) {
+            const text = new StasisText(RCDATA_TAGS[tag] ? decodeEntities(content) : content);
+            attachRaw(el, text);
+            if (tag === 'TEXTAREA') { el._value = decodeEntities(content); }
+          }
+          i += cm ? cm.index + cm[0].length : rest.length;
+          continue;
+        }
+        if (!VOID_TAGS[tag]) stack.push(el);
         continue;
       }
     }
     const nextLt = html.indexOf('<', i + 1);
-    const text = html.slice(i, nextLt < 0 ? html.length : nextLt);
+    const end = nextLt < 0 ? html.length : nextLt;
+    const text = html.slice(i, end);
     if (text) attach(new StasisText(decodeEntities(text)));
-    i = nextLt < 0 ? html.length : nextLt;
+    i = end;
   }
   return roots;
 }
+function serializeNode(node) {
+  if (node.nodeType === 3) {
+    const parentTag = node.parentNode && node.parentNode.tagName;
+    if (parentTag && RAW_TEXT_TAGS[parentTag]) return node.data;
+    return escapeText(node.data);
+  }
+  if (node.nodeType === 8) return '<!--' + node.data + '-->';
+  if (node.nodeType === 11 || node.nodeType === 9) return node.childNodes.map(serializeNode).join('');
+  const tag = node.localName || node.tagName.toLowerCase();
+  const attrs = Object.keys(node._attrs).map(k => ' ' + k + '="' + escapeAttr(node._attrs[k]) + '"').join('');
+  if (VOID_TAGS[node.tagName]) return '<' + tag + attrs + '>';
+  return '<' + tag + attrs + '>' + node.childNodes.map(serializeNode).join('') + '</' + tag + '>';
+}
+
+// ---- Computed style: inline plus simple stylesheet cascade, no layout ----
+const BLOCK_TAGS = { ADDRESS:1, ARTICLE:1, ASIDE:1, BLOCKQUOTE:1, BODY:1, DD:1, DETAILS:1, DIV:1, DL:1,
+  DT:1, FIELDSET:1, FIGCAPTION:1, FIGURE:1, FOOTER:1, FORM:1, H1:1, H2:1, H3:1, H4:1, H5:1, H6:1,
+  HEADER:1, HR:1, HTML:1, LI:1, MAIN:1, NAV:1, OL:1, P:1, PRE:1, SECTION:1, TABLE:1, UL:1 };
+function specificityOf(selector) {
+  let ids = 0, classes = 0, tags = 0;
+  for (const group of splitSelectorGroups(selector)) {
+    for (const part of parseComplexSelector(group)) {
+      const c = part.compound;
+      ids += (c.match(/#/g) || []).length;
+      classes += (c.match(/\.|\[|:/g) || []).length;
+      if (/^[a-zA-Z]/.test(c)) tags++;
+    }
+  }
+  return ids * 10000 + classes * 100 + tags;
+}
+function getComputedStyleImpl(el) {
+  const props = {
+    display: BLOCK_TAGS[el.tagName] ? 'block' : (el.tagName === 'LI' ? 'list-item' : 'inline'),
+    visibility: 'visible', opacity: '1', position: 'static', color: 'rgb(0, 0, 0)',
+    'font-size': '16px', 'font-family': 'sans-serif', 'line-height': 'normal',
+    width: 'auto', height: 'auto', margin: '0px', padding: '0px',
+    'background-color': 'rgba(0, 0, 0, 0)', overflow: 'visible', 'z-index': 'auto',
+  };
+  if (el.hasAttribute && el.hasAttribute('hidden')) props.display = 'none';
+  const doc = el.ownerDocument;
+  if (doc) {
+    const rules = [];
+    let order = 0;
+    for (const styleEl of descendants(doc, []).filter(e => e.tagName === 'STYLE')) {
+      const css = styleEl.textContent.replace(/\/\*[\s\S]*?\*\//g, '');
+      const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
+      let m;
+      while ((m = ruleRe.exec(css)) !== null) {
+        rules.push({ selector: m[1].trim(), body: m[2], order: order++, specificity: specificityOf(m[1]) });
+      }
+    }
+    rules.sort((a, b) => a.specificity - b.specificity || a.order - b.order);
+    for (const rule of rules) {
+      let matched = false;
+      try { matched = matchSelector(el, rule.selector); } catch (e) { matched = false; }
+      if (!matched) continue;
+      for (const decl of rule.body.split(';')) {
+        const colon = decl.indexOf(':');
+        if (colon < 0) continue;
+        const name = decl.slice(0, colon).trim().toLowerCase();
+        const value = decl.slice(colon + 1).trim().replace(/\s*!important\s*$/, '');
+        if (name && value) props[name] = value;
+      }
+    }
+  }
+  if (el._styleDecl) {
+    for (const name of Object.keys(el._styleDecl._props)) props[name] = el._styleDecl._props[name];
+  }
+  const decl = new StasisStyleDeclaration(null);
+  decl._props = props;
+  return makeStyleProxy(decl);
+}
+
+// ---- TreeWalker and NodeIterator ----
+const NodeFilterImpl = {
+  FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3,
+  SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128,
+  SHOW_DOCUMENT: 256, SHOW_DOCUMENT_FRAGMENT: 1024,
+};
+function filterAccepts(walker, node) {
+  const bit = node.nodeType === 1 ? 1 : node.nodeType === 3 ? 4 : node.nodeType === 8 ? 128 : node.nodeType === 9 ? 256 : node.nodeType === 11 ? 1024 : 0;
+  if (walker.whatToShow !== 0xFFFFFFFF && !(walker.whatToShow & bit)) return NodeFilterImpl.FILTER_SKIP;
+  if (!walker.filter) return NodeFilterImpl.FILTER_ACCEPT;
+  const result = typeof walker.filter === 'function' ? walker.filter(node) : walker.filter.acceptNode(node);
+  return result === undefined ? NodeFilterImpl.FILTER_ACCEPT : result;
+}
+function preorderList(root) {
+  const out = [];
+  const walk = function (n) { out.push(n); for (const c of n.childNodes) walk(c); };
+  walk(root);
+  return out;
+}
+class StasisTreeWalker {
+  constructor(root, whatToShow, filter) {
+    this.root = root;
+    this.whatToShow = whatToShow === undefined ? 0xFFFFFFFF : whatToShow;
+    this.filter = filter || null;
+    this.currentNode = root;
+  }
+  nextNode() {
+    const list = preorderList(this.root);
+    let i = list.indexOf(this.currentNode);
+    while (++i < list.length) {
+      const verdict = filterAccepts(this, list[i]);
+      if (verdict === NodeFilterImpl.FILTER_ACCEPT) { this.currentNode = list[i]; return list[i]; }
+      if (verdict === NodeFilterImpl.FILTER_REJECT) {
+        const rejected = list[i];
+        while (i + 1 < list.length && rejected.contains(list[i + 1])) i++;
+      }
+    }
+    return null;
+  }
+  previousNode() {
+    const list = preorderList(this.root);
+    let i = list.indexOf(this.currentNode);
+    while (--i >= 0) {
+      if (filterAccepts(this, list[i]) === NodeFilterImpl.FILTER_ACCEPT) { this.currentNode = list[i]; return list[i]; }
+    }
+    return null;
+  }
+  parentNode() {
+    let n = this.currentNode.parentNode;
+    while (n && n !== this.root.parentNode) {
+      if (filterAccepts(this, n) === NodeFilterImpl.FILTER_ACCEPT) { this.currentNode = n; return n; }
+      if (n === this.root) break;
+      n = n.parentNode;
+    }
+    return null;
+  }
+  firstChild() {
+    for (const child of this.currentNode.childNodes) {
+      if (filterAccepts(this, child) === NodeFilterImpl.FILTER_ACCEPT) { this.currentNode = child; return child; }
+    }
+    return null;
+  }
+  nextSibling() {
+    let n = this.currentNode.nextSibling;
+    while (n) {
+      if (filterAccepts(this, n) === NodeFilterImpl.FILTER_ACCEPT) { this.currentNode = n; return n; }
+      n = n.nextSibling;
+    }
+    return null;
+  }
+  previousSibling() {
+    let n = this.currentNode.previousSibling;
+    while (n) {
+      if (filterAccepts(this, n) === NodeFilterImpl.FILTER_ACCEPT) { this.currentNode = n; return n; }
+      n = n.previousSibling;
+    }
+    return null;
+  }
+}
+class StasisNodeIterator {
+  constructor(root, whatToShow, filter) {
+    this.root = root;
+    this.whatToShow = whatToShow === undefined ? 0xFFFFFFFF : whatToShow;
+    this.filter = filter || null;
+    this.referenceNode = root;
+    this.pointerBeforeReferenceNode = true;
+  }
+  nextNode() {
+    const list = preorderList(this.root);
+    let i = list.indexOf(this.referenceNode);
+    if (!this.pointerBeforeReferenceNode) i++;
+    while (i < list.length) {
+      if (filterAccepts(this, list[i]) === NodeFilterImpl.FILTER_ACCEPT) {
+        this.referenceNode = list[i];
+        this.pointerBeforeReferenceNode = false;
+        return list[i];
+      }
+      i++;
+    }
+    return null;
+  }
+  previousNode() {
+    const list = preorderList(this.root);
+    let i = list.indexOf(this.referenceNode);
+    if (this.pointerBeforeReferenceNode) i--;
+    while (i >= 0) {
+      if (filterAccepts(this, list[i]) === NodeFilterImpl.FILTER_ACCEPT) {
+        this.referenceNode = list[i];
+        this.pointerBeforeReferenceNode = true;
+        return list[i];
+      }
+      i--;
+    }
+    return null;
+  }
+  detach() {}
+}
+
+// ---- Range and Selection (minimal, documented) ----
+// Supports setStart/setEnd/selectNode/selectNodeContents/collapse,
+// commonAncestorContainer, toString, and extract/clone/delete contents when
+// the range covers whole child nodes of one parent or a slice of one text
+// node. Cross-parent partial extraction throws rather than approximating.
+class StasisRange {
+  constructor() {
+    this.startContainer = null; this.startOffset = 0;
+    this.endContainer = null; this.endOffset = 0;
+  }
+  setStart(node, offset) { this.startContainer = node; this.startOffset = offset; }
+  setEnd(node, offset) { this.endContainer = node; this.endOffset = offset; }
+  setStartBefore(node) { this.setStart(node.parentNode, node.parentNode.childNodes.indexOf(node)); }
+  setStartAfter(node) { this.setStart(node.parentNode, node.parentNode.childNodes.indexOf(node) + 1); }
+  setEndBefore(node) { this.setEnd(node.parentNode, node.parentNode.childNodes.indexOf(node)); }
+  setEndAfter(node) { this.setEnd(node.parentNode, node.parentNode.childNodes.indexOf(node) + 1); }
+  selectNode(node) { this.setStartBefore(node); this.setEndAfter(node); }
+  selectNodeContents(node) {
+    this.setStart(node, 0);
+    this.setEnd(node, node.nodeType === 3 ? node.data.length : node.childNodes.length);
+  }
+  collapse(toStart) {
+    if (toStart) { this.endContainer = this.startContainer; this.endOffset = this.startOffset; }
+    else { this.startContainer = this.endContainer; this.startOffset = this.endOffset; }
+  }
+  get collapsed() { return this.startContainer === this.endContainer && this.startOffset === this.endOffset; }
+  get commonAncestorContainer() {
+    let a = this.startContainer, b = this.endContainer;
+    if (!a || !b) return null;
+    const ancestors = [];
+    while (a) { ancestors.push(a); a = a.parentNode; }
+    while (b) { if (ancestors.includes(b)) return b; b = b.parentNode; }
+    return null;
+  }
+  toString() {
+    if (!this.startContainer) return '';
+    if (this.startContainer === this.endContainer && this.startContainer.nodeType === 3) {
+      return this.startContainer.data.slice(this.startOffset, this.endOffset);
+    }
+    const nodes = this._coveredNodes();
+    return nodes.map(n => n.textContent).join('');
+  }
+  _coveredNodes() {
+    if (this.startContainer === this.endContainer && this.startContainer.nodeType !== 3) {
+      return this.startContainer.childNodes.slice(this.startOffset, this.endOffset);
+    }
+    if (this.startContainer && this.startContainer.parentNode === this.endContainer) {
+      const parent = this.endContainer;
+      const startIndex = parent.childNodes.indexOf(this.startContainer);
+      return parent.childNodes.slice(startIndex, this.endOffset);
+    }
+    throw new Error('NotSupportedError: range contents across parents are a documented Stasis subset gap');
+  }
+  cloneContents() {
+    const frag = new StasisDocumentFragment();
+    if (this.startContainer === this.endContainer && this.startContainer.nodeType === 3) {
+      frag.appendChild(new StasisText(this.toString()));
+      return frag;
+    }
+    for (const node of this._coveredNodes()) frag.appendChild(cloneNodeImpl(node, true));
+    return frag;
+  }
+  extractContents() {
+    const frag = new StasisDocumentFragment();
+    if (this.startContainer === this.endContainer && this.startContainer.nodeType === 3) {
+      const text = this.toString();
+      this.startContainer.data = this.startContainer.data.slice(0, this.startOffset) + this.startContainer.data.slice(this.endOffset);
+      frag.appendChild(new StasisText(text));
+      this.collapse(true);
+      return frag;
+    }
+    for (const node of this._coveredNodes().slice()) frag.appendChild(node);
+    return frag;
+  }
+  deleteContents() { this.extractContents(); }
+  cloneRange() {
+    const r = new StasisRange();
+    r.startContainer = this.startContainer; r.startOffset = this.startOffset;
+    r.endContainer = this.endContainer; r.endOffset = this.endOffset;
+    return r;
+  }
+}
+class StasisSelection {
+  constructor() { this._ranges = []; }
+  get rangeCount() { return this._ranges.length; }
+  get isCollapsed() { return !this._ranges.length || this._ranges[0].collapsed; }
+  get anchorNode() { return this._ranges.length ? this._ranges[0].startContainer : null; }
+  get anchorOffset() { return this._ranges.length ? this._ranges[0].startOffset : 0; }
+  get focusNode() { return this._ranges.length ? this._ranges[0].endContainer : null; }
+  get focusOffset() { return this._ranges.length ? this._ranges[0].endOffset : 0; }
+  getRangeAt(i) {
+    if (i >= this._ranges.length) throw new Error('IndexSizeError: no range at index ' + i);
+    return this._ranges[i];
+  }
+  addRange(range) { this._ranges = [range]; }
+  removeAllRanges() { this._ranges = []; }
+  collapse(node, offset) {
+    const r = new StasisRange();
+    r.setStart(node, offset || 0);
+    r.collapse(true);
+    this._ranges = [r];
+  }
+  selectAllChildren(node) {
+    const r = new StasisRange();
+    r.selectNodeContents(node);
+    this._ranges = [r];
+  }
+  toString() { return this._ranges.map(r => r.toString()).join(''); }
+}
+
+// ---- Storage and cookies, guest-side ----
+class StasisStorage {
+  constructor() { this._data = {}; }
+  get length() { return Object.keys(this._data).length; }
+  key(i) { return Object.keys(this._data)[i] === undefined ? null : Object.keys(this._data)[i]; }
+  getItem(name) { name = String(name); return name in this._data ? this._data[name] : null; }
+  setItem(name, value) { this._data[String(name)] = String(value); }
+  removeItem(name) { delete this._data[String(name)]; }
+  clear() { this._data = {}; }
+}
+function makeStorageProxy(storage) {
+  return new Proxy(storage, {
+    get(target, prop) {
+      if (prop in target || typeof prop === 'symbol') {
+        const v = target[prop];
+        return typeof v === 'function' ? v.bind(target) : v;
+      }
+      const v = target.getItem(prop);
+      return v === null ? undefined : v;
+    },
+    set(target, prop, value) { target.setItem(prop, value); return true; },
+    deleteProperty(target, prop) { target.removeItem(prop); return true; },
+  });
+}
+
+// ---- Document ----
 class StasisDocument extends StasisNode {
   constructor() {
     super(9);
     this.nodeName = '#document';
-    this.documentElement = new StasisElement('html');
-    this.head = new StasisElement('head');
-    this.body = new StasisElement('body');
-    this.documentElement.ownerDocument = this;
-    this.head.ownerDocument = this;
-    this.body.ownerDocument = this;
-    this.appendChild(this.documentElement);
-    this.documentElement.appendChild(this.head);
-    this.documentElement.appendChild(this.body);
+    this.readyState = 'complete';
+    this._cookieJar = {};
+    this._selection = new StasisSelection();
+    this.documentElement = createElementInternal('html', this);
+    this.head = createElementInternal('head', this);
+    this.body = createElementInternal('body', this);
+    __stasisSuppressMutations++;
+    try {
+      this.appendChild(this.documentElement);
+      this.documentElement.appendChild(this.head);
+      this.documentElement.appendChild(this.body);
+    } finally { __stasisSuppressMutations--; }
+    this.activeElement = this.body;
   }
-  createElement(tag) { const el = new StasisElement(tag); el.ownerDocument = this; return el; }
-  createElementNS(ns, tag) { return this.createElement(tag); }
-  createTextNode(data) { return new StasisText(data); }
+  createElement(tag) { return createElementInternal(tag, this); }
+  createElementNS(ns, tag) {
+    const el = createElementInternal(tag, this);
+    el.namespaceURI = String(ns);
+    return el;
+  }
+  createTextNode(data) { const t = new StasisText(data); t.ownerDocument = this; return t; }
+  createComment(data) { const c = new StasisComment(data); c.ownerDocument = this; return c; }
+  createDocumentFragment() { const f = new StasisDocumentFragment(); f.ownerDocument = this; return f; }
+  createRange() { return new StasisRange(); }
+  createTreeWalker(root, whatToShow, filter) { return new StasisTreeWalker(root, whatToShow, filter); }
+  createNodeIterator(root, whatToShow, filter) { return new StasisNodeIterator(root, whatToShow, filter); }
+  createEvent() { return new StasisEvent(''); }
   getElementById(id) { return descendants(this, []).find(el => el.id === id) || null; }
-  querySelector(selector) { return queryAll(this, selector)[0] || null; }
-  querySelectorAll(selector) { return queryAll(this, selector); }
+  get title() {
+    const t = descendants(this, []).find(el => el.tagName === 'TITLE');
+    return t ? t.textContent : '';
+  }
+  set title(value) {
+    let t = descendants(this, []).find(el => el.tagName === 'TITLE');
+    if (!t) {
+      t = this.createElement('title');
+      this.head.appendChild(t);
+    }
+    t.textContent = String(value);
+  }
+  get forms() { return descendants(this, []).filter(el => el.tagName === 'FORM'); }
+  get images() { return descendants(this, []).filter(el => el.tagName === 'IMG'); }
+  get links() { return descendants(this, []).filter(el => el.tagName === 'A' && el.hasAttribute('href')); }
+  get scripts() { return descendants(this, []).filter(el => el.tagName === 'SCRIPT'); }
+  get cookie() {
+    const now = __stasisNow();
+    const parts = [];
+    for (const name of Object.keys(this._cookieJar)) {
+      const entry = this._cookieJar[name];
+      if (entry.expires !== null && entry.expires <= now) { delete this._cookieJar[name]; continue; }
+      parts.push(name + '=' + entry.value);
+    }
+    return parts.join('; ');
+  }
+  set cookie(value) {
+    const parts = String(value).split(';').map(s => s.trim());
+    const first = parts.shift();
+    const eq = first.indexOf('=');
+    if (eq < 0) return;
+    const name = first.slice(0, eq).trim();
+    const val = first.slice(eq + 1).trim();
+    let expires = null, path = '/', maxAge = null;
+    for (const part of parts) {
+      const i = part.indexOf('=');
+      const k = (i < 0 ? part : part.slice(0, i)).trim().toLowerCase();
+      const v = i < 0 ? '' : part.slice(i + 1).trim();
+      if (k === 'expires') { const t = Date.parse(v); if (!isNaN(t)) expires = t; }
+      else if (k === 'max-age') maxAge = Number(v);
+      else if (k === 'path') path = v;
+    }
+    if (maxAge !== null && !isNaN(maxAge)) expires = __stasisNow() + maxAge * 1000;
+    if (expires !== null && expires <= __stasisNow()) { delete this._cookieJar[name]; return; }
+    this._cookieJar[name] = { value: val, expires, path };
+  }
+  getSelection() { return this._selection; }
+  // Lifecycle: open clears the body and sets loading, write parses into the
+  // body, close moves interactive, fires DOMContentLoaded, then on a guest
+  // timer completes and fires load. Ordering with guest timers is therefore
+  // deterministic against the injected host clock.
+  open() {
+    this.readyState = 'loading';
+    this.body.innerHTML = '';
+    return this;
+  }
+  write(html) {
+    const nodes = parseHTML(String(html), this, 'body');
+    for (const node of nodes) this.body.appendChild(node);
+  }
+  close() {
+    const doc = this;
+    this.readyState = 'interactive';
+    this.dispatchEvent(new StasisEvent('readystatechange', { bubbles: false }));
+    this.dispatchEvent(new StasisEvent('DOMContentLoaded', { bubbles: true }));
+    globalThis.setTimeout(function () {
+      doc.readyState = 'complete';
+      doc.dispatchEvent(new StasisEvent('readystatechange', { bubbles: false }));
+      globalThis.dispatchEvent(new StasisEvent('load', { bubbles: false }));
+      doc.dispatchEvent(new StasisEvent('load', { bubbles: false }));
+    }, 0);
+  }
 }
 globalThis.document = new StasisDocument();
 globalThis.window = globalThis;
+globalThis.self = globalThis;
 globalThis.Node = StasisNode;
 globalThis.Element = StasisElement;
-globalThis.HTMLElement = StasisElement;
+globalThis.HTMLElement = StasisHTMLElement;
+globalThis.HTMLInputElement = StasisHTMLInputElement;
+globalThis.HTMLTextAreaElement = StasisHTMLTextAreaElement;
+globalThis.HTMLSelectElement = StasisHTMLSelectElement;
+globalThis.HTMLOptionElement = StasisHTMLOptionElement;
+globalThis.HTMLButtonElement = StasisHTMLButtonElement;
+globalThis.HTMLFormElement = StasisHTMLFormElement;
+globalThis.HTMLAnchorElement = StasisHTMLAnchorElement;
+globalThis.HTMLSlotElement = StasisHTMLSlotElement;
 globalThis.Text = StasisText;
-globalThis.__stasisDomVersion = '0';
+globalThis.Comment = StasisComment;
+globalThis.DocumentFragment = StasisDocumentFragment;
+globalThis.ShadowRoot = StasisDocumentFragment;
+globalThis.Document = StasisDocument;
+globalThis.Event = StasisEvent;
+globalThis.CustomEvent = StasisCustomEvent;
+globalThis.MutationObserver = StasisMutationObserver;
+globalThis.FormData = StasisFormData;
+globalThis.NodeFilter = NodeFilterImpl;
+globalThis.Range = StasisRange;
+globalThis.Selection = StasisSelection;
+globalThis.Storage = StasisStorage;
+globalThis.localStorage = makeStorageProxy(new StasisStorage());
+globalThis.sessionStorage = makeStorageProxy(new StasisStorage());
+globalThis.customElements = {
+  define: defineCustomElement,
+  get: function (name) { return __stasisCustomElements[String(name).toLowerCase()]; },
+  whenDefined: function (name) {
+    name = String(name).toLowerCase();
+    if (__stasisCustomElements[name]) return Promise.resolve(__stasisCustomElements[name]);
+    return new Promise(function (resolve) {
+      (__stasisCustomWaiters[name] = __stasisCustomWaiters[name] || []).push(resolve);
+    });
+  },
+  upgrade: function (root) {
+    for (const el of descendants(root, [])) {
+      const ctor = __stasisCustomElements[el.localName];
+      if (ctor && !el._isCustom) {
+        Object.setPrototypeOf(el, ctor.prototype);
+        el._isCustom = true;
+        if (el.isConnected) fireConnected(el);
+      }
+    }
+  },
+};
+globalThis.getComputedStyle = getComputedStyleImpl;
+globalThis.getSelection = function () { return globalThis.document.getSelection(); };
+globalThis.__stasisDomVersion = '1';
 'stasis-guest-ready';
 `;

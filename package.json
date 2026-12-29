@@ -1,9 +1,9 @@
 {
-  "name": "stasis-engine",
-  "version": "0.2.0",
-  "description": "Stasis Engine: freeze a running JavaScript runtime and revive it in another process. QuickJS in WebAssembly, snapshotable linear memory, guest DOM.",
+  "name": "stasis-x5-engine",
+  "version": "0.3.0",
+  "description": "Stasis X5 Engine: freeze a running JavaScript runtime and revive it in another process. QuickJS in WebAssembly, snapshotable linear memory, guest DOM.",
   "scripts": {
-    "test": "node --test test/engine.test.mjs",
+    "test": "node --test test/engine.test.mjs test/dom.test.mjs",
     "bench": "node bench/benchmark.mjs"
   },
   "keywords": [

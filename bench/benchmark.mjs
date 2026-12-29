@@ -36,7 +36,7 @@ async function measure(label, setupCode) {
   };
 }
 
-const small = await measure('small state (guest DOM v0, no app state)', `
+const small = await measure('small state (guest DOM v1, no app state)', `
   document.body.innerHTML = '<button id="btn">Go</button>';
   globalThis.counter = (() => { let n = 0; return { inc() { return ++n; } }; })();
 `);

@@ -186,7 +186,14 @@ export async function createEngine({ host = {}, clock = () => Date.now(), memory
   const { q, ctx } = await makeInstance(memoryBytes);
   registerHost(ctx, host, clock);
   const engine = new Engine({ q, ctx, host, clock });
-  engine.eval(GUEST_BOOTSTRAP);
+  // Strip comment-only lines and indentation before eval: the bootstrap
+  // source and its compiled form live in the snapshotable heap, so every
+  // byte here is paid per suspended tab.
+  const bootstrap = GUEST_BOOTSTRAP.split('\n')
+    .filter((line) => !/^\s*\/\//.test(line))
+    .map((line) => line.replace(/^\s+/, ''))
+    .join('\n');
+  engine.eval(bootstrap);
   return engine;
 }
 

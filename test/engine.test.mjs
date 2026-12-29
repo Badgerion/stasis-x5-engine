@@ -49,7 +49,7 @@ test('snapshot header carries format, host hash, checksums', async () => {
   engine.dispose();
 });
 
-test('guest DOM v0: parse, query, attributes, classList, mutation across restore', async () => {
+test('guest DOM v1: parse, query, attributes, classList, mutation across restore', async () => {
   const engine = await createEngine({ host });
   engine.eval(`
     document.body.innerHTML = '<div id="app" class="wrap dark"><p class="msg">Hello <b>world</b></p><ul><li>one</li><li class="sel">two</li></ul><br><input disabled></div>';
@@ -171,7 +171,7 @@ test('corrupted snapshot refused', async () => {
   );
 });
 
-test('Preact hooks state survives restore on guest DOM v0', async () => {
+test('Preact hooks state survives restore on guest DOM v1', async () => {
   const preactUmd = readFileSync(new URL('../node_modules/preact/dist/preact.umd.js', import.meta.url), 'utf8');
   const hooksUmd = readFileSync(new URL('../node_modules/preact/hooks/dist/hooks.umd.js', import.meta.url), 'utf8');
   let engine = await createEngine({ host });
