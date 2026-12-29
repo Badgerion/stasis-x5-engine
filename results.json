@@ -1,0 +1,56 @@
+{
+  "node": "v24.22.1",
+  "arch": "x64",
+  "platform": "linux",
+  "instantiateMs": 17.54,
+  "setupEvalMs": 17.91,
+  "hostPingBefore": "pong:42",
+  "snapshotRawBytes": 16777216,
+  "snapshotCopyMs": 15.62,
+  "nonzeroBytes": 105179,
+  "gzipBytes": 101399,
+  "gzipMs": 65.27,
+  "brotliBytes": 75419,
+  "brotliMs": 38.28,
+  "cycles": 100,
+  "finalCounter": 102,
+  "identityOkCycles": 100,
+  "listenerOkCycles": 100,
+  "cycleMsMedian": 20.02,
+  "cycleMsP95": 61.57,
+  "cycleMsMax": 80.75,
+  "hostPingAfterRestore": "pong:3",
+  "promiseAfterRestore": "resolved:seat-A1",
+  "hostLog": [
+    "before",
+    "after"
+  ],
+  "incremental": {
+    "changedBytes": 250,
+    "changedPages4k": 9,
+    "pageDiffBytes": 36864,
+    "changedPagesBrotliBytes": 11191,
+    "xorGzipBytes": 16786,
+    "xorBrotliBytes": 429
+  },
+  "growth": {
+    "snapshotBytesAfter20MiBAlloc": 26411008,
+    "restoredBigLength": 20971520,
+    "restoredBigSample": 7,
+    "counterStill": 102
+  },
+  "crossProcess": {
+    "status": 0,
+    "stdout": "{\"pid\":2661,\"before\":102,\"after\":103,\"identity\":true}",
+    "stderr": ""
+  },
+  "economics": {
+    "rawPerTabMiB": 16,
+    "brotliPerTabKiB": 73.7,
+    "brotli1000TabsMiB": 71.9,
+    "brotli100kTabsGiB": 7.02,
+    "raw100kTabsGiB": 1562.5,
+    "dataMovedPerCycleBrotliKiB": 147.3,
+    "dataMovedPerCycleIncrementalKiB": 36
+  }
+}

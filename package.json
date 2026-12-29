@@ -1,0 +1,17 @@
+{
+  "name": "hollow-snapshot-experiment",
+  "version": "0.1.0",
+  "description": "Research experiment: JavaScript runtime snapshots via QuickJS in WebAssembly linear memory",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "preact": "^10.29.8",
+    "quickjs-emscripten": "^0.32.0"
+  },
+  "private": true,
+  "type": "module"
+}
