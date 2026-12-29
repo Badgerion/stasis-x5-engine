@@ -1,0 +1,745 @@
+// Stasis X5 engine core, Rust host.
+//
+// Guest: QuickJS compiled to WebAssembly (guest/shim.c over vendored
+// QuickJS, built as a WASI reactor). The entire guest heap lives in WASM
+// linear memory. snapshot() serializes that memory with the shared v2
+// header, as a full image or a dirty-page diff against a shared base.
+// restore creates or checks out a WASM instance, re-registers host
+// functions in identical deterministic order, verifies the host table hash
+// and engine ABI, then overwrites linear memory with the snapshot image.
+//
+// Host boundary: host functions are not in the snapshot. The guest heap
+// stores host ids, so registration order is part of the format. The table
+// is sorted by name, internal primitives first, hashed into the header.
+// Restore with a different table is refused with a named error.
+//
+// Why wasmtime plus our own QuickJS WASM build, not rquickjs native:
+// native QuickJS heap objects live in host process memory with host
+// pointers, so there is no linear memory image to serialize. The snapshot
+// mechanism requires the guest heap inside WASM linear memory. Driving the
+// old Emscripten module through wasmtime was rejected: its imports and
+// exports are minified and its runtime glue is JavaScript, so the Rust
+// host would reimplement an undocumented ABI. Our shim exports named
+// functions and imports exactly two host primitives.
+use crate::format::*;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use wasmtime::{Caller, Engine as WasmEngine, Linker, Memory, Module, Store, TypedFunc};
+
+pub const HOST_TABLE_VERSION: u32 = 2;
+pub const BASE_VERSION: u32 = 1;
+pub const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+
+const GUEST_WASM: &[u8] = include_bytes!("../../../assets/guest.wasm");
+const GUEST_BOOTSTRAP: &str = include_str!("../../../assets/guest.js");
+const INTERNAL_HOST: [&str; 1] = ["__stasisNow"];
+
+pub type HostFn = Arc<dyn Fn(&[Value]) -> std::result::Result<Value, String> + Send + Sync>;
+pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
+pub type HostTable = Vec<(String, HostFn)>;
+
+pub fn host_table(mut entries: Vec<(String, HostFn)>) -> HostTable {
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+pub fn system_clock() -> Clock {
+    Arc::new(|| {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0)
+    })
+}
+
+pub fn host_table_description(host: &HostTable) -> Value {
+    json!({
+        "version": HOST_TABLE_VERSION,
+        "internal": INTERNAL_HOST,
+        "user": host.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+    })
+}
+pub fn host_table_hash(host: &HostTable) -> String {
+    sha256_hex(host_table_description(host).to_string().as_bytes())
+}
+
+struct HostState {
+    host: HostTable,
+    clock: Clock,
+    cache: Option<(i32, Vec<u8>)>,
+}
+
+fn wasm_engine() -> &'static WasmEngine {
+    static ENGINE: OnceLock<WasmEngine> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        let mut config = wasmtime::Config::new();
+        WasmEngine::new(&config).expect("wasmtime engine")
+    })
+}
+fn guest_module() -> &'static Module {
+    static MODULE: OnceLock<Module> = OnceLock::new();
+    MODULE.get_or_init(|| {
+        // Compiled-module disk cache: cranelift compilation of the guest
+        // costs about a second per process, deserializing is milliseconds.
+        // Cache key is the guest wasm hash; a stale or foreign cache file
+        // fails deserialize and falls back to compilation.
+        let cache_path = std::env::var_os("STASIS_X5_CACHE_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache/stasis-x5")))
+            .map(|dir| dir.join(format!("guest-{}.cwasm", &sha256_hex(GUEST_WASM)[..16])));
+        if let Some(path) = &cache_path {
+            if path.exists() {
+                if let Ok(module) = unsafe { Module::deserialize_file(wasm_engine(), path) } {
+                    return module;
+                }
+            }
+        }
+        let module = Module::new(wasm_engine(), GUEST_WASM).expect("guest module");
+        if let Some(path) = &cache_path {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Ok(bytes) = module.serialize() {
+                let _ = std::fs::write(path, bytes);
+            }
+        }
+        module
+    })
+}
+
+struct Instance {
+    store: Store<HostState>,
+    memory: Memory,
+    eval_fn: TypedFunc<(i32, i32), i32>,
+    alloc_fn: TypedFunc<i32, i32>,
+    free_fn: TypedFunc<i32, ()>,
+    result_ptr_fn: TypedFunc<(), i32>,
+    result_len_fn: TypedFunc<(), i32>,
+    register_fn: TypedFunc<(i32, i32, i32), i32>,
+}
+
+fn make_instance(host: HostTable, clock: Clock) -> Result<Instance> {
+    let engine = wasm_engine();
+    let mut linker = Linker::new(engine);
+    linker
+        .func_wrap("env", "stasis_now", |caller: Caller<'_, HostState>| -> f64 {
+            (caller.data().clock)()
+        })
+        .map_err(wrap_err)?;
+    linker
+        .func_wrap(
+            "env",
+            "stasis_host_call",
+            |mut caller: Caller<'_, HostState>, seq: i32, id: i32, args_ptr: i32, args_len: i32, out_ptr: i32, out_cap: i32| -> i32 {
+                if let Some((cached_seq, bytes)) = caller.data().cache.clone() {
+                    if cached_seq == seq {
+                        if out_cap > 0 {
+                            let memory = caller.get_export("memory").unwrap().into_memory().unwrap();
+                            let n = bytes.len().min(out_cap as usize);
+                            let _ = memory.write(&mut caller, out_ptr as usize, &bytes[..n]);
+                            return n as i32;
+                        }
+                        return bytes.len() as i32;
+                    }
+                }
+                let memory = caller.get_export("memory").unwrap().into_memory().unwrap();
+                let mut buf = vec![0u8; args_len.max(0) as usize];
+                let _ = memory.read(&caller, args_ptr as usize, &mut buf);
+                let args: Vec<Value> = serde_json::from_slice(&buf).unwrap_or_default();
+                let result = match caller.data().host.get(id as usize) {
+                    Some((_, f)) => match f(&args) {
+                        Ok(v) if v.is_null() && false => json!({"u": 1}),
+                        Ok(v) => json!({"v": v}),
+                        Err(e) => json!({"e": e}),
+                    },
+                    None => json!({"e": format!("unknown host id {id}")}),
+                };
+                let bytes = result.to_string().into_bytes();
+                let len = bytes.len() as i32;
+                caller.data_mut().cache = Some((seq, bytes));
+                len
+            },
+        )
+        .map_err(wrap_err)?;
+    // Minimal WASI stubs: the guest only needs these four imports.
+    linker.func_wrap("wasi_snapshot_preview1", "fd_write", |_: Caller<'_, HostState>, _: i32, _: i32, _: i32, _: i32| -> i32 { 0 }).map_err(wrap_err)?;
+    linker.func_wrap("wasi_snapshot_preview1", "fd_close", |_: Caller<'_, HostState>, _: i32| -> i32 { 0 }).map_err(wrap_err)?;
+    linker.func_wrap("wasi_snapshot_preview1", "fd_seek", |_: Caller<'_, HostState>, _: i32, _: i64, _: i32, _: i32| -> i32 { 0 }).map_err(wrap_err)?;
+    linker.func_wrap("wasi_snapshot_preview1", "clock_time_get", |_: Caller<'_, HostState>, _: i32, _: i64, _: i32| -> i32 { 0 }).map_err(wrap_err)?;
+
+    let mut store = Store::new(engine, HostState { host, clock, cache: None });
+    let instance = linker.instantiate(&mut store, guest_module()).map_err(wrap_err)?;
+    if let Ok(init) = instance.get_typed_func::<(), ()>(&mut store, "_initialize") {
+        init.call(&mut store, ()).map_err(wrap_err)?;
+    }
+    let memory = instance.get_memory(&mut store, "memory").ok_or_else(|| StasisSnapshotError::new("bad-guest", "guest has no memory export"))?;
+    let init_fn: TypedFunc<(), i32> = instance.get_typed_func(&mut store, "stasis_init").map_err(wrap_err)?;
+    let eval_fn: TypedFunc<(i32, i32), i32> = instance.get_typed_func(&mut store, "stasis_eval").map_err(wrap_err)?;
+    let alloc_fn: TypedFunc<i32, i32> = instance.get_typed_func(&mut store, "stasis_alloc").map_err(wrap_err)?;
+    let free_fn: TypedFunc<i32, ()> = instance.get_typed_func(&mut store, "stasis_free").map_err(wrap_err)?;
+    let result_ptr_fn: TypedFunc<(), i32> = instance.get_typed_func(&mut store, "stasis_result_ptr").map_err(wrap_err)?;
+    let result_len_fn: TypedFunc<(), i32> = instance.get_typed_func(&mut store, "stasis_result_len").map_err(wrap_err)?;
+    let register_fn: TypedFunc<(i32, i32, i32), i32> = instance.get_typed_func(&mut store, "stasis_register_host").map_err(wrap_err)?;
+    init_fn.call(&mut store, ()).map_err(wrap_err)?;
+    let mut inst = Instance { store, memory, eval_fn, alloc_fn, free_fn, result_ptr_fn, result_len_fn, register_fn };
+    register_host(&mut inst)?;
+    Ok(inst)
+}
+
+fn wrap_err(e: impl std::fmt::Display) -> StasisSnapshotError {
+    StasisSnapshotError::new("guest-error", e.to_string())
+}
+
+fn register_host(inst: &mut Instance) -> Result<()> {
+    let names: Vec<String> = inst.store.data().host.iter().map(|(n, _)| n.clone()).collect();
+    for (id, name) in names.iter().enumerate() {
+        let ptr = inst.alloc_fn.call(&mut inst.store, name.len() as i32).map_err(wrap_err)?;
+        inst.memory.write(&mut inst.store, ptr as usize, name.as_bytes()).map_err(wrap_err)?;
+        inst.register_fn.call(&mut inst.store, (id as i32, ptr, name.len() as i32)).map_err(wrap_err)?;
+        inst.free_fn.call(&mut inst.store, ptr).map_err(wrap_err)?;
+    }
+    Ok(())
+}
+
+fn bootstrap_code() -> String {
+    GUEST_BOOTSTRAP
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .map(|line| line.trim_start())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// Shared base cache, cap 4, one materialized image plus page index per base.
+struct BaseInfo {
+    id: String,
+    bytes_len: usize,
+    header: Header,
+    memory: Vec<u8>,
+    page_hashes: Vec<u64>,
+}
+fn base_cache() -> &'static Mutex<Vec<Arc<BaseInfo>>> {
+    static CACHE: OnceLock<Mutex<Vec<Arc<BaseInfo>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+fn base_info_from_bytes(bytes: &[u8]) -> Result<Arc<BaseInfo>> {
+    let id = snapshot_id(bytes);
+    {
+        let cache = base_cache().lock().unwrap();
+        if let Some(found) = cache.iter().find(|b| b.id == id) {
+            return Ok(found.clone());
+        }
+    }
+    let (header, image) = decode_snapshot(bytes)?;
+    if header.kind != "base" && header.kind != "full" {
+        return Err(StasisSnapshotError::new("bad-kind", format!("shared base must be a base or full snapshot, got {}", header.kind)));
+    }
+    let info = Arc::new(BaseInfo {
+        id,
+        bytes_len: bytes.len(),
+        page_hashes: page_hash_index(&image, PAGE_SIZE),
+        header,
+        memory: image,
+    });
+    let mut cache = base_cache().lock().unwrap();
+    cache.retain(|b| b.id != info.id);
+    cache.push(info.clone());
+    while cache.len() > 4 {
+        cache.remove(0);
+    }
+    Ok(info)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FreezeStats {
+    pub kind: String,
+    pub bytes: usize,
+    pub dirty_page_count: Option<usize>,
+    pub total_pages: usize,
+    pub freeze_ms: f64,
+}
+
+pub struct Engine {
+    inst: Option<Instance>,
+    host: HostTable,
+    base: Option<Arc<BaseInfo>>,
+    pool_record: Option<Box<PoolRecord>>,
+    pub last_freeze_stats: Option<FreezeStats>,
+}
+
+impl Engine {
+    pub fn eval(&mut self, code: &str) -> Result<Value> {
+        let inst = self.inst.as_mut().ok_or_else(|| StasisSnapshotError::new("disposed", "engine disposed"))?;
+        let ptr = inst.alloc_fn.call(&mut inst.store, code.len() as i32 + 1).map_err(wrap_err)?;
+        let mut buf = code.as_bytes().to_vec(); buf.push(0);
+        inst.memory.write(&mut inst.store, ptr as usize, &buf).map_err(wrap_err)?;
+        let status = inst.eval_fn.call(&mut inst.store, (ptr, code.len() as i32)).map_err(wrap_err)?;
+        inst.free_fn.call(&mut inst.store, ptr).map_err(wrap_err)?;
+        let rptr = inst.result_ptr_fn.call(&mut inst.store, ()).map_err(wrap_err)?;
+        let rlen = inst.result_len_fn.call(&mut inst.store, ()).map_err(wrap_err)?;
+        let mut buf = vec![0u8; rlen.max(0) as usize];
+        inst.memory.read(&inst.store, rptr as usize, &mut buf).map_err(wrap_err)?;
+        let envelope: Value = serde_json::from_slice(&buf).unwrap_or_else(|_| json!({"u": 1}));
+        if status != 0 {
+            let msg = envelope.get("e").and_then(|v| v.as_str()).unwrap_or("guest error").to_string();
+            return Err(StasisSnapshotError::new("guest-error", format!("guest error: {msg}")));
+        }
+        if envelope.get("u").is_some() {
+            return Ok(Value::Null);
+        }
+        Ok(envelope.get("v").cloned().unwrap_or(Value::Null))
+    }
+
+    pub fn tick(&mut self) -> Result<Value> {
+        self.eval("__stasisRunTimers()")
+    }
+
+    fn memory_view(&self) -> &[u8] {
+        let inst = self.inst.as_ref().expect("engine disposed");
+        inst.memory.data(&inst.store)
+    }
+    pub fn memory_image(&self) -> Vec<u8> {
+        self.memory_view().to_vec()
+    }
+
+    pub fn dirty_pages(&self) -> (usize, usize) {
+        let memory = self.memory_view();
+        match &self.base {
+            Some(base) => {
+                let (dirty, index) = scan_dirty_pages(memory, &base.memory, &base.page_hashes);
+                (dirty.len(), index.len())
+            }
+            None => {
+                let total = memory.len().div_ceil(PAGE_SIZE);
+                (total, total)
+            }
+        }
+    }
+
+    pub fn snapshot_full(&mut self) -> Vec<u8> {
+        self.snapshot_full_kind("full", None)
+    }
+    fn snapshot_full_kind(&mut self, kind: &str, rebased_from: Option<String>) -> Vec<u8> {
+        let started = Instant::now();
+        let memory = self.memory_image();
+        let bytes = encode_snapshot(EncodeOptions {
+            kind,
+            memory: &memory,
+            host_table_version: HOST_TABLE_VERSION,
+            host_table_hash: host_table_hash(&self.host),
+            base_id: None,
+            base_version: if kind == "base" { Some(BASE_VERSION) } else { None },
+            chain_depth: 0,
+            diff_image: None,
+            page_size: None,
+            dirty_page_count: None,
+            image_page_hash: None,
+            rebased_from,
+        });
+        self.last_freeze_stats = Some(FreezeStats {
+            kind: kind.to_string(),
+            bytes: bytes.len(),
+            dirty_page_count: None,
+            total_pages: memory.len().div_ceil(PAGE_SIZE),
+            freeze_ms: started.elapsed().as_secs_f64() * 1000.0,
+        });
+        bytes
+    }
+
+    /// Default snapshot: dirty-page diff against the shared base, rebasing
+    /// to a fresh full image past the thresholds.
+    pub fn snapshot(&mut self) -> Vec<u8> {
+        self.snapshot_opts(false, true)
+    }
+    pub fn snapshot_opts(&mut self, full: bool, rebase: bool) -> Vec<u8> {
+        let base = match (&self.base, full) {
+            (Some(b), false) => b.clone(),
+            _ => return self.snapshot_full(),
+        };
+        let started = Instant::now();
+        let memory = self.memory_image();
+        let (dirty, index) = scan_dirty_pages(&memory, &base.memory, &base.page_hashes);
+        if rebase && dirty.len() as f64 / index.len() as f64 > REBASE_DIRTY_FRACTION {
+            let rebased_from = base.id.clone();
+            self.base = None;
+            return self.snapshot_full_kind("full", Some(rebased_from));
+        }
+        let bytes = encode_snapshot(EncodeOptions {
+            kind: "pagediff",
+            memory: &memory,
+            host_table_version: HOST_TABLE_VERSION,
+            host_table_hash: host_table_hash(&self.host),
+            base_id: Some(base.id.clone()),
+            base_version: base.header.base_version,
+            chain_depth: 0,
+            diff_image: Some(encode_page_diff(&memory, &base.memory, &dirty)),
+            page_size: Some(PAGE_SIZE),
+            dirty_page_count: Some(dirty.len()),
+            image_page_hash: Some(page_index_hash(&index)),
+            rebased_from: None,
+        });
+        if rebase && bytes.len() as f64 > REBASE_PAYLOAD_FRACTION * base.bytes_len as f64 {
+            let rebased_from = base.id.clone();
+            self.base = None;
+            return self.snapshot_full_kind("full", Some(rebased_from));
+        }
+        self.last_freeze_stats = Some(FreezeStats {
+            kind: "pagediff".to_string(),
+            bytes: bytes.len(),
+            dirty_page_count: Some(dirty.len()),
+            total_pages: index.len(),
+            freeze_ms: started.elapsed().as_secs_f64() * 1000.0,
+        });
+        bytes
+    }
+
+    pub fn snapshot_incremental(&mut self, base_chain: &[&[u8]]) -> Result<Vec<u8>> {
+        let (base_header, base_memory) = materialize_snapshot(base_chain)?;
+        if base_header.host_table_hash != host_table_hash(&self.host) {
+            return Err(StasisSnapshotError::new("host-table-mismatch", "incremental base was taken with a different host table"));
+        }
+        let chain_depth = base_header.chain_depth + 1;
+        if chain_depth > MAX_CHAIN_DEPTH {
+            return Err(StasisSnapshotError::new("chain-too-deep", format!("incremental chain depth {chain_depth} exceeds limit {MAX_CHAIN_DEPTH}: compact the chain or take a fresh full snapshot")));
+        }
+        let memory = self.memory_image();
+        let (dirty, index) = scan_dirty_pages(&memory, &base_memory, &page_hash_index(&base_memory, PAGE_SIZE));
+        Ok(encode_snapshot(EncodeOptions {
+            kind: "pagediff",
+            memory: &memory,
+            host_table_version: HOST_TABLE_VERSION,
+            host_table_hash: host_table_hash(&self.host),
+            base_id: Some(snapshot_id(base_chain[base_chain.len() - 1])),
+            base_version: base_header.base_version,
+            chain_depth,
+            diff_image: Some(encode_page_diff(&memory, &base_memory, &dirty)),
+            page_size: Some(PAGE_SIZE),
+            dirty_page_count: Some(dirty.len()),
+            image_page_hash: Some(page_index_hash(&index)),
+            rebased_from: None,
+        }))
+    }
+
+    /// Checkin to pool if pooled, else drop. The instance is never handed
+    /// out again without a full memory overwrite at checkout.
+    pub fn dispose(mut self) {
+        if let (Some(record), Some(inst)) = (self.pool_record.take(), self.inst.take()) {
+            let pool = record.pool.clone(); pool.checkin(record, inst);
+        }
+    }
+}
+
+pub fn create_engine(host: HostTable, clock: Clock) -> Result<Engine> {
+    let mut inst = make_instance(host.clone(), clock)?;
+    let mut engine = Engine { inst: Some(inst), host, base: None, pool_record: None, last_freeze_stats: None };
+    engine.eval(&bootstrap_code())?;
+    Ok(engine)
+}
+
+pub fn create_base_image(host: HostTable, clock: Clock) -> Result<Vec<u8>> {
+    let mut engine = create_engine(host, clock)?;
+    let bytes = engine.snapshot_full_kind("base", None);
+    base_info_from_bytes(&bytes)?;
+    Ok(bytes)
+}
+
+pub fn fork_engine(base: &[u8], host: HostTable, clock: Clock) -> Result<Engine> {
+    restore_engine(&[base], None, host, clock)
+}
+
+fn check_restore_headers(chain: &[&[u8]], host: &HostTable) -> Result<(Header, Header)> {
+    let first = decode_header(chain[0])?;
+    let last = decode_header(chain[chain.len() - 1])?;
+    for h in [&first, &last] {
+        if h.engine_abi.as_deref() != Some(ENGINE_ABI) {
+            return Err(StasisSnapshotError::new(
+                "engine-abi-mismatch",
+                format!("snapshot image ABI {:?} does not match this host ({ENGINE_ABI}): the container decodes, but the memory image belongs to another guest binary and restore is refused", h.engine_abi),
+            ));
+        }
+        if h.host_table_version != HOST_TABLE_VERSION || h.host_table_hash != host_table_hash(host) {
+            return Err(StasisSnapshotError::new("host-table-mismatch", "snapshot host table does not match the supplied host functions: restore refused rather than binding host ids to the wrong functions"));
+        }
+    }
+    if chain.len() == 2 && last.kind == "pagediff" && last.base_id.as_deref() != Some(&snapshot_id(chain[0])) {
+        return Err(StasisSnapshotError::new("base-mismatch", "pagediff baseId does not match the supplied base artifact"));
+    }
+    if last.kind == "pagediff" && first.kind == "base" && last.base_version != first.base_version {
+        return Err(StasisSnapshotError::new("base-version-mismatch", "pagediff base version does not match supplied base"));
+    }
+    Ok((first, last))
+}
+
+pub fn restore_engine(chain_in: &[&[u8]], base: Option<&[u8]>, host: HostTable, clock: Clock) -> Result<Engine> {
+    let mut chain: Vec<&[u8]> = chain_in.to_vec();
+    if let Some(base) = base {
+        if chain.len() == 1 && decode_header(chain[0])?.kind == "pagediff" {
+            chain = vec![base, chain[0]];
+        }
+    }
+    let (first, _last) = check_restore_headers(&chain, &host)?;
+    let engine_base = if first.kind == "base" { Some(base_info_from_bytes(chain[0])?) } else { None };
+    let memory = materialize_for_restore(&chain, engine_base.as_deref())?;
+    let mut inst = make_instance(host.clone(), clock)?;
+    overwrite_memory(&mut inst, &memory)?;
+    Ok(Engine { inst: Some(inst), host, base: engine_base, pool_record: None, last_freeze_stats: None })
+}
+
+// Materialize reusing the cached base image instead of re-decompressing
+// the base artifact on every restore.
+fn materialize_for_restore(chain: &[&[u8]], engine_base: Option<&BaseInfo>) -> Result<Vec<u8>> {
+    if let Some(info) = engine_base {
+        if chain.len() == 1 {
+            return Ok(info.memory.clone());
+        }
+        let mut memory = info.memory.clone();
+        let mut last_id = info.id.clone();
+        for bytes in &chain[1..] {
+            let (header, image) = decode_snapshot(bytes)?;
+            if header.chain_depth > MAX_CHAIN_DEPTH {
+                return Err(StasisSnapshotError::new("chain-too-deep", "snapshot chain too deep"));
+            }
+            if header.base_id.as_deref() != Some(&last_id) {
+                return Err(StasisSnapshotError::new("base-mismatch", "pagediff baseId does not match the supplied base artifact"));
+            }
+            apply_page_diff(&mut memory, &image, &header, Some(&info.page_hashes))?;
+            last_id = snapshot_id(bytes);
+        }
+        return Ok(memory);
+    }
+    Ok(materialize_snapshot(chain)?.1)
+}
+
+fn overwrite_memory(inst: &mut Instance, memory: &[u8]) -> Result<()> {
+    let heap_len = inst.memory.data_size(&inst.store);
+    if heap_len != memory.len() {
+        return Err(StasisSnapshotError::new("size-mismatch", format!("instance memory {heap_len} does not match snapshot memory {}", memory.len())));
+    }
+    // Full overwrite, every byte, before any guest eval: the tenant
+    // isolation boundary for pooled reuse.
+    inst.memory.data_mut(&mut inst.store).copy_from_slice(memory);
+    Ok(())
+}
+
+pub fn compact_chain(chain: &[&[u8]], host: &HostTable) -> Result<Vec<u8>> {
+    if chain.len() < 2 {
+        return Ok(chain[0].to_vec());
+    }
+    let base = base_info_from_bytes(chain[0])?;
+    let (header, memory) = materialize_snapshot(chain)?;
+    if header.host_table_hash != host_table_hash(host) {
+        return Err(StasisSnapshotError::new("host-table-mismatch", "chain was taken with a different host table"));
+    }
+    let (dirty, index) = scan_dirty_pages(&memory, &base.memory, &base.page_hashes);
+    if dirty.len() as f64 / index.len() as f64 > REBASE_DIRTY_FRACTION {
+        return Ok(encode_snapshot(EncodeOptions {
+            kind: "full", memory: &memory, host_table_version: HOST_TABLE_VERSION,
+            host_table_hash: host_table_hash(host), base_id: None, base_version: None,
+            chain_depth: 0, diff_image: None, page_size: None, dirty_page_count: None,
+            image_page_hash: None, rebased_from: Some(base.id.clone()),
+        }));
+    }
+    let bytes = encode_snapshot(EncodeOptions {
+        kind: "pagediff", memory: &memory, host_table_version: HOST_TABLE_VERSION,
+        host_table_hash: host_table_hash(host), base_id: Some(base.id.clone()),
+        base_version: base.header.base_version, chain_depth: 0,
+        diff_image: Some(encode_page_diff(&memory, &base.memory, &dirty)),
+        page_size: Some(PAGE_SIZE), dirty_page_count: Some(dirty.len()),
+        image_page_hash: Some(page_index_hash(&index)), rebased_from: None,
+    });
+    if bytes.len() as f64 > REBASE_PAYLOAD_FRACTION * base.bytes_len as f64 {
+        return Ok(encode_snapshot(EncodeOptions {
+            kind: "full", memory: &memory, host_table_version: HOST_TABLE_VERSION,
+            host_table_hash: host_table_hash(host), base_id: None, base_version: None,
+            chain_depth: 0, diff_image: None, page_size: None, dirty_page_count: None,
+            image_page_hash: None, rebased_from: Some(base.id.clone()),
+        }));
+    }
+    Ok(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Instance pooling. Buckets segregated by host table hash, base id, memory
+// size. Checkout overwrites full linear memory and rebinds host closures
+// before any guest eval. Exhaustion falls back cold, never mismatched,
+// never blocks. Pooling helps a warm process; cold serverless pays warmup.
+// ---------------------------------------------------------------------------
+
+pub struct PoolRecord {
+    pool: Arc<PoolInner>,
+    key: String,
+    pristine_base_id: Option<String>,
+}
+
+struct PoolInner {
+    size: usize,
+    idle: Mutex<HashMap<String, Vec<(Instance, Option<String>)>>>,
+    total: Mutex<usize>,
+    stats: Mutex<PoolStats>,
+}
+#[derive(Debug, Clone, Default)]
+pub struct PoolStats {
+    pub hits: usize,
+    pub misses: usize,
+    pub fallbacks: usize,
+    pub checkouts: usize,
+    pub checkins: usize,
+    pub created: usize,
+}
+impl PoolInner {
+    fn checkin(&self, record: Box<PoolRecord>, mut inst: Instance) {
+        // Drop tenant closures at checkin.
+        inst.store.data_mut().host = Vec::new();
+        inst.store.data_mut().cache = None;
+        let mut stats = self.stats.lock().unwrap();
+        stats.checkins += 1;
+        let mut idle = self.idle.lock().unwrap();
+        let idle_count: usize = idle.values().map(|v| v.len()).sum();
+        if idle_count >= self.size {
+            *self.total.lock().unwrap() -= 1;
+            return;
+        }
+        idle.entry(record.key.clone()).or_default().push((inst, None));
+    }
+}
+
+pub struct Pool {
+    inner: Arc<PoolInner>,
+    host: HostTable,
+    clock: Clock,
+    base: Option<Vec<u8>>,
+    bootstrap_base: Mutex<Option<Vec<u8>>>,
+}
+
+impl Pool {
+    pub fn new(size: usize, host: HostTable, clock: Clock, base: Option<Vec<u8>>) -> Pool {
+        Pool {
+            inner: Arc::new(PoolInner {
+                size,
+                idle: Mutex::new(HashMap::new()),
+                total: Mutex::new(0),
+                stats: Mutex::new(PoolStats::default()),
+            }),
+            host,
+            clock,
+            base,
+            bootstrap_base: Mutex::new(None),
+        }
+    }
+
+    fn bucket_key(&self, host: &HostTable, base_id: Option<&str>) -> String {
+        format!("{}|{}|{}", host_table_hash(host), base_id.unwrap_or("none"), DEFAULT_MEMORY_BYTES)
+    }
+
+    pub fn warmup(&self, count: usize) -> Result<()> {
+        let base_bytes = self.effective_base()?;
+        let info = base_info_from_bytes(&base_bytes)?;
+        let key = self.bucket_key(&self.host, Some(&info.id));
+        for _ in 0..count.min(self.inner.size) {
+            let mut inst = make_instance(self.host.clone(), self.clock.clone())?;
+            overwrite_memory(&mut inst, &info.memory)?;
+            *self.inner.total.lock().unwrap() += 1;
+            self.inner.stats.lock().unwrap().created += 1;
+            self.inner.idle.lock().unwrap().entry(key.clone()).or_default().push((inst, Some(info.id.clone())));
+        }
+        Ok(())
+    }
+
+    fn effective_base(&self) -> Result<Vec<u8>> {
+        if let Some(base) = &self.base {
+            return Ok(base.clone());
+        }
+        let mut slot = self.bootstrap_base.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(create_base_image(self.host.clone(), self.clock.clone())?);
+        }
+        Ok(slot.clone().unwrap())
+    }
+
+    fn checkout(&self, host: &HostTable, clock: Clock, base_id: Option<&str>) -> Option<(Instance, Option<String>, String)> {
+        let key = self.bucket_key(host, base_id);
+        let mut idle = self.inner.idle.lock().unwrap();
+        let mut stats = self.inner.stats.lock().unwrap();
+        if let Some(records) = idle.get_mut(&key) {
+            if let Some((mut inst, pristine)) = records.pop() {
+                stats.hits += 1;
+                stats.checkouts += 1;
+                inst.store.data_mut().host = host.clone();
+                inst.store.data_mut().clock = clock;
+                inst.store.data_mut().cache = None;
+                return Some((inst, pristine, key));
+            }
+        }
+        stats.misses += 1;
+        None
+    }
+
+    pub fn fork(&self) -> Result<Engine> {
+        let base_bytes = self.effective_base()?;
+        let info = base_info_from_bytes(&base_bytes)?;
+        let expose = self.base.is_some();
+        match self.checkout(&self.host, self.clock.clone(), Some(&info.id)) {
+            Some((mut inst, pristine, key)) => {
+                if pristine.as_deref() != Some(&info.id) {
+                    overwrite_memory(&mut inst, &info.memory)?;
+                }
+                Ok(Engine {
+                    inst: Some(inst),
+                    host: self.host.clone(),
+                    base: if expose { Some(info) } else { None },
+                    pool_record: Some(Box::new(PoolRecord { pool: self.inner.clone(), key, pristine_base_id: None })),
+                    last_freeze_stats: None,
+                })
+            }
+            None => {
+                self.inner.stats.lock().unwrap().fallbacks += 1;
+                if expose {
+                    fork_engine(&base_bytes, self.host.clone(), self.clock.clone())
+                } else {
+                    create_engine(self.host.clone(), self.clock.clone())
+                }
+            }
+        }
+    }
+
+    pub fn restore(&self, chain_in: &[&[u8]]) -> Result<Engine> {
+        let mut chain: Vec<&[u8]> = chain_in.to_vec();
+        if let Some(base) = &self.base {
+            if chain.len() == 1 && decode_header(chain[0])?.kind == "pagediff" {
+                chain = vec![base.as_slice(), chain[0]];
+            }
+        }
+        let (first, last) = check_restore_headers(&chain, &self.host)?;
+        let engine_base = if first.kind == "base" { Some(base_info_from_bytes(chain[0])?) } else { None };
+        let base_id = engine_base.as_ref().map(|b| b.id.clone());
+        match self.checkout(&self.host, self.clock.clone(), base_id.as_deref()) {
+            Some((mut inst, pristine, key)) => {
+                if pristine.as_deref() == base_id.as_deref() && chain.len() == 2 && last.kind == "pagediff" {
+                    // Diff in place on the pristine base image.
+                    let (_h, image) = decode_snapshot(chain[1])?;
+                    let info = engine_base.clone().unwrap();
+                    let memory = inst.memory.data_mut(&mut inst.store);
+                    apply_page_diff(memory, &image, &last, Some(&info.page_hashes))?;
+                } else if pristine.as_deref() == base_id.as_deref() && chain.len() == 1 {
+                    // Fork: base already loaded.
+                } else {
+                    let memory = materialize_for_restore(&chain, engine_base.as_deref())?;
+                    overwrite_memory(&mut inst, &memory)?;
+                }
+                Ok(Engine {
+                    inst: Some(inst),
+                    host: self.host.clone(),
+                    base: engine_base,
+                    pool_record: Some(Box::new(PoolRecord { pool: self.inner.clone(), key, pristine_base_id: None })),
+                    last_freeze_stats: None,
+                })
+            }
+            None => {
+                self.inner.stats.lock().unwrap().fallbacks += 1;
+                restore_engine(&chain, None, self.host.clone(), self.clock.clone())
+            }
+        }
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        self.inner.stats.lock().unwrap().clone()
+    }
+}

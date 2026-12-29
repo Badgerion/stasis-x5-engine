@@ -1,0 +1,6 @@
+[workspace]
+members = ["crates/stasis-x5-engine"]
+resolver = "2"
+
+[profile.release]
+opt-level = 3

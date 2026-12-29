@@ -262,15 +262,47 @@ function addListenerImpl(node, type, fn, options) {
   const opts = normalizeListenerOptions(options);
   node._listeners = node._listeners || {};
   const list = node._listeners[type] = node._listeners[type] || [];
-  if (!list.some(e => e.fn === fn && e.capture === opts.capture)) {
+  if (!list.some(e => !e.handler && e.fn === fn && e.capture === opts.capture)) {
     list.push({ fn, capture: opts.capture, once: opts.once, passive: opts.passive });
   }
 }
 function removeListenerImpl(node, type, fn, options) {
   const opts = normalizeListenerOptions(options);
   const list = (node._listeners || {})[type] || [];
-  const i = list.findIndex(e => e.fn === fn && e.capture === opts.capture);
+  const i = list.findIndex(e => !e.handler && e.fn === fn && e.capture === opts.capture);
   if (i >= 0) list.splice(i, 1);
+}
+
+// Event handler IDL properties (onclick and friends). Frameworks such as
+// Preact probe 'onclick' in element to decide whether a prop is a standard
+// DOM event, so these must exist on the prototype before any assignment.
+// Setting a handler registers it as a listener at that position, replacing
+// keeps position, setting null or a non-function removes it. Handler
+// functions are guest heap objects and survive snapshot/restore.
+const __stasisHandlerEvents = ["click", "dblclick", "mousedown", "mouseup", "mouseover", "mouseout", "mouseenter", "mouseleave", "mousemove", "contextmenu", "wheel", "input", "change", "submit", "reset", "focus", "blur", "focusin", "focusout", "keydown", "keyup", "keypress", "touchstart", "touchend", "touchmove", "pointerdown", "pointerup", "pointermove", "pointerover", "pointerout", "drag", "dragstart", "dragend", "dragover", "dragenter", "dragleave", "drop", "scroll", "resize", "load", "unload", "error", "abort", "select", "invalid", "toggle", "beforeinput", "compositionstart", "compositionupdate", "compositionend", "animationstart", "animationend", "animationiteration", "transitionend", "copy", "cut", "paste"];
+function setHandlerImpl(node, type, fn) {
+  node._onHandlers = node._onHandlers || {};
+  node._listeners = node._listeners || {};
+  const list = node._listeners[type] = node._listeners[type] || [];
+  const idx = list.findIndex(e => e.handler);
+  if (typeof fn !== 'function') {
+    if (idx >= 0) list.splice(idx, 1);
+    node._onHandlers[type] = null;
+    return;
+  }
+  const entry = { fn, capture: false, once: false, passive: false, handler: true };
+  if (idx >= 0) list[idx] = entry; else list.push(entry);
+  node._onHandlers[type] = fn;
+}
+function defineHandlerProperties(proto) {
+  for (const type of __stasisHandlerEvents) {
+    Object.defineProperty(proto, 'on' + type, {
+      configurable: true,
+      enumerable: true,
+      get: function () { return (this._onHandlers && this._onHandlers[type]) || null; },
+      set: function (fn) { setHandlerImpl(this, type, fn); },
+    });
+  }
 }
 globalThis._listeners = {};
 globalThis.addEventListener = function (type, fn, options) { addListenerImpl(globalThis, type, fn, options); };
@@ -1997,6 +2029,8 @@ class StasisDocument extends StasisNode {
 globalThis.document = new StasisDocument();
 globalThis.window = globalThis;
 globalThis.self = globalThis;
+defineHandlerProperties(StasisNode.prototype);
+defineHandlerProperties(globalThis);
 globalThis.Node = StasisNode;
 globalThis.Element = StasisElement;
 globalThis.HTMLElement = StasisHTMLElement;

@@ -316,3 +316,21 @@ test('document lifecycle, cookie, storage across restore', async () => {
   assert.equal(e.eval('document.querySelector("h1").textContent'), 'Title');
   e.dispose();
 });
+
+test('event handler IDL properties exist and register listeners', async () => {
+  const engine = await createEngine({});
+  assert.equal(engine.eval("'onclick' in document.createElement('button')"), true);
+  assert.equal(engine.eval("'oninput' in document.createElement('input')"), true);
+  assert.equal(engine.eval("document.createElement('button').onclick"), null);
+  engine.eval("globalThis.hits=[]; const b=document.createElement('button'); document.body.appendChild(b); b.onclick=()=>hits.push('handler'); globalThis.b=b");
+  engine.eval('b.click()');
+  assert.deepEqual(engine.eval('hits'), ['handler']);
+  engine.eval('b.onclick=null; b.click()');
+  assert.deepEqual(engine.eval('hits'), ['handler']);
+  engine.eval("b.onclick=()=>hits.push('survived')");
+  const snap = engine.snapshotFull();
+  const { restoreEngine } = await import('../src/index.js');
+  const revived = await restoreEngine(snap, {});
+  revived.eval('b.click()');
+  assert.equal(revived.eval('hits[hits.length-1]'), 'survived');
+});

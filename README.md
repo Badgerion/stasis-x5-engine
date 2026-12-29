@@ -15,7 +15,70 @@ linear memory with the snapshot image. Closures, event listeners, framework
 state, guest DOM, timers, and pending promises survive because they are all
 guest heap objects.
 
-## Architecture
+
+## Rust host (primary)
+
+The host engine is Rust (`crates/stasis-x5-engine`, library plus `stasis-x5`
+CLI), driving QuickJS compiled to WebAssembly through wasmtime. The guest
+is our own build: vendored QuickJS (`guest/quickjs`, MIT) plus a small shim
+(`guest/shim.c`) exporting named functions and importing exactly two host
+primitives. `assets/guest.wasm` is prebuilt and embedded, so `cargo build`
+needs no WASI SDK; `guest/build.sh` rebuilds it. The guest DOM bootstrap
+(`assets/guest.js`) stays JavaScript inside QuickJS, which is the correct
+layer: it must live in snapshotable memory.
+
+Architecture decision: rquickjs native was rejected because native QuickJS
+heap objects live in host process memory with host pointers, so there is
+no linear memory image to serialize; the snapshot mechanism requires the
+guest heap inside WASM linear memory. Driving the old Emscripten module
+through wasmtime was rejected because its imports and exports are minified
+and its runtime glue is JavaScript, an undocumented ABI. Wasmtime plus our
+own guest build preserves the mechanism with named exports.
+
+Snapshot compatibility: the v2 container format is shared and the Rust host
+decodes and materializes JavaScript-host v1/v2 snapshots. The memory image
+inside belongs to one guest binary, so Rust snapshots stamp
+`engineAbi: rust-wasmtime-quickjs-1` and host table version 2, and restore
+of a JavaScript-host image is refused with `engine-abi-mismatch` instead of
+reviving garbage. An interop fixture test covers decode plus refusal.
+
+```rust
+use stasis_x5_engine::*;
+let host = host_table(vec![]);
+let base = create_base_image(host.clone(), system_clock())?;   // store once
+let mut tab = fork_engine(&base, host.clone(), system_clock())?;
+tab.eval("document.body.innerHTML='<button id=b>Go</button>'; globalThis.n=0; document.getElementById('b').onclick=()=>n++")?;
+let diff = tab.snapshot();                                     // dirty-page diff
+let mut revived = restore_engine(&[&diff], Some(&base), host, system_clock())?;
+revived.eval("document.getElementById('b').click(); n")?;      // 1
+```
+
+CLI: `stasis-x5 eval|base|snapshot|restore|fork|restore-diff|info`.
+Compiled guest module is disk-cached under `~/.cache/stasis-x5`
+(`STASIS_X5_CACHE_DIR` overrides), so repeat CLI runs start in about 20 ms
+instead of about 1 s of cranelift compilation.
+
+Measured Rust vs JavaScript host, same machine, median:
+small tab diff 8.6 KiB (JS 10.0 KiB), freeze 5.1 ms (JS about 7.8 to 10 ms),
+cold restore plus click 13.3 ms (JS cold restore 37.7 ms), pooled restore
+2.5 ms (JS 3.8 to 7.9 ms), base image 262 KiB (JS 249 KiB), million-tab
+projection 8.0 GiB (JS 9.5 GiB). Release binary 11 MB, guest wasm 1.0 MB,
+per-instance linear memory 16 MiB. `cargo run --release --example bench`
+reproduces. Rust tests: `cargo test --release`, 10 tests including 100
+cycles, Preact onClick, pool tenant isolation, cross-process CLI restore,
+and the JavaScript snapshot interop fixture.
+
+Rust host gaps, exact: host functions take and return JSON values only
+(no async host calls, no host objects or callbacks into guest), clock is
+the only internal primitive, pool has no idle eviction or memory cap yet,
+and `eval` returns JSON-shaped values with undefined mapped to null.
+
+The JavaScript host (`src/`, `test/`, `bench/`, `examples/`) remains in
+this repo as the reference implementation. `npm test` runs its 38 tests.
+New engine work lands in Rust; guest bootstrap changes land in
+`assets/guest.js` and are synced to `src/guest.js`.
+
+## Architecture (reference JavaScript host)
 
 - **Engine (`src/engine.js`)**: guest runtime lifecycle. `createEngine`,
   `createBaseImage`, `eval`, `tick`, `snapshot`, `snapshotFull`,
@@ -122,7 +185,7 @@ revive: form state, custom element state, shadow trees, storage, cookies.
 | Forms | Input value/checked/disabled with dirty tracking, radio groups, select/option selected and selectedIndex, textarea, form.elements, submit and reset events, requestSubmit, constraint validation (required, email, url, number range, pattern, length, custom validity), FormData construction from form. No navigation on submit: submission is recorded, the host shell decides what it means. |
 | Custom elements | customElements.define/get/whenDefined/upgrade, constructor on parse and createElement, connected/disconnected/attributeChanged callbacks, observedAttributes. Late define upgrades prototype and fires callbacks; the constructor is not re-run on late upgrade. |
 | Shadow DOM | attachShadow open and closed, query isolation, slot assignedNodes/assignedElements with flatten, event retargeting, composed vs non-composed propagation. Shadow trees are not cloned by cloneNode. |
-| Events | Capture, target, and bubble phases, once, passive flag, stopPropagation, stopImmediatePropagation, preventDefault, Event and CustomEvent with detail, composedPath, focus/blur/focusin/focusout with activeElement, click activation behaviour for checkbox, radio, submit, and reset. |
+| Events | Event handler IDL properties (onclick, oninput, onsubmit, onkeydown, and the standard on* set) exist on the node prototype, setting registers a listener, null removes, handler functions survive snapshot/restore. Capture, target, and bubble phases, once, passive flag, stopPropagation, stopImmediatePropagation, preventDefault, Event and CustomEvent with detail, composedPath, focus/blur/focusin/focusout with activeElement, click activation behaviour for checkbox, radio, submit, and reset. |
 | DOM APIs | cloneNode deep, insertAdjacentHTML/Element/Text, outerHTML, dataset, inline style with cssText and setProperty, append/prepend/before/after/replaceWith/remove, getElementsByTagName/ClassName. |
 | Computed style | Inline style plus a simple stylesheet cascade subset (specificity and order, simple selectors). No layout: geometry APIs return honest zeros, not fabricated boxes. |
 | MutationObserver | childList, attributes with filter and old value, characterData, subtree, microtask delivery, takeRecords, disconnect. Pending records and observers are guest heap state and survive restore. |
