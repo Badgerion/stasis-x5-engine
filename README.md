@@ -35,6 +35,19 @@ guest heap objects.
   dirty-page diff against the base, so the DOM cost is paid once per base,
   not once per tab. One materialized base image plus page-hash index is
   cached per distinct base in a process (cap 4) and shared by its tabs.
+- **Instance pooling (`createPool`)**: pre-instantiated QuickJS instances
+  with host dispatchers registered and the base image loaded. Checkout
+  rebinds host closures to the checking-out tenant and overwrites the full
+  linear memory with the target image before any guest eval, unless the
+  instance is pristine with that exact base loaded, in which case a fork
+  needs no overwrite and a single diff applies in place. Instances are
+  segregated into buckets by host table hash, base id, and memory size;
+  exhaustion falls back to a cold ephemeral instance, never to a
+  mismatched bucket and never blocks. `engine.dispose()` on a pooled
+  engine is checkin. Pool size, memory cap, and idle timeout bound cost,
+  and `pool.stats()` reports hits, misses, fallbacks, checkout and
+  restore latency. A default pool can be set with `setDefaultPool`, and
+  `pool: false` forces cold on any call.
 - **Dirty-page tracking**: page-hash and memcmp scan at freeze time, 4 KiB
   pages. WASM linear memory gives the host no write barrier, and guest
   allocator hooks would miss writes through existing references, so the
@@ -55,7 +68,7 @@ guest heap objects.
 ## API
 
 ```js
-import { createBaseImage, createEngine, restoreEngine, compactChain } from 'stasis-x5-engine';
+import { createBaseImage, createEngine, restoreEngine, compactChain, createPool } from 'stasis-x5-engine';
 
 const host = { ping: (s) => 'pong:' + s };
 const base = await createBaseImage({ host });        // store once, share
@@ -73,6 +86,15 @@ const full = revived.snapshotFull();                 // standalone image
 const inc = revived.snapshotIncremental([base, diff]); // chained pagediff
 const compacted = compactChain([base, diff, inc], { host }); // one diff vs base
 tab.dirtyPages();                                    // { dirtyCount, totalPages, against }
+
+// Pooled: warm instances, checkout overwrite is the isolation boundary.
+const pool = createPool({ size: 4, host, base, idleTimeoutMs: 60000 });
+await pool.warmup();
+const pooledTab = await pool.fork();                 // pristine: no overwrite
+const pooledRevived = await pool.restore(diff);      // diff in place or overwrite
+pooledTab.dispose();                                 // checkin, not destruction
+pool.stats();                                        // hits, fallbacks, checkout/restore ms
+pool.dispose();
 ```
 
 A tab diff that dirties over 25 percent of pages, or whose payload exceeds
@@ -122,15 +144,30 @@ so per-tab storage is the diff.
 
 | State | Stored per tab | Freeze | Restore base+diff | 1M tabs projected |
 |---|---|---|---|---|
-| Shared base image (once) | 249 KiB | about 350 ms create | fork about 280 ms | shared |
-| Small tab forked from base | 10.0 KiB diff, 66 of 4096 pages dirty | 7.8 ms | about 220 ms | 9.5 GiB |
-| 5 MiB page-like guest state | 2.0 MiB forced diff, 2112 pages dirty | 326 ms | about 316 ms | 1.9 TiB, rebases by default |
+| Shared base image (once) | 249 KiB | about 350 ms create | cold fork about 34 ms | shared |
+| Small tab forked from base | 10.0 KiB diff, 66 of 4096 pages dirty | about 10 ms | cold about 25 to 38 ms | 9.5 GiB |
+| 5 MiB page-like guest state | 2.0 MiB forced diff, 2112 pages dirty | about 370 ms | cold about 84 to 89 ms | 1.9 TiB, rebases by default |
 
 Comparison: before shared base, a small tab stored a 250 KiB full snapshot
 (239 GiB per million projected) and freeze paid full-memory brotli at about
 140 to 168 ms. Now the small tab stores a 10.0 KiB diff and freeze is
-7.8 ms, of which the dirty scan is about 3 ms. Restore is still dominated
-by WASM instance creation, not by diff application.
+about 10 ms, of which the dirty scan is about 4 ms. Cold restore was
+about 220 ms when every restore re-decompressed the 16 MiB base artifact
+just to read its header; header-only decode plus the cached base image
+brought cold small-tab restore to about 25 to 38 ms median.
+
+Pooling (`npm run bench:pool`, warm process, median of 15 to 20 runs):
+small-tab restore cold 37.7 ms median, pooled 3.8 to 7.9 ms across pool
+sizes 1, 4, and 16; fork cold 27.3 ms, pooled about 3 ms, pristine fork
+0.4 ms. 5 MiB tab restore cold 83.6 ms, pooled about 51 ms: there the
+diff payload itself dominates, pooling cannot remove it. Checkout itself
+is 0.02 to 0.03 ms median. Warmup costs about 16 ms for pool 1, 65 to
+75 ms for pool 4, 270 to 440 ms for pool 16. Each pooled instance holds
+exactly 16 MiB of linear memory plus WASM and host overhead; process RSS
+delta per instance was too noisy to report as a per-instance figure, so
+the pool caps by count and by `maxMemoryBytes` against linear memory.
+Pooling helps a warm process or fleet. A single cold serverless
+invocation still pays warmup, so pooling is not a cold-start fix.
 
 Page size sweep (`bench:pagesize`): with XOR payloads, stored bytes are
 nearly page-size insensitive, small tab 8.7 KiB at 1 KiB pages to 8.9 KiB at
@@ -161,18 +198,27 @@ expiry, and real deletion, wrapping this format. Key management is out of
 scope for phase 1 and is not faked here. Corrupted snapshots and host table
 mismatches are refused with named errors today.
 
+Pooled reuse isolation: checkout overwrites the full linear memory and
+rebinds host closures before any guest eval, checkin drops tenant closure
+references, and buckets segregate host tables and bases. A secret set by
+one tenant is tested absent for the next tenant on the same instance.
+Pristine instances that have never served a tenant are the only ones that
+skip overwrite, and only for their exact base.
+
 Freezing the runtime does not freeze the internet. A seat held before
 snapshot may be released while suspended. Reconciliation on resume is a
 separate layer and remains required.
 
 ## Status and roadmap
 
-Engine core, guest DOM v1, shared base images, and dirty-page tracking are
-built and tested: API, format v2 with v1 decode, base plus diff restore,
-rebase and compaction, guest timers, host table verification, cross-process
-restore, and the DOM surface in the table above. `npm test` runs 26 tests,
-including 100 snapshot/restore cycles, 100 base+diff cycles, Preact state
-across restore, and per-area DOM tests with restore checks.
+Engine core, guest DOM v1, shared base images, dirty-page tracking, and
+instance pooling are built and tested: API, format v2 with v1 decode, base
+plus diff restore, rebase and compaction, guest timers, host table
+verification, cross-process restore, pooled reuse with tenant isolation,
+and the DOM surface in the table above. `npm test` runs 37 tests,
+including 100 snapshot/restore cycles, 100 base+diff cycles, 100 pooled
+cycles, Preact state across restore, and per-area DOM tests with restore
+checks.
 
 Unproven, in order:
 
@@ -181,12 +227,9 @@ Unproven, in order:
 2. ARM restore. Theory is favorable, wasm32 memory image is little-endian
    with offset pointers, but no ARM machine has run it. No portability claim
    until tested.
-3. Restore latency. Fork and restore are about 220 to 280 ms, dominated by
-   WASM instance creation. Pooling pre-created instances is the obvious
-   lever, unbuilt.
-4. Layout. Geometry is honest zeros today; a layout engine is its own phase.
-5. Authenticated encryption envelope with key management, expiry, deletion.
-6. Browser integration: snapshot plus journal as checkpoint, replay as
+3. Layout. Geometry is honest zeros today; a layout engine is its own phase.
+4. Authenticated encryption envelope with key management, expiry, deletion.
+5. Browser integration: snapshot plus journal as checkpoint, replay as
    reconciliation.
 
 Apache 2.0.

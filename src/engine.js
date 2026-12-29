@@ -17,13 +17,13 @@
 import { newQuickJSWASMModule, RELEASE_SYNC } from 'quickjs-emscripten';
 import { GUEST_BOOTSTRAP } from './guest.js';
 import {
-  StasisSnapshotError, encodeSnapshot, decodeSnapshot, materializeSnapshot,
+  StasisSnapshotError, encodeSnapshot, decodeSnapshot, decodeHeader, materializeSnapshot,
   sha256Hex, snapshotId, pageHashIndex, pageIndexHash, dirtyPageIndices,
-  encodePageDiff, scanDirtyPages, PAGE_SIZE, MAX_CHAIN_DEPTH,
+  encodePageDiff, scanDirtyPages, applyPageDiff, PAGE_SIZE, MAX_CHAIN_DEPTH,
   REBASE_DIRTY_FRACTION, REBASE_PAYLOAD_FRACTION,
 } from './format.js';
 
-export { StasisSnapshotError, materializeSnapshot, decodeSnapshot };
+export { StasisSnapshotError, materializeSnapshot, decodeSnapshot, decodeHeader };
 
 export const HOST_TABLE_VERSION = 1;
 // Bootstrap version of a shared base image. Bump when guest bootstrap
@@ -85,20 +85,40 @@ function toGuestValue(ctx, value) {
   return r.value;
 }
 
-function registerHost(ctx, host, clock) {
-  const now = ctx.newFunction('__stasisNow', () => ctx.newNumber(clock()));
+// Host functions are registered as dispatchers reading a mutable slot.
+// A pooled instance is reused across tenants only when the host table
+// shape (names, order) is identical, but the closures behind the names
+// may differ per tenant, so checkout swaps slot.host and slot.clock
+// before any guest code runs. The guest heap stores host-ref ids; the
+// dispatcher behind each id must never call a previous tenant's closure.
+function registerHost(ctx, slot) {
+  const now = ctx.newFunction('__stasisNow', () => ctx.newNumber(slot.clock()));
   ctx.setProp(ctx.global, '__stasisNow', now);
   now.dispose();
-  for (const name of Object.keys(host || {}).sort()) {
-    const fn = host[name];
-    if (typeof fn !== 'function') throw new TypeError(`host.${name} is not a function`);
+  for (const name of Object.keys(slot.host || {}).sort()) {
+    if (typeof slot.host[name] !== 'function') throw new TypeError(`host.${name} is not a function`);
     const handle = ctx.newFunction(name, (...args) => {
+      const fn = slot.host[name];
+      if (typeof fn !== 'function') throw new TypeError(`host.${name} is not a function`);
       const plain = args.map((a) => ctx.dump(a));
       return toGuestValue(ctx, fn(...plain));
     });
     ctx.setProp(ctx.global, name, handle);
     handle.dispose();
   }
+}
+
+function overwriteMemory(q, memory) {
+  const ext = q.module.quickjsEmscriptenInit();
+  const heap = new Uint8Array(ext.getWasmMemory().buffer);
+  if (heap.length !== memory.length) {
+    throw new StasisSnapshotError('size-mismatch',
+      `instance memory ${heap.length} does not match snapshot memory ${memory.length}`);
+  }
+  // Full overwrite, every byte, before any guest eval. This is the
+  // tenant-isolation boundary for pooled reuse: nothing from the
+  // previous tenant's heap survives it.
+  heap.set(memory);
 }
 
 // Shared base cache: one materialized base image plus page-hash index per
@@ -149,13 +169,14 @@ export function baseImageInfo(bytes) {
 }
 
 class Engine {
-  constructor({ q, ctx, host, clock, base = null }) {
+  constructor({ q, ctx, host, clock, base = null, poolRecord = null }) {
     this._q = q;
     this._ctx = ctx;
     this._host = host || {};
     this._clock = clock;
     this._disposed = false;
     this._base = base;
+    this._poolRecord = poolRecord;
     this._lastPageHashes = null;
     this.lastFreezeStats = null;
   }
@@ -337,9 +358,22 @@ class Engine {
     return restoreEngine(bytesOrChain, { host: this._host, clock: this._clock, ...options });
   }
 
+  // For a pooled engine, dispose() is checkin: the instance returns to
+  // the pool dirty and is only reused after a full memory overwrite at
+  // checkout. It is never handed out with this tenant's heap intact.
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
+    if (this._poolRecord) {
+      const record = this._poolRecord;
+      this._poolRecord = null;
+      record.pool._checkin(record);
+      return;
+    }
+    this._disposeReal();
+  }
+
+  _disposeReal() {
     try { this._ctx.dispose(); } catch { /* already gone */ }
     try { this._q.dispose && this._q.dispose(); } catch { /* already gone */ }
   }
@@ -355,14 +389,16 @@ function bootstrapCode() {
     .join('\n');
 }
 
-export async function createEngine({ host = {}, clock = () => Date.now(), memoryBytes = DEFAULT_MEMORY_BYTES, base = null } = {}) {
+export async function createEngine({ host = {}, clock = () => Date.now(), memoryBytes = DEFAULT_MEMORY_BYTES, base = null, pool } = {}) {
+  const usePool = pool === false ? null : (pool || defaultPool);
   if (base) {
     // Fork from a shared base image: no bootstrap eval, tab snapshots
     // default to dirty-page diffs against the base.
-    return restoreEngine([base], { host, clock });
+    return restoreEngine([base], { host, clock, pool: usePool || false });
   }
+  if (usePool) return usePool._createFresh({ host, clock, memoryBytes });
   const { q, ctx } = await makeInstance(memoryBytes);
-  registerHost(ctx, host, clock);
+  registerHost(ctx, { host, clock });
   const engine = new Engine({ q, ctx, host, clock });
   engine.eval(bootstrapCode());
   return engine;
@@ -430,13 +466,58 @@ export function compactChain(bytesOrChain, { host = {} } = {}) {
   return bytes;
 }
 
-export async function restoreEngine(bytesOrChain, { host = {}, clock = () => Date.now(), base = null } = {}) {
+// Materialize a restore chain, reusing the cached base image instead of
+// re-decompressing the base artifact on every restore. The cached base
+// memory is copied, never mutated: diffs apply to the copy.
+function materializeForRestore(chain) {
+  // Header-only first: decoding the base artifact decompresses 16 MiB
+  // and dominated restore before pooling even entered the picture.
+  const firstHeader = decodeHeader(chain[0]);
+  const restHeaders = chain.slice(1).map((b) => decodeHeader(b));
+  if ((firstHeader.kind === 'base' || firstHeader.kind === 'full')
+      && restHeaders.every((h) => h.kind === 'pagediff')) {
+    const info = baseInfoFromBytes(chain[0]); // cached after first decode
+    const memory = Buffer.from(info.memory);
+    let header = info.header;
+    let index = info.pageHashes;
+    let lastArtifactId = info.id;
+    for (const bytes of chain.slice(1)) {
+      const decoded = decodeSnapshot(bytes);
+      header = decoded.header;
+      if (header.chainDepth > MAX_CHAIN_DEPTH) {
+        throw new StasisSnapshotError('chain-too-deep', `snapshot chain depth ${header.chainDepth} exceeds limit ${MAX_CHAIN_DEPTH}: take a fresh full snapshot`);
+      }
+      if (header.baseId !== lastArtifactId) {
+        throw new StasisSnapshotError('base-mismatch', 'pagediff baseId does not match the supplied base artifact');
+      }
+      if (header.memorySize !== memory.length) {
+        throw new StasisSnapshotError('size-mismatch', 'pagediff memory size does not match base memory size');
+      }
+      index = applyPageDiff(memory, decoded.image, header, index) || index;
+      lastArtifactId = snapshotId(bytes);
+    }
+    return {
+      header, firstHeader, memory,
+      engineBase: firstHeader.kind === 'base' ? info : null,
+    };
+  }
+  const { header, memory } = materializeSnapshot(chain);
+  return { header, firstHeader, memory, engineBase: null };
+}
+
+export async function restoreEngine(bytesOrChain, { host = {}, clock = () => Date.now(), base = null, pool } = {}) {
+  const started = performance.now();
   let chain = Array.isArray(bytesOrChain) ? [...bytesOrChain] : [bytesOrChain];
-  if (base && chain.length === 1 && decodeSnapshot(chain[0]).header.kind === 'pagediff') {
+  if (base && chain.length === 1 && decodeHeader(chain[0]).kind === 'pagediff') {
     chain = [base, chain[0]];
   }
-  const firstHeader = decodeSnapshot(chain[0]).header;
-  const { header, memory } = materializeSnapshot(chain);
+  // Headers first, payloads later: a pristine pooled instance with the
+  // base loaded needs no materialized copy at all.
+  const firstHeader = decodeHeader(chain[0]);
+  const header = decodeHeader(chain[chain.length - 1]);
+  if (chain.length === 2 && header.kind === 'pagediff' && header.baseId !== snapshotId(chain[0])) {
+    throw new StasisSnapshotError('base-mismatch', 'pagediff baseId does not match the supplied base artifact');
+  }
   if (header.hostTableVersion !== HOST_TABLE_VERSION || header.hostTableHash !== hostTableHash(host)
       || firstHeader.hostTableHash !== hostTableHash(host)) {
     throw new StasisSnapshotError(
@@ -451,13 +532,374 @@ export async function restoreEngine(bytesOrChain, { host = {}, clock = () => Dat
       `pagediff was taken against base version ${header.baseVersion}, supplied base is version ${firstHeader.baseVersion}: restore refused`,
     );
   }
-  const { q, ctx } = await makeInstance(memory.length);
-  registerHost(ctx, host, clock);
-  const ext = q.module.quickjsEmscriptenInit();
-  new Uint8Array(ext.getWasmMemory().buffer).set(memory);
-  // Tabs restored from a shared base keep diffing against it by default.
   const engineBase = firstHeader.kind === 'base' ? baseInfoFromBytes(chain[0]) : null;
-  const engine = new Engine({ q, ctx, host, clock, base: engineBase });
+  const baseId = engineBase ? engineBase.id : null;
+  const usePool = pool === false ? null : (pool || defaultPool);
+  let record = null;
+  if (usePool) {
+    record = await usePool._checkout({ host, clock, baseId, memoryBytes: header.memorySize });
+    if (!record) usePool._noteFallback();
+  }
+  let engine;
+  const pristineBase = record && record.state === 'pristine' && baseId && record.baseId === baseId;
+  if (pristineBase && chain.length === 1) {
+    // Fork: base image already in memory, nothing to overwrite.
+    record.slot.host = host;
+    record.slot.clock = clock;
+    record.state = 'dirty';
+    engine = new Engine({ q: record.q, ctx: record.ctx, host, clock, base: engineBase, poolRecord: record });
+  } else if (pristineBase && chain.length === 2 && header.kind === 'pagediff') {
+    if (header.baseId !== baseId) {
+      usePool._checkin(record);
+      throw new StasisSnapshotError('base-mismatch', 'pagediff baseId does not match the supplied base artifact');
+    }
+    record.slot.host = host;
+    record.slot.clock = clock;
+    const decoded = decodeSnapshot(chain[1]);
+    const heap = record.q.module.HEAPU8;
+    const view = Buffer.from(heap.buffer, heap.byteOffset, heap.byteLength);
+    try {
+      applyPageDiff(view, decoded.image, decoded.header, engineBase.pageHashes);
+    } catch (err) {
+      usePool._disposeRecord(record);
+      throw err;
+    }
+    record.state = 'dirty';
+    engine = new Engine({ q: record.q, ctx: record.ctx, host, clock, base: engineBase, poolRecord: record });
+  } else {
+    const { memory } = materializeForRestore(chain);
+    if (record) {
+      // Segregated by host hash, base id, and memory size at checkout.
+      // Slot rebind plus full memory overwrite before any eval: the
+      // previous tenant's heap does not survive checkout.
+      record.slot.host = host;
+      record.slot.clock = clock;
+      overwriteMemory(record.q, memory);
+      record.state = 'dirty';
+      engine = new Engine({ q: record.q, ctx: record.ctx, host, clock, base: engineBase, poolRecord: record });
+    } else {
+      const { q, ctx } = await makeInstance(memory.length);
+      registerHost(ctx, { host, clock });
+      overwriteMemory(q, memory);
+      engine = new Engine({ q, ctx, host, clock, base: engineBase });
+    }
+  }
   engine._ctx.runtime.executePendingJobs();
+  if (usePool) usePool._recordRestore(performance.now() - started, Boolean(record));
   return engine;
+}
+
+// ---------------------------------------------------------------------------
+// Instance pooling.
+//
+// WASM instance creation dominates restore (about 220 ms measured, diff
+// application is single-digit ms). A pool keeps pre-instantiated QuickJS
+// instances with host dispatchers registered and, when a base is
+// configured, the base image already loaded. Checkout overwrites the
+// full linear memory with the target image before any guest eval, and
+// rebinds the host slot to the checking-out tenant's closures. That
+// overwrite is the isolation boundary: a pooled instance is never
+// handed out carrying a previous tenant's heap.
+//
+// Instances are segregated into buckets by host table hash, base id,
+// and memory size. A checkout only takes an idle instance from its own
+// bucket. Exhaustion falls back to a cold ephemeral instance, never to
+// a mismatched bucket and never blocks.
+//
+// Pooling helps a warm process or fleet. A single cold serverless
+// invocation still pays warmup, so pooling is not a cold-start fix.
+// ---------------------------------------------------------------------------
+
+let defaultPool = null;
+export function setDefaultPool(pool) { defaultPool = pool || null; }
+export function getDefaultPool() { return defaultPool; }
+
+function percentile(samples, q) {
+  if (!samples.length) return null;
+  const sorted = [...samples].sort((a, b) => a - b);
+  return +sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))].toFixed(2);
+}
+
+export class StasisPool {
+  constructor({
+    size = 4, host = {}, clock = () => Date.now(), base = null,
+    memoryBytes = DEFAULT_MEMORY_BYTES, idleTimeoutMs = 60000,
+    maxMemoryBytes = null,
+  } = {}) {
+    if (!Number.isInteger(size) || size < 0) throw new TypeError('pool size must be a non-negative integer');
+    this.size = size;
+    this.host = host;
+    this.clock = clock;
+    this.base = base;
+    this.memoryBytes = memoryBytes;
+    this.idleTimeoutMs = idleTimeoutMs;
+    this.maxMemoryBytes = maxMemoryBytes ?? size * memoryBytes;
+    this._buckets = new Map(); // key -> idle records
+    this._checkedOut = new Set();
+    this._total = 0;
+    this._disposed = false;
+    this._bootstrapBase = null; // internal, for fresh pooled engines
+    this._stats = {
+      hits: 0, misses: 0, fallbacks: 0, checkouts: 0, checkins: 0,
+      created: 0, evicted: 0, disposedInstances: 0, restores: 0,
+      pooledRestores: 0, checkoutSamplesMs: [], restoreSamplesMs: [],
+    };
+  }
+
+  _bucketKey({ hostHash, baseId, memoryBytes }) {
+    return `${hostHash}|${baseId || 'none'}|${memoryBytes}`;
+  }
+
+  _idleCount() {
+    let n = 0;
+    for (const idle of this._buckets.values()) n += idle.length;
+    return n;
+  }
+
+  async _newRecord({ host, clock, baseId, memoryBytes, preloadImage = null }) {
+    const { q, ctx } = await makeInstance(memoryBytes);
+    const slot = { host, clock };
+    registerHost(ctx, slot);
+    const record = {
+      pool: this, q, ctx, slot, memoryBytes,
+      key: this._bucketKey({ hostHash: hostTableHash(host), baseId, memoryBytes }),
+      baseId: baseId || null,
+      state: 'blank', lastUsedAt: Date.now(), idleTimer: null,
+    };
+    if (preloadImage) {
+      overwriteMemory(q, preloadImage);
+      record.state = 'pristine';
+    }
+    this._total++;
+    this._stats.created++;
+    return record;
+  }
+
+  // Pre-create instances for the pool's configured host and base (or an
+  // internal bootstrap base for fresh engines). Warmup pays instance
+  // creation up front so checkout restore is overwrite-only.
+  async warmup(count = this.size) {
+    if (this._disposed) throw new Error('pool disposed');
+    const target = Math.min(count, this.size, Math.floor(this.maxMemoryBytes / this.memoryBytes));
+    let preloadImage = null;
+    let baseId = null;
+    if (this.base) {
+      const info = baseInfoFromBytes(this.base);
+      preloadImage = info.memory;
+      baseId = info.id;
+    } else {
+      if (!this._bootstrapBase) {
+        this._bootstrapBase = await createBaseImage({ host: this.host, clock: this.clock, memoryBytes: this.memoryBytes });
+      }
+      const info = baseInfoFromBytes(this._bootstrapBase);
+      preloadImage = info.memory;
+      baseId = info.id;
+    }
+    const jobs = [];
+    for (let i = this._total; i < target; i++) {
+      jobs.push(this._newRecord({
+        host: this.host, clock: this.clock, baseId,
+        memoryBytes: this.memoryBytes, preloadImage,
+      }).then((record) => this._parkIdle(record)));
+    }
+    await Promise.all(jobs);
+    return this.stats();
+  }
+
+  _parkIdle(record) {
+    record.lastUsedAt = Date.now();
+    if (!this._buckets.has(record.key)) this._buckets.set(record.key, []);
+    this._buckets.get(record.key).push(record);
+    if (this.idleTimeoutMs > 0 && Number.isFinite(this.idleTimeoutMs)) {
+      clearTimeout(record.idleTimer);
+      record.idleTimer = setTimeout(() => this._evictIdle(record), this.idleTimeoutMs);
+      record.idleTimer.unref?.();
+    }
+  }
+
+  _evictIdle(record) {
+    const idle = this._buckets.get(record.key) || [];
+    const i = idle.indexOf(record);
+    if (i === -1) return;
+    idle.splice(i, 1);
+    this._disposeRecord(record);
+    this._stats.evicted++;
+  }
+
+  _disposeRecord(record) {
+    clearTimeout(record.idleTimer);
+    this._checkedOut.delete(record);
+    this._total--;
+    this._stats.disposedInstances++;
+    try { record.ctx.dispose(); } catch { /* already gone */ }
+    try { record.q.dispose && record.q.dispose(); } catch { /* already gone */ }
+  }
+
+  _sweepExpired() {
+    if (!(this.idleTimeoutMs > 0)) return;
+    const cutoff = Date.now() - this.idleTimeoutMs;
+    for (const idle of this._buckets.values()) {
+      for (const record of [...idle]) {
+        if (record.lastUsedAt <= cutoff) this._evictIdle(record);
+      }
+    }
+  }
+
+  // Returns a checked-out record, or null on exhaustion (caller falls
+  // back cold). Never returns a record from another bucket.
+  async _checkout({ host, clock, baseId, memoryBytes }) {
+    if (this._disposed || this.size === 0) { this._stats.misses++; return null; }
+    const started = performance.now();
+    this._sweepExpired();
+    const key = this._bucketKey({ hostHash: hostTableHash(host), baseId, memoryBytes });
+    const idle = this._buckets.get(key) || [];
+    let record = idle.pop() || null;
+    if (record) {
+      clearTimeout(record.idleTimer);
+      this._stats.hits++;
+    } else {
+      this._stats.misses++;
+      const estimated = (this._total + 1) * memoryBytes;
+      if (this._total < this.size && estimated <= this.maxMemoryBytes) {
+        record = await this._newRecord({ host, clock, baseId, memoryBytes });
+      } else {
+        return null; // exhausted: cold fallback, counted by caller
+      }
+    }
+    record.slot.host = host;
+    record.slot.clock = clock;
+    record.lastUsedAt = Date.now();
+    this._checkedOut.add(record);
+    this._stats.checkouts++;
+    const ms = performance.now() - started;
+    this._stats.checkoutSamplesMs.push(ms);
+    if (this._stats.checkoutSamplesMs.length > 512) this._stats.checkoutSamplesMs.shift();
+    return record;
+  }
+
+  _checkin(record) {
+    this._checkedOut.delete(record);
+    this._stats.checkins++;
+    record.state = 'dirty';
+    // Drop tenant closures at checkin so an idle instance holds no
+    // reference to the previous tenant's host functions.
+    record.slot.host = {};
+    record.slot.clock = () => Date.now();
+    const estimatedIdleBytes = (this._idleCount() + 1) * record.memoryBytes;
+    if (this._disposed || this._idleCount() >= this.size
+        || estimatedIdleBytes > this.maxMemoryBytes) {
+      this._disposeRecord(record);
+      this._stats.evicted++;
+      return;
+    }
+    this._parkIdle(record);
+  }
+
+  _noteFallback() { this._stats.fallbacks++; }
+
+  _recordRestore(ms, pooled) {
+    this._stats.restores++;
+    if (pooled) this._stats.pooledRestores++;
+    this._stats.restoreSamplesMs.push(ms);
+    if (this._stats.restoreSamplesMs.length > 512) this._stats.restoreSamplesMs.shift();
+  }
+
+  // Fresh engine from the pool. With a configured base this is a fork
+  // (tab diffs vs base). Without one, the instance is overwritten with
+  // an internal bootstrap image and snapshots are full images, exactly
+  // like a cold createEngine: the internal base is never exposed as a
+  // diff target the caller does not hold.
+  async _createFresh({ host, clock, memoryBytes }) {
+    let baseBytes = this.base;
+    let exposeBase = Boolean(this.base);
+    if (!baseBytes) {
+      if (!this._bootstrapBase) {
+        this._bootstrapBase = await createBaseImage({ host, clock, memoryBytes });
+      }
+      baseBytes = this._bootstrapBase;
+      exposeBase = false;
+    }
+    const info = baseInfoFromBytes(baseBytes);
+    const record = await this._checkout({
+      host, clock, baseId: info.id, memoryBytes: info.memory.length,
+    });
+    if (!record) {
+      this._noteFallback();
+      return createEngine({ host, clock, memoryBytes, base: exposeBase ? baseBytes : null, pool: false });
+    }
+    record.slot.host = host;
+    record.slot.clock = clock;
+    if (record.state !== 'pristine') overwriteMemory(record.q, info.memory);
+    record.state = 'dirty';
+    const engine = new Engine({
+      q: record.q, ctx: record.ctx, host, clock,
+      base: exposeBase ? info : null, poolRecord: record,
+    });
+    engine._ctx.runtime.executePendingJobs();
+    return engine;
+  }
+
+  async createEngine(options = {}) {
+    return createEngine({
+      host: this.host, clock: this.clock, memoryBytes: this.memoryBytes,
+      base: this.base, ...options, pool: this,
+    });
+  }
+
+  async fork(options = {}) {
+    if (!this.base && !options.base) throw new Error('pool.fork requires a base image');
+    return this.createEngine(options);
+  }
+
+  async restore(bytesOrChain, options = {}) {
+    return restoreEngine(bytesOrChain, {
+      host: this.host, clock: this.clock, base: this.base, ...options, pool: this,
+    });
+  }
+
+  stats() {
+    const s = this._stats;
+    return {
+      size: this.size,
+      idle: this._idleCount(),
+      checkedOut: this._checkedOut.size,
+      totalInstances: this._total,
+      memoryBytesPerInstance: this.memoryBytes,
+      estimatedMemoryBytes: this._total * this.memoryBytes,
+      maxMemoryBytes: this.maxMemoryBytes,
+      hits: s.hits, misses: s.misses, fallbacks: s.fallbacks,
+      checkouts: s.checkouts, checkins: s.checkins,
+      created: s.created, evicted: s.evicted,
+      disposedInstances: s.disposedInstances,
+      restores: s.restores, pooledRestores: s.pooledRestores,
+      checkoutMs: {
+        median: percentile(s.checkoutSamplesMs, 0.5),
+        p95: percentile(s.checkoutSamplesMs, 0.95),
+        last: s.checkoutSamplesMs.length ? +s.checkoutSamplesMs[s.checkoutSamplesMs.length - 1].toFixed(2) : null,
+      },
+      restoreMs: {
+        median: percentile(s.restoreSamplesMs, 0.5),
+        p95: percentile(s.restoreSamplesMs, 0.95),
+        last: s.restoreSamplesMs.length ? +s.restoreSamplesMs[s.restoreSamplesMs.length - 1].toFixed(2) : null,
+      },
+      buckets: [...this._buckets.entries()]
+        .filter(([, idle]) => idle.length)
+        .map(([key, idle]) => ({ key, idle: idle.length })),
+    };
+  }
+
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    if (defaultPool === this) defaultPool = null;
+    for (const idle of this._buckets.values()) {
+      for (const record of idle) this._disposeRecord(record);
+      idle.length = 0;
+    }
+    // Checked-out instances are disposed on checkin, not yanked here.
+  }
+}
+
+export function createPool(options = {}) {
+  return new StasisPool(options);
 }

@@ -160,7 +160,26 @@ export function encodePageDiff(memory, baseMemory, dirty, pageSize = PAGE_SIZE) 
   return out;
 }
 
-export function applyPageDiff(memory, payload, header) {
+// Header only, no decompression or checksum. For routing decisions
+// (kind, base linkage) before materialization verifies the payload.
+export function decodeHeader(bytes) {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+  if (buf.length < MAGIC.length + 4 || !buf.subarray(0, MAGIC.length).equals(MAGIC)) {
+    throw new StasisSnapshotError('bad-magic', 'not a Stasis snapshot: magic mismatch');
+  }
+  const headerLen = buf.readUInt32LE(MAGIC.length);
+  const headerStart = MAGIC.length + 4;
+  if (headerStart + headerLen > buf.length) {
+    throw new StasisSnapshotError('truncated', 'snapshot header extends past end of input');
+  }
+  try {
+    return JSON.parse(buf.subarray(headerStart, headerStart + headerLen).toString('utf8'));
+  } catch {
+    throw new StasisSnapshotError('bad-header', 'snapshot header is not valid JSON');
+  }
+}
+
+export function applyPageDiff(memory, payload, header, baseIndex = null) {
   const pageSize = header.pageSize || PAGE_SIZE;
   const count = header.dirtyPageCount;
   if (!Number.isInteger(count) || count < 0 || payload.length !== count * (4 + pageSize)) {
@@ -179,13 +198,24 @@ export function applyPageDiff(memory, payload, header) {
       words[start + w] ^= src[w];
     }
   }
+  // Verify the reconstructed image. With the base page-hash index in
+  // hand, only dirty pages need rehashing; without it, hash everything.
+  let index = null;
+  if (baseIndex && baseIndex.length === Math.ceil(memory.length / pageSize)) {
+    index = BigUint64Array.from(baseIndex);
+    for (let i = 0; i < count; i++) {
+      const page = payload.readUInt32LE(i * 4);
+      const start = page * pageSize;
+      index[page] = pageHashIndex(memory.subarray(start, Math.min(start + pageSize, memory.length)), pageSize)[0];
+    }
+  }
   if (header.imagePageHash) {
-    const actual = pageIndexHash(pageHashIndex(memory, pageSize));
+    const actual = pageIndexHash(index || pageHashIndex(memory, pageSize));
     if (actual !== header.imagePageHash) {
       throw new StasisSnapshotError('checksum-mismatch', 'pagediff result page-hash mismatch: diff does not reconstruct the frozen image, refused');
     }
   }
-  return memory;
+  return index;
 }
 
 export function encodeSnapshot({
