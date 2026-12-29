@@ -1,17 +1,30 @@
 {
   "name": "stasis-engine",
-  "version": "0.1.0",
-  "description": "Research experiment: JavaScript runtime snapshots via QuickJS in WebAssembly linear memory",
+  "version": "0.2.0",
+  "description": "Stasis Engine: freeze a running JavaScript runtime and revive it in another process. QuickJS in WebAssembly, snapshotable linear memory, guest DOM.",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test test/engine.test.mjs",
+    "bench": "node bench/benchmark.mjs"
   },
-  "keywords": [],
+  "keywords": [
+    "javascript",
+    "runtime",
+    "snapshot",
+    "webassembly",
+    "quickjs",
+    "browser"
+  ],
   "author": "",
   "license": "Apache-2.0",
   "dependencies": {
-    "preact": "^10.29.8",
     "quickjs-emscripten": "^0.32.0"
   },
-  "private": true,
-  "type": "module"
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "devDependencies": {
+    "preact": "^10.29.8"
+  }
 }

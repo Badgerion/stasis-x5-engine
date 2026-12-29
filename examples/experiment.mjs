@@ -109,7 +109,7 @@ async function main() {
   t = performance.now();
   const br = brotliCompressSync(snapA.bytes, { params: { [zc.BROTLI_PARAM_QUALITY]: 5 } });
   results.brotliBytes = br.length; results.brotliMs = +(performance.now() - t).toFixed(2);
-  writeFileSync(new URL('./snapshot.bin', import.meta.url), snapA.bytes);
+  writeFileSync(new URL('../snapshot.bin', import.meta.url), snapA.bytes);
 
   // --- 100 destruction/restoration cycles, fresh instance each time ---
   let bytes = snapA.bytes;
@@ -187,7 +187,7 @@ async function main() {
   };
 
   // --- Cross-process restoration ---
-  writeFileSync(new URL('./snapshot.bin', import.meta.url), bytes);
+  writeFileSync(new URL('../snapshot.bin', import.meta.url), bytes);
   const child = spawnSync(process.execPath, [new URL('./child-restore.mjs', import.meta.url).pathname, 'child'], { encoding: 'utf8' });
   results.crossProcess = { status: child.status, stdout: child.stdout.trim(), stderr: child.stderr.trim().slice(0, 300) };
 
@@ -202,12 +202,12 @@ async function main() {
     dataMovedPerCycleIncrementalKiB: +(results.incremental.pageDiffBytes / 1024).toFixed(1),
   };
 
-  writeFileSync(new URL('./results.json', import.meta.url), JSON.stringify(results, null, 2));
+  writeFileSync(new URL('../results.json', import.meta.url), JSON.stringify(results, null, 2));
   console.log(JSON.stringify(results, null, 2));
 }
 
 if (process.argv[2] === 'child') {
-  const bytes = readFileSync(new URL('./snapshot.bin', import.meta.url));
+  const bytes = readFileSync(new URL('../snapshot.bin', import.meta.url));
   const inst = await restore(bytes);
   const before = evalDump(inst.ctx, 'counter.get()');
   evalDump(inst.ctx, 'btn.dispatch("click")');

@@ -53,8 +53,8 @@ const domShim = `
   globalThis.window = globalThis;
 `;
 
-const preactUmd = readFileSync(new URL('./node_modules/preact/dist/preact.umd.js', import.meta.url), 'utf8');
-const hooksUmd = readFileSync(new URL('./node_modules/preact/hooks/dist/hooks.umd.js', import.meta.url), 'utf8');
+const preactUmd = readFileSync(new URL('../node_modules/preact/dist/preact.umd.js', import.meta.url), 'utf8');
+const hooksUmd = readFileSync(new URL('../node_modules/preact/hooks/dist/hooks.umd.js', import.meta.url), 'utf8');
 
 const A = await makeInstance();
 const t0 = performance.now();
