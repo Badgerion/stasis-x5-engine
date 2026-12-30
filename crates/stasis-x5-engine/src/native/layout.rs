@@ -12,6 +12,7 @@
 //! client (padding) sizes and scroll extents for overflow reporting.
 
 use super::css::ComputedStyleMap;
+use super::font::{self, Family, TextStyle};
 use super::dom::{Document, NodeId, NodeKind};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -43,7 +44,20 @@ pub struct Geometry {
     pub scroll_height: f64,
     pub overflow_x: bool,
     pub overflow_y: bool,
+    /// Axis-aligned bounding box size after transforms; equals
+    /// width/height when untransformed. x/y are the AABB origin, while
+    /// width/height stay the layout border box (offsetWidth semantics).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rect_width: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rect_height: f64,
+    /// Effective 2D affine matrix [a,b,c,d,e,f] of this element's own
+    /// transform about its transform-origin, when transformed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<[f64; 6]>,
 }
+
+fn is_zero(v: &f64) -> bool { *v == 0.0 }
 
 #[derive(Debug, Clone)]
 pub struct LayoutTree {
@@ -99,6 +113,7 @@ pub fn layout_document(doc: &Document, styles: &ComputedStyleMap, viewport: View
         boxes: HashMap::new(),
         fragments: HashMap::new(),
         abs_queue: Vec::new(),
+        pending_subgrid: None,
     };
     let html = doc
         .children(doc.root())
@@ -129,6 +144,9 @@ struct Ctx<'a> {
     fragments: HashMap<NodeId, Vec<Rect>>,
     /// (node, containing block element or None for viewport)
     abs_queue: Vec<(NodeId, Option<NodeId>)>,
+    /// Track sizes handed from a parent grid to a subgrid item:
+    /// (column widths for its column span, row heights for its row span).
+    pending_subgrid: Option<(Vec<f64>, Vec<f64>)>,
 }
 
 impl<'a> Ctx<'a> {
@@ -175,12 +193,54 @@ impl<'a> Ctx<'a> {
         let fs = self.font_size(id);
         let raw = self.style(id, "line-height").trim().to_ascii_lowercase();
         if raw.is_empty() || raw == "normal" {
-            return fs * 1.2;
+            return fs * font::metrics(self.text_style(id).family).line_height_normal();
         }
         if let Ok(n) = raw.parse::<f64>() {
             return n * fs;
         }
-        self.length(&raw, Some(fs), fs).unwrap_or(fs * 1.2)
+        self.length(&raw, Some(fs), fs).unwrap_or(fs * font::metrics(self.text_style(id).family).line_height_normal())
+    }
+
+    fn text_style(&self, id: NodeId) -> TextStyle {
+        let weight_raw = self.style(id, "font-weight").trim().to_ascii_lowercase();
+        let weight = match weight_raw.as_str() {
+            "bold" | "bolder" => 700,
+            "lighter" => 300,
+            "normal" | "" => 400,
+            other => other.parse().unwrap_or(400),
+        };
+        TextStyle {
+            family: font::resolve_family(self.style(id, "font-family")),
+            size: self.font_size(id),
+            weight,
+            italic: matches!(self.style(id, "font-style").trim(), "italic" | "oblique"),
+            kerning: self.style(id, "font-kerning").trim() != "none",
+            letter_spacing: self.length(self.style(id, "letter-spacing"), None, self.font_size(id)).unwrap_or(0.0),
+            word_spacing: self.length(self.style(id, "word-spacing"), None, self.font_size(id)).unwrap_or(0.0),
+        }
+    }
+
+    fn measure_text(&self, id: NodeId, text: &str) -> f64 {
+        font::measure(text, &self.text_style(id))
+    }
+
+    /// Length with font-relative units resolved against the element's
+    /// own metrics: ch (zero advance), ex (x-height), cap, ic, lh.
+    fn len(&self, id: NodeId, raw: &str, basis: Option<f64>, fs: f64) -> Option<f64> {
+        let v = raw.trim().to_ascii_lowercase();
+        if let Some((num, unit)) = split_number_unit(&v) {
+            let m = font::metrics(self.text_style(id).family);
+            return Some(match unit {
+                "ch" => num * fs * m.zero_advance / m.units_per_em,
+                "ex" => num * fs * m.x_height / m.units_per_em,
+                "cap" => num * fs * m.cap_height / m.units_per_em,
+                "ic" => num * fs,
+                "lh" => num * self.line_height(id),
+                "rlh" => num * 16.0 * m.line_height_normal(),
+                _ => return self.length(raw, basis, fs),
+            });
+        }
+        self.length(raw, basis, fs)
     }
 
     /// Resolve a CSS length. `basis` is the percentage basis, `fs` the
@@ -309,19 +369,19 @@ impl<'a> Ctx<'a> {
                 "hidden" => (0.0, 0.0),
                 "submit" | "button" | "reset" => {
                     let label = self.doc.attribute(id, "value").unwrap_or("Submit");
-                    (text_width(label, self.font_size(id), false) + 16.0, 24.0)
+                    (self.measure_text(id, label) + 16.0, 24.0)
                 }
                 _ => (170.0, 24.0),
             },
             "button" => {
                 let label = self.doc.text_content(id);
-                (text_width(label.trim(), self.font_size(id), false) + 16.0, 24.0)
+                (self.measure_text(id, label.trim()) + 16.0, 24.0)
             }
             "select" => (140.0, 24.0),
             "textarea" => {
                 let cols = attr("cols").unwrap_or(20.0);
                 let rows = attr("rows").unwrap_or(2.0);
-                (cols * self.font_size(id) * 0.5 + 8.0, rows * self.line_height(id) + 8.0)
+                (cols * self.font_size(id) * font::metrics(Family::Mono).zero_advance / 1000.0 + 8.0, rows * self.line_height(id) + 8.0)
             }
             "audio" => (300.0, 40.0),
             "meter" | "progress" => (160.0, 16.0),
@@ -395,8 +455,8 @@ impl<'a> Ctx<'a> {
         let child_outer = |ctx: &Self, child: NodeId| -> f64 {
             match &ctx.doc.get(child).map(|n| &n.kind) {
                 Some(NodeKind::Text(text)) => {
-                    let bold = is_bold(ctx.style(id, "font-weight"));
-                    text.split('\n').map(|line| text_width(line.trim(), fs, bold)).fold(0.0, f64::max)
+                    let _ = fs;
+                    text.split('\n').map(|line| ctx.measure_text(id, line.trim())).fold(0.0, f64::max)
                 }
                 Some(NodeKind::Element(_)) => {
                     if ctx.display(child) == "none"
@@ -526,7 +586,7 @@ impl<'a> Ctx<'a> {
         let extra_h = pad.vertical() + border.vertical();
 
         // Content width.
-        let css_w = self.length(self.style(id, "width"), Some(cbw), fs)
+        let css_w = self.len(id, self.style(id, "width"), Some(cbw), fs)
             .map(|w| if border_box { (w - extra_w).max(0.0) } else { w });
         let mut content_w = if let Some(w) = opts.forced_content_w {
             w.max(0.0)
@@ -539,7 +599,7 @@ impl<'a> Ctx<'a> {
         } else {
             (cbw - margin.horizontal() - extra_w).max(0.0)
         };
-        let css_h = self.length(self.style(id, "height"), cbh, fs)
+        let css_h = self.len(id, self.style(id, "height"), cbh, fs)
             .map(|h| if border_box { (h - extra_h).max(0.0) } else { h });
         let mut content_h = opts.forced_content_h.or(css_h);
         if let Some(ratio) = self.aspect_ratio(id) {
@@ -600,8 +660,8 @@ impl<'a> Ctx<'a> {
         for d in self.doc.descendants(id) {
             if let Some(g) = self.boxes.get(&d) {
                 if g.width > 0.0 || g.height > 0.0 {
-                    scroll_w = scroll_w.max(g.x + g.width - (x + border.left));
-                    scroll_h = scroll_h.max(g.y + g.height - (y + border.top));
+                    scroll_w = scroll_w.max(g.x + g.rect_width.max(g.width) - (x + border.left));
+                    scroll_h = scroll_h.max(g.y + g.rect_height.max(g.height) - (y + border.top));
                 }
             }
         }
@@ -615,6 +675,9 @@ impl<'a> Ctx<'a> {
             scroll_height: scroll_h.max(client_h),
             overflow_x: scroll_w > client_w + 0.5,
             overflow_y: scroll_h > client_h + 0.5,
+            rect_width: 0.0,
+            rect_height: 0.0,
+            transform: None,
         });
 
         // Relative positioning and translate transforms shift the painted
@@ -633,18 +696,190 @@ impl<'a> Ctx<'a> {
                 dy -= bottom;
             }
         }
-        let transform = self.style(id, "transform").to_string();
-        if let Some((tx, ty)) = parse_translate(&transform) {
-            dx += self.length(&tx, Some(width), fs).unwrap_or(0.0);
-            dy += self.length(&ty, Some(height), fs).unwrap_or(0.0);
-        }
         if dx != 0.0 || dy != 0.0 {
             self.shift_subtree(id, dx, dy);
+        }
+        // Full 2D transform list as one affine matrix about
+        // transform-origin. Painted geometry (x/y/rect size) becomes
+        // the axis-aligned bounding box; layout size is preserved.
+        if let Some(matrix) = self.transform_matrix(id, width, height) {
+            let origin = self.transform_origin(id, width, height);
+            let current = self.boxes.get(&id).copied().unwrap_or_default();
+            let ox = current.x + origin.0;
+            let oy = current.y + origin.1;
+            let effective = mat_mul(
+                [1.0, 0.0, 0.0, 1.0, ox, oy],
+                mat_mul(matrix, [1.0, 0.0, 0.0, 1.0, -ox, -oy]),
+            );
+            if let Some(g) = self.boxes.get_mut(&id) {
+                g.transform = Some(effective);
+            }
+            self.apply_matrix_subtree(id, effective);
         }
         (width, height)
     }
 
+
+    fn transform_origin(&self, id: NodeId, w: f64, h: f64) -> (f64, f64) {
+        let raw = self.style(id, "transform-origin").trim().to_ascii_lowercase();
+        let fs = self.font_size(id);
+        let mut x = w / 2.0;
+        let mut y = h / 2.0;
+        let mut seen_x = false;
+        for token in raw.split_whitespace() {
+            match token {
+                "left" => { x = 0.0; seen_x = true; }
+                "right" => { x = w; seen_x = true; }
+                "top" => { y = 0.0; }
+                "bottom" => { y = h; }
+                "center" => {
+                    if !seen_x { x = w / 2.0; seen_x = true; } else { y = h / 2.0; }
+                }
+                other => {
+                    if !seen_x {
+                        x = self.length(other, Some(w), fs).unwrap_or(x);
+                        seen_x = true;
+                    } else {
+                        y = self.length(other, Some(h), fs).unwrap_or(y);
+                    }
+                }
+            }
+        }
+        (x, y)
+    }
+
+    /// Parse a CSS transform list into one affine matrix [a,b,c,d,e,f]
+    /// mapping (x,y) to (a*x + c*y + e, b*x + d*y + f). Supports
+    /// translate/scale/rotate/skew/matrix/matrix3d (2D projection),
+    /// rotateX/rotateY as cosine foreshortening, perspective as identity
+    /// (no 3D projection in the geometry model).
+    fn transform_matrix(&self, id: NodeId, w: f64, h: f64) -> Option<[f64; 6]> {
+        let raw = self.style(id, "transform").trim().to_ascii_lowercase();
+        if raw.is_empty() || raw == "none" {
+            return None;
+        }
+        let fs = self.font_size(id);
+        let len_x = |v: &str| self.length(v.trim(), Some(w), fs).unwrap_or(0.0);
+        let len_y = |v: &str| self.length(v.trim(), Some(h), fs).unwrap_or(0.0);
+        let angle = |v: &str| -> f64 {
+            let v = v.trim();
+            if let Some(n) = v.strip_suffix("deg") { n.parse::<f64>().unwrap_or(0.0).to_radians() }
+            else if let Some(n) = v.strip_suffix("rad") { n.parse().unwrap_or(0.0) }
+            else if let Some(n) = v.strip_suffix("turn") { n.parse::<f64>().unwrap_or(0.0) * std::f64::consts::TAU }
+            else if let Some(n) = v.strip_suffix("grad") { n.parse::<f64>().unwrap_or(0.0) * std::f64::consts::PI / 200.0 }
+            else { v.parse::<f64>().unwrap_or(0.0).to_radians() }
+        };
+        let num = |v: &str| v.trim().trim_end_matches('%').parse::<f64>().unwrap_or(0.0)
+            / if v.trim().ends_with('%') { 100.0 } else { 1.0 };
+        let mut result = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut rest = raw.as_str();
+        let mut any = false;
+        while let Some(open) = rest.find('(') {
+            let name = rest[..open].trim().rsplit(char::is_whitespace).next().unwrap_or("");
+            let Some(close) = rest[open..].find(')') else { break };
+            let args: Vec<&str> = rest[open + 1..open + close].split(',').collect();
+            let arg = |i: usize| args.get(i).copied().unwrap_or("0");
+            let m: [f64; 6] = match name {
+                "translate" | "translate3d" => [1.0, 0.0, 0.0, 1.0, len_x(arg(0)), len_y(arg(1))],
+                "translatex" => [1.0, 0.0, 0.0, 1.0, len_x(arg(0)), 0.0],
+                "translatey" => [1.0, 0.0, 0.0, 1.0, 0.0, len_y(arg(0))],
+                "scale" | "scale3d" => {
+                    let sx = num(arg(0));
+                    let sy = if args.len() > 1 { num(arg(1)) } else { sx };
+                    [sx, 0.0, 0.0, sy, 0.0, 0.0]
+                }
+                "scalex" => [num(arg(0)), 0.0, 0.0, 1.0, 0.0, 0.0],
+                "scaley" => [1.0, 0.0, 0.0, num(arg(0)), 0.0, 0.0],
+                "rotate" | "rotatez" => {
+                    let a = angle(arg(0));
+                    [a.cos(), a.sin(), -a.sin(), a.cos(), 0.0, 0.0]
+                }
+                "rotatex" => [1.0, 0.0, 0.0, angle(arg(0)).cos(), 0.0, 0.0],
+                "rotatey" => [angle(arg(0)).cos(), 0.0, 0.0, 1.0, 0.0, 0.0],
+                "skew" => [1.0, angle(arg(1)).tan(), angle(arg(0)).tan(), 1.0, 0.0, 0.0],
+                "skewx" => [1.0, 0.0, angle(arg(0)).tan(), 1.0, 0.0, 0.0],
+                "skewy" => [1.0, angle(arg(0)).tan(), 0.0, 1.0, 0.0, 0.0],
+                "matrix" => [num(arg(0)), num(arg(1)), num(arg(2)), num(arg(3)), num(arg(4)), num(arg(5))],
+                "matrix3d" => [num(arg(0)), num(arg(1)), num(arg(4)), num(arg(5)), num(arg(12)), num(arg(13))],
+                "perspective" => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                _ => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            };
+            result = mat_mul(result, m);
+            any = true;
+            rest = &rest[open + close + 1..];
+        }
+        if any && result != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+            Some(result)
+        } else {
+            None
+        }
+    }
+
+    fn apply_matrix_subtree(&mut self, id: NodeId, m: [f64; 6]) {
+        let mut all = vec![id];
+        all.extend(self.doc.descendants(id));
+        for node in all {
+            if let Some(g) = self.boxes.get_mut(&node) {
+                if g.width > 0.0 || g.height > 0.0 {
+                    let rw = if g.rect_width > 0.0 { g.rect_width } else { g.width };
+                    let rh = if g.rect_height > 0.0 { g.rect_height } else { g.height };
+                    let corners = [
+                        (g.x, g.y), (g.x + rw, g.y), (g.x, g.y + rh), (g.x + rw, g.y + rh),
+                    ];
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for (px, py) in corners {
+                        let tx = m[0] * px + m[2] * py + m[4];
+                        let ty = m[1] * px + m[3] * py + m[5];
+                        min_x = min_x.min(tx); max_x = max_x.max(tx);
+                        min_y = min_y.min(ty); max_y = max_y.max(ty);
+                    }
+                    g.x = min_x;
+                    g.y = min_y;
+                    g.rect_width = max_x - min_x;
+                    g.rect_height = max_y - min_y;
+                }
+            }
+            if let Some(frags) = self.fragments.get_mut(&node) {
+                for f in frags.iter_mut() {
+                    let corners = [(f.x, f.y), (f.x + f.w, f.y), (f.x, f.y + f.h), (f.x + f.w, f.y + f.h)];
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for (px, py) in corners {
+                        let tx = m[0] * px + m[2] * py + m[4];
+                        let ty = m[1] * px + m[3] * py + m[5];
+                        min_x = min_x.min(tx); max_x = max_x.max(tx);
+                        min_y = min_y.min(ty); max_y = max_y.max(ty);
+                    }
+                    *f = Rect { x: min_x, y: min_y, w: max_x - min_x, h: max_y - min_y };
+                }
+            }
+        }
+    }
+
     fn layout_children(&mut self, id: NodeId, cx: f64, cy: f64, cw: f64, ch: Option<f64>) -> f64 {
+        // Outermost vertical writing-mode container: lay out in virtual
+        // horizontal coordinates, then transpose the subtree. Nested
+        // vertical containers inherit and are already in virtual space.
+        let writing = self.style(id, "writing-mode").to_string();
+        if writing.starts_with("vertical") || writing.starts_with("sideways") {
+            let parent_vertical = self.doc.parent(id)
+                .map(|parent| {
+                    let pw = self.style(parent, "writing-mode");
+                    pw.starts_with("vertical") || pw.starts_with("sideways")
+                })
+                .unwrap_or(false);
+            if !parent_vertical {
+                return self.layout_vertical(id, cx, cy, cw, ch, &writing);
+            }
+        }
+        if self.is_multicol(id) {
+            return self.layout_multicol(id, cx, cy, cw, ch);
+        }
         let display = self.display(id).to_string();
         if display.contains("flex") {
             return self.layout_flex(id, cx, cy, cw, ch);
@@ -656,6 +891,213 @@ impl<'a> Ctx<'a> {
             return self.layout_table(id, cx, cy, cw, ch);
         }
         self.layout_block_children(id, cx, cy, cw, ch)
+    }
+
+
+    fn is_multicol(&self, id: NodeId) -> bool {
+        if !matches!(self.display(id), "block" | "flow-root" | "list-item") {
+            return false;
+        }
+        let count = self.style(id, "column-count").trim();
+        let width = self.style(id, "column-width").trim();
+        (count.parse::<u32>().map(|n| n > 1).unwrap_or(false))
+            || (!width.is_empty() && width != "auto")
+    }
+
+    /// Multi-column layout: segments (block children, inline runs) are
+    /// measured at column width, balanced across columns with
+    /// break-inside avoidance per segment, column-span: all breaks the
+    /// column row at full width. Inline runs do not split mid-run.
+    fn layout_multicol(&mut self, id: NodeId, cx: f64, cy: f64, cw: f64, ch: Option<f64>) -> f64 {
+        let fs = self.font_size(id);
+        let gap = {
+            let raw = self.style(id, "column-gap").trim().to_string();
+            if raw.is_empty() || raw == "normal" {
+                fs // column-gap: normal is 1em in multicol
+            } else {
+                self.length(&raw, Some(cw), fs).unwrap_or(fs).max(0.0)
+            }
+        };
+        let count_cap = self.style(id, "column-count").trim().parse::<usize>().ok();
+        let width_cap = self.len(id, self.style(id, "column-width"), Some(cw), fs);
+        let mut n = count_cap.unwrap_or(usize::MAX);
+        if let Some(w) = width_cap {
+            if w > 0.0 {
+                n = n.min((((cw + gap) / (w + gap)).floor() as usize).max(1));
+            }
+        }
+        if n == usize::MAX {
+            n = 1;
+        }
+        let n = n.clamp(1, 64);
+        let col_w = ((cw - gap * (n - 1) as f64) / n as f64).max(0.0);
+
+        // Segment the children: inline runs together, block children
+        // alone, spanners alone at full width.
+        struct Segment { nodes: Vec<NodeId>, span_all: bool, break_before: bool }
+        let children = self.doc.children(id);
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut index = 0;
+        while index < children.len() {
+            let child = children[index];
+            let is_block = self.doc.is_element(child)
+                && self.display(child) != "none"
+                && is_block_level(self.display(child))
+                && !matches!(self.style(child, "position"), "absolute" | "fixed");
+            if is_block {
+                segments.push(Segment {
+                    nodes: vec![child],
+                    span_all: self.style(child, "column-span") == "all",
+                    break_before: matches!(self.style(child, "break-before"), "column" | "page" | "all"),
+                });
+                index += 1;
+            } else {
+                let mut run = Vec::new();
+                while index < children.len() {
+                    let node = children[index];
+                    let node_block = self.doc.is_element(node)
+                        && self.display(node) != "none"
+                        && is_block_level(self.display(node))
+                        && !matches!(self.style(node, "position"), "absolute" | "fixed");
+                    if node_block {
+                        break;
+                    }
+                    run.push(node);
+                    index += 1;
+                }
+                if !run.is_empty() {
+                    segments.push(Segment { nodes: run, span_all: false, break_before: false });
+                }
+            }
+        }
+
+        let mut total_h = 0.0f64;
+        let mut group: Vec<Segment> = Vec::new();
+        let flush_group = |ctx: &mut Ctx, group: &mut Vec<Segment>, total_h: &mut f64| {
+            if group.is_empty() {
+                return;
+            }
+            // Measure each segment at column width (provisional origin).
+            let mut heights: Vec<f64> = Vec::new();
+            for segment in group.iter() {
+                let h = ctx.layout_block_children_of(id, &segment.nodes, 0.0, 0.0, col_w, ch);
+                heights.push(h);
+            }
+            let fill_auto = ctx.style(id, "column-fill") == "auto" && ch.is_some();
+            let target = if fill_auto {
+                ch.unwrap()
+            } else {
+                // Balance: smallest column height that packs into n
+                // columns (greedy, break-before forces a new column).
+                let total: f64 = heights.iter().sum();
+                let mut lo = heights.iter().cloned().fold(0.0, f64::max);
+                let mut hi = total.max(lo);
+                let packs = |limit: f64, group: &[Segment], heights: &[f64]| -> usize {
+                    let mut cols = 1usize;
+                    let mut used = 0.0f64;
+                    for (i, h) in heights.iter().enumerate() {
+                        if (group[i].break_before && used > 0.0)
+                            || (used > 0.0 && used + h > limit + 0.5)
+                        {
+                            cols += 1;
+                            used = 0.0;
+                        }
+                        used += h;
+                    }
+                    cols
+                };
+                for _ in 0..40 {
+                    let mid = (lo + hi) / 2.0;
+                    if packs(mid, group, &heights) <= n {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                hi
+            };
+            let mut col = 0usize;
+            let mut col_used = 0.0f64;
+            let mut max_used = 0.0f64;
+            for (i, segment) in group.drain(..).enumerate() {
+                let h = heights[i];
+                if (segment.break_before && col_used > 0.0)
+                    || (col_used > 0.0 && col_used + h > target + 0.5)
+                {
+                    col += 1;
+                    col_used = 0.0;
+                }
+                let dx = cx + col as f64 * (col_w + gap);
+                let dy = cy + *total_h + col_used;
+                for node in &segment.nodes {
+                    ctx.shift_subtree(*node, dx, dy);
+                }
+                col_used += h;
+                max_used = max_used.max(col_used);
+            }
+            *total_h += if fill_auto { target } else { max_used };
+        };
+        for segment in segments {
+            if segment.span_all {
+                flush_group(self, &mut group, &mut total_h);
+                let h = self.layout_block_children_of(id, &segment.nodes, cx, cy + total_h, cw, ch);
+                total_h += h;
+            } else {
+                group.push(segment);
+            }
+        }
+        flush_group(self, &mut group, &mut total_h);
+        total_h
+    }
+
+    /// Vertical writing mode basics: virtual horizontal layout (inline
+    /// direction = physical vertical, block direction = physical
+    /// horizontal), then transpose descendant geometry. vertical-rl
+    /// stacks columns right to left, vertical-lr left to right.
+    fn layout_vertical(&mut self, id: NodeId, cx: f64, cy: f64, cw: f64, ch: Option<f64>, writing: &str) -> f64 {
+        let virtual_w = ch.unwrap_or_else(|| {
+            self.measure_max_content(id).clamp(0.0, self.viewport.height)
+        });
+        let display = self.display(id).to_string();
+        let virtual_h = if display.contains("flex") {
+            self.layout_flex(id, 0.0, 0.0, virtual_w, Some(cw))
+        } else if display.contains("grid") {
+            self.layout_grid(id, 0.0, 0.0, virtual_w, Some(cw))
+        } else {
+            self.layout_block_children(id, 0.0, 0.0, virtual_w, Some(cw))
+        };
+        let rl = writing.contains("rl");
+        for node in self.doc.descendants(id) {
+            if let Some(g) = self.boxes.get_mut(&node) {
+                let (vx, vy) = (g.x, g.y);
+                let (vw, vh) = (g.width, g.height);
+                let (vrw, vrh) = (
+                    if g.rect_width > 0.0 { g.rect_width } else { vw },
+                    if g.rect_height > 0.0 { g.rect_height } else { vh },
+                );
+                g.x = if rl { cx + cw - (vy + vrh) } else { cx + vy };
+                g.y = cy + vx;
+                g.width = vh;
+                g.height = vw;
+                g.rect_width = vrh;
+                g.rect_height = vrw;
+                std::mem::swap(&mut g.content_width, &mut g.content_height);
+                std::mem::swap(&mut g.client_width, &mut g.client_height);
+                std::mem::swap(&mut g.scroll_width, &mut g.scroll_height);
+                std::mem::swap(&mut g.overflow_x, &mut g.overflow_y);
+            }
+            if let Some(frags) = self.fragments.get_mut(&node) {
+                for f in frags.iter_mut() {
+                    let old = *f;
+                    f.x = if rl { cx + cw - (old.y + old.h) } else { cx + old.y };
+                    f.y = cy + old.x;
+                    f.w = old.h;
+                    f.h = old.w;
+                }
+            }
+        }
+        let _ = virtual_h;
+        ch.unwrap_or(virtual_w)
     }
 
     fn containing_block_for(&self, id: NodeId) -> Option<NodeId> {
@@ -739,10 +1181,202 @@ impl<'a> Ctx<'a> {
         }
     }
 
+
+    fn establishes_bfc(&self, id: NodeId) -> bool {
+        !matches!(self.style(id, "overflow"), "" | "visible")
+            || !matches!(self.style(id, "overflow-x"), "" | "visible")
+            || !matches!(self.style(id, "overflow-y"), "" | "visible")
+            || matches!(self.style(id, "float"), "left" | "right")
+            || matches!(self.style(id, "position"), "absolute" | "fixed")
+            || matches!(self.display(id), "flow-root" | "inline-block" | "table-cell" | "table-caption")
+            || self.style(id, "contain").contains("layout")
+            || self
+                .doc
+                .parent(id)
+                .map(|parent| {
+                    let d = self.display(parent);
+                    d.contains("flex") || d.contains("grid")
+                })
+                .unwrap_or(false)
+    }
+
+    fn collapses_through_top(&self, id: NodeId, cbw: f64) -> bool {
+        self.tag(id) != "html"
+            && is_block_level(self.display(id))
+            && !self.establishes_bfc(id)
+            && self.borders(id).top == 0.0
+            && self.edges(id, "padding", cbw).top == 0.0
+            && matches!(self.style(id, "clear"), "" | "none")
+    }
+
+    fn collapses_through_bottom(&self, id: NodeId, cbw: f64) -> bool {
+        let fs = self.font_size(id);
+        self.tag(id) != "html"
+            && is_block_level(self.display(id))
+            && !self.establishes_bfc(id)
+            && self.borders(id).bottom == 0.0
+            && self.edges(id, "padding", cbw).bottom == 0.0
+            && self.len(id, self.style(id, "height"), None, fs).is_none()
+            && self.len(id, self.style(id, "min-height"), None, fs).map(|v| v <= 0.0).unwrap_or(true)
+    }
+
+    /// First in-flow block child, or None when inline content, a float
+    /// clearance, or nothing precedes it (margin cannot collapse through).
+    fn first_inflow_block(&self, id: NodeId) -> Option<NodeId> {
+        for child in self.doc.children(id) {
+            match &self.doc.get(child).map(|n| &n.kind) {
+                Some(NodeKind::Text(text)) => {
+                    if !text.trim().is_empty() {
+                        return None;
+                    }
+                }
+                Some(NodeKind::Element(_)) => {
+                    if self.display(child) == "none"
+                        || matches!(self.style(child, "position"), "absolute" | "fixed")
+                        || matches!(self.style(child, "float"), "left" | "right")
+                    {
+                        continue;
+                    }
+                    if is_block_level(self.display(child)) {
+                        return Some(child);
+                    }
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn last_inflow_block(&self, id: NodeId) -> Option<NodeId> {
+        for child in self.doc.children(id).into_iter().rev() {
+            match &self.doc.get(child).map(|n| &n.kind) {
+                Some(NodeKind::Text(text)) => {
+                    if !text.trim().is_empty() {
+                        return None;
+                    }
+                }
+                Some(NodeKind::Element(_)) => {
+                    if self.display(child) == "none"
+                        || matches!(self.style(child, "position"), "absolute" | "fixed")
+                        || matches!(self.style(child, "float"), "left" | "right")
+                    {
+                        continue;
+                    }
+                    if is_block_level(self.display(child)) {
+                        return Some(child);
+                    }
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn is_empty_collapsible(&self, id: NodeId, cbw: f64) -> bool {
+        let fs = self.font_size(id);
+        if !is_block_level(self.display(id))
+            || self.establishes_bfc(id)
+            || self.len(id, self.style(id, "height"), None, fs).is_some()
+            || self.len(id, self.style(id, "min-height"), None, fs).map(|v| v > 0.0).unwrap_or(false)
+        {
+            return false;
+        }
+        let pad = self.edges(id, "padding", cbw);
+        let border = self.borders(id);
+        if pad.vertical() > 0.0 || border.vertical() > 0.0 {
+            return false;
+        }
+        self.doc.children(id).into_iter().all(|child| match &self.doc.get(child).map(|n| &n.kind) {
+            Some(NodeKind::Text(text)) => text.trim().is_empty(),
+            Some(NodeKind::Element(_)) => {
+                self.display(child) == "none"
+                    || matches!(self.style(child, "position"), "absolute" | "fixed")
+                    || matches!(self.style(child, "float"), "left" | "right")
+                    || self.is_empty_collapsible(child, cbw)
+            }
+            _ => true,
+        })
+    }
+
+    /// Margin that actually separates this box from a preceding sibling
+    /// or its parent's border edge, after parent-child and empty-block
+    /// collapsing through leading descendants.
+    fn effective_top_margin(&self, id: NodeId, cbw: f64) -> f64 {
+        let (margin, _, _) = self.margins(id, cbw);
+        let mut result = margin.top;
+        if self.is_empty_collapsible(id, cbw) {
+            result = collapse_margins(result, margin.bottom);
+        }
+        if self.collapses_through_top(id, cbw) {
+            // Walk leading empty blocks plus the first solid block:
+            // all their top margins adjoin.
+            let mut current = id;
+            loop {
+                let Some(child) = self.first_inflow_block(current) else { break };
+                result = collapse_margins(result, self.effective_top_margin(child, cbw));
+                if self.is_empty_collapsible(child, cbw) {
+                    // Continue to the next sibling after the empty block.
+                    let siblings = self.doc.children(current);
+                    let pos = siblings.iter().position(|n| *n == child).unwrap_or(0);
+                    let next = siblings[pos + 1..].iter().copied().find(|n| {
+                        self.doc.is_element(*n)
+                            && self.display(*n) != "none"
+                            && !matches!(self.style(*n, "position"), "absolute" | "fixed")
+                            && !matches!(self.style(*n, "float"), "left" | "right")
+                    });
+                    match next {
+                        Some(next) if is_block_level(self.display(next)) => {
+                            result = collapse_margins(result, self.effective_top_margin(next, cbw));
+                            if !self.is_empty_collapsible(next, cbw) {
+                                break;
+                            }
+                            // Rare chains of empties: keep scanning via a
+                            // synthetic step on the same parent.
+                            current = next;
+                            if self.first_inflow_block(current).is_none() {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        result
+    }
+
+    fn effective_bottom_margin(&self, id: NodeId, cbw: f64) -> f64 {
+        let (margin, _, _) = self.margins(id, cbw);
+        let mut result = margin.bottom;
+        if self.is_empty_collapsible(id, cbw) {
+            result = collapse_margins(result, margin.top);
+        }
+        if self.collapses_through_bottom(id, cbw) {
+            if let Some(child) = self.last_inflow_block(id) {
+                result = collapse_margins(result, self.effective_bottom_margin(child, cbw));
+            }
+        }
+        result
+    }
+
     fn layout_block_children(&mut self, id: NodeId, cx: f64, cy: f64, cw: f64, ch: Option<f64>) -> f64 {
         let children = self.doc.children(id);
+        self.layout_block_children_of(id, &children, cx, cy, cw, ch)
+    }
+
+    fn layout_block_children_of(&mut self, id: NodeId, children_in: &[NodeId], cx: f64, cy: f64, cw: f64, ch: Option<f64>) -> f64 {
+        let children: Vec<NodeId> = children_in.to_vec();
         let mut cursor = cy;
         let mut pending_margin: Option<f64> = None;
+        // Leading margins that collapsed through this container's top
+        // edge were already accounted for when the container itself was
+        // placed (its parent used effective_top_margin), so leading
+        // empty blocks and the first solid block sit at the content top.
+        let mut leading_collapse = self.collapses_through_top(id, cw);
         let mut floats: Vec<(bool, f64, f64)> = Vec::new(); // (is_left, bottom, width)
         let mut index = 0;
         while index < children.len() {
@@ -804,6 +1438,7 @@ impl<'a> Ctx<'a> {
                     run.push(node);
                     index += 1;
                 }
+                leading_collapse = false;
                 if let Some(m) = pending_margin.take() {
                     cursor += m;
                 }
@@ -821,11 +1456,14 @@ impl<'a> Ctx<'a> {
                     }
                 }
             }
+            let eff_top = self.effective_top_margin(child, cw);
+            let eff_bottom = self.effective_bottom_margin(child, cw);
+            let empty_collapsible = self.is_empty_collapsible(child, cw);
             let collapsed = match pending_margin {
-                Some(prev) => prev.max(margin.top),
-                None => margin.top,
+                Some(prev) => collapse_margins(prev, eff_top),
+                None => eff_top,
             };
-            let y = cursor + collapsed;
+            let y = if leading_collapse { cursor } else { cursor + collapsed };
             let (w, h) = self.layout_box(child, cx + margin.left, y, cw, ch, Opts::default());
             if auto_left || auto_right {
                 let free = (cw - w - margin.horizontal()).max(0.0);
@@ -836,19 +1474,32 @@ impl<'a> Ctx<'a> {
                 };
                 self.shift_subtree(child, shift, 0.0);
             }
-            cursor = y + h;
-            pending_margin = Some(margin.bottom);
+            if empty_collapsible {
+                // Margins collapse through the empty box: it takes no
+                // space and its combined margin adjoins the next box.
+                if leading_collapse {
+                    pending_margin = None;
+                } else {
+                    pending_margin = Some(collapse_margins(collapsed, eff_bottom));
+                }
+            } else {
+                cursor = y + h;
+                pending_margin = Some(eff_bottom);
+                leading_collapse = false;
+            }
             index += 1;
         }
         let mut height = cursor - cy;
         if let Some(m) = pending_margin {
-            height += m;
+            // Trailing margin stays inside only when it cannot collapse
+            // through the bottom edge (border/padding/BFC/fixed height).
+            if ch.is_some() || !self.collapses_through_bottom(id, cw) {
+                height += m;
+            }
         }
         // Floats extend the container only when it establishes a BFC
         // (overflow other than visible, or floated/absolutely positioned).
-        let bfc = !matches!(self.style(id, "overflow"), "" | "visible")
-            || matches!(self.style(id, "float"), "left" | "right")
-            || matches!(self.style(id, "position"), "absolute" | "fixed");
+        let bfc = self.establishes_bfc(id);
         if bfc {
             for (_, bottom, _) in &floats {
                 height = height.max(bottom - cy);
@@ -885,15 +1536,15 @@ impl<'a> Ctx<'a> {
                 Some(NodeKind::Text(text)) => {
                     let parent = owners.last().copied().unwrap_or(container);
                     let fs = ctx.font_size(parent);
-                    let bold = is_bold(ctx.style(parent, "font-weight"));
                     let lh = ctx.line_height(parent);
-                    let spacing = ctx.length(ctx.style(parent, "letter-spacing"), None, fs).unwrap_or(0.0);
+                    let tstyle = ctx.text_style(parent);
+                    let space_w = font::measure(" ", &tstyle);
                     let ws = ctx.style(parent, "white-space").to_string();
                     let preserve = matches!(ws.as_str(), "pre" | "pre-wrap" | "break-spaces");
                     let mut word = String::new();
                     let flush = |word: &mut String, items: &mut Vec<Item>| {
                         if !word.is_empty() {
-                            let w = text_width(word, fs, bold) + spacing * word.chars().count() as f64;
+                            let w = font::measure(word, &tstyle);
                             items.push(Item::Word { text: std::mem::take(word), w, h: lh, owners: owners.clone() });
                         }
                     };
@@ -904,9 +1555,9 @@ impl<'a> Ctx<'a> {
                         } else if ch.is_whitespace() {
                             flush(&mut word, items);
                             if preserve {
-                                items.push(Item::Space { w: fs * 0.28, owners: owners.clone() });
+                                items.push(Item::Space { w: space_w, owners: owners.clone() });
                             } else if !matches!(items.last(), Some(Item::Space { .. }) | Some(Item::Break) | None) {
-                                items.push(Item::Space { w: fs * 0.28, owners: owners.clone() });
+                                items.push(Item::Space { w: space_w, owners: owners.clone() });
                             }
                         } else {
                             word.push(ch);
@@ -983,9 +1634,12 @@ impl<'a> Ctx<'a> {
             let mut start_x = avail_x;
             let spaces = line.iter().filter(|i| matches!(i, Item::Space { .. })).count();
             let mut extra_space = 0.0;
+            let rtl = ctx.style(container, "direction") == "rtl";
             match align.as_str() {
                 "center" => start_x += ((avail_w - line_w) / 2.0).max(0.0),
-                "right" | "end" => start_x += (avail_w - line_w).max(0.0),
+                "right" => start_x += (avail_w - line_w).max(0.0),
+                "end" if !rtl => start_x += (avail_w - line_w).max(0.0),
+                "start" | "left" if rtl => start_x += (avail_w - line_w).max(0.0),
                 "justify" if !last && spaces > 0 && line_w < avail_w => {
                     extra_space = (avail_w - line_w) / spaces as f64;
                 }
@@ -1087,6 +1741,8 @@ impl<'a> Ctx<'a> {
                     client_width: max_x - min_x, client_height: max_y - min_y,
                     scroll_width: max_x - min_x, scroll_height: max_y - min_y,
                     overflow_x: false, overflow_y: false,
+                    rect_width: 0.0, rect_height: 0.0,
+                    transform: None,
                 });
             }
         }
@@ -1119,7 +1775,8 @@ impl<'a> Ctx<'a> {
     fn layout_flex(&mut self, id: NodeId, cx: f64, cy: f64, cw: f64, ch: Option<f64>) -> f64 {
         let direction = self.style(id, "flex-direction").to_string();
         let row = !direction.starts_with("column");
-        let reverse = direction.ends_with("reverse");
+        let reverse = direction.ends_with("reverse")
+            || (row && self.style(id, "direction") == "rtl");
         let wrap = matches!(self.style(id, "flex-wrap"), "wrap" | "wrap-reverse");
         let main_gap = if row { self.gap(id, "column-gap") } else { self.gap(id, "row-gap") };
         let cross_gap = if row { self.gap(id, "row-gap") } else { self.gap(id, "column-gap") };
@@ -1137,7 +1794,7 @@ impl<'a> Ctx<'a> {
         for item in &items {
             if !self.doc.is_element(*item) {
                 let text = self.doc.text_content(*item);
-                base.push(text_width(text.trim(), self.font_size(id), false));
+                base.push(self.measure_text(id, text.trim()));
                 continue;
             }
             let fs = self.font_size(*item);
@@ -1370,54 +2027,178 @@ impl<'a> Ctx<'a> {
         }
         let col_gap = self.gap(id, "column-gap");
         let row_gap = self.gap(id, "row-gap");
-        let mut col_tracks = parse_tracks(self.style(id, "grid-template-columns"));
-        let row_tracks = parse_tracks(self.style(id, "grid-template-rows"));
-        let spans: Vec<(usize, usize)> = items
-            .iter()
-            .map(|item| (grid_span(self.style(*item, "grid-column")), grid_span(self.style(*item, "grid-row"))))
-            .collect();
+        let areas = parse_grid_areas(self.style(id, "grid-template-areas"));
+        let area_cols = areas.values().map(|a| a.1 + a.3).max().unwrap_or(0);
+        let area_rows = areas.values().map(|a| a.0 + a.2).max().unwrap_or(0);
+        // Subgrid: inherit the parent grid's track sizes for the span
+        // this item occupies there (handed over by the parent).
+        let subgrid_cols = self.style(id, "grid-template-columns").contains("subgrid");
+        let subgrid_rows = self.style(id, "grid-template-rows").contains("subgrid");
+        let inherited = if subgrid_cols || subgrid_rows {
+            self.pending_subgrid.take()
+        } else {
+            None
+        };
+        let mut col_tracks = if subgrid_cols {
+            inherited.as_ref().map(|(cols, _)| cols.iter().map(|w| Track::Fixed(*w)).collect()).unwrap_or_default()
+        } else {
+            parse_tracks(self.style(id, "grid-template-columns"))
+        };
+        let mut row_tracks = if subgrid_rows {
+            inherited.as_ref().map(|(_, rows)| rows.iter().map(|h| Track::Fixed(*h)).collect()).unwrap_or_default()
+        } else {
+            parse_tracks(self.style(id, "grid-template-rows"))
+        };
+        if col_tracks.is_empty() && area_cols > 0 {
+            col_tracks = vec![Track::Fr(1.0); area_cols];
+        }
         if col_tracks.is_empty() {
             col_tracks = vec![Track::Fr(1.0)];
         }
+        while col_tracks.len() < area_cols {
+            col_tracks.push(Track::Fr(1.0));
+        }
+        // Placement per item: explicit area/lines first, then auto-flow.
+        struct Place { row: Option<usize>, col: Option<usize>, row_span: usize, col_span: usize }
+        let mut places: Vec<Place> = Vec::new();
+        for item in &items {
+            let area_name = self.style(*item, "grid-area").trim().to_string();
+            if let Some(&(r, c, rs, cs)) = areas.get(area_name.as_str()) {
+                places.push(Place { row: Some(r), col: Some(c), row_span: rs, col_span: cs });
+                continue;
+            }
+            // grid-area: row-start / col-start / row-end / col-end
+            let area_parts: Vec<&str> = area_name.split('/').map(str::trim).collect();
+            let (mut row, mut col, mut row_span, mut col_span) = (None, None, 1usize, 1usize);
+            if area_parts.len() >= 2 && area_parts.iter().all(|part| {
+                part.parse::<i64>().is_ok() || part.starts_with("span") || *part == "auto"
+            }) {
+                let (r, rs) = parse_axis(area_parts[0], area_parts.get(2).copied(), row_tracks.len().max(area_rows));
+                let (c, cs) = parse_axis(area_parts[1], area_parts.get(3).copied(), col_tracks.len().max(area_cols));
+                row = r; col = c; row_span = rs; col_span = cs;
+            } else {
+                let (c, cs) = parse_axis(self.style(*item, "grid-column"), None, col_tracks.len().max(area_cols));
+                let (r, rs) = parse_axis(self.style(*item, "grid-row"), None, row_tracks.len().max(area_rows));
+                col = c; col_span = cs; row = r; row_span = rs;
+                // Longhands override the shorthand start/end.
+                let cs_raw = self.style(*item, "grid-column-start").trim().to_string();
+                if !cs_raw.is_empty() && cs_raw != "auto" {
+                    let (c, _) = parse_axis(&cs_raw, Some(self.style(*item, "grid-column-end")), col_tracks.len().max(area_cols));
+                    if c.is_some() { col = c; }
+                    let (_, cs2) = parse_axis(&cs_raw, Some(self.style(*item, "grid-column-end")), col_tracks.len().max(area_cols));
+                    col_span = cs2;
+                }
+                let rs_raw = self.style(*item, "grid-row-start").trim().to_string();
+                if !rs_raw.is_empty() && rs_raw != "auto" {
+                    let (r, rs2) = parse_axis(&rs_raw, Some(self.style(*item, "grid-row-end")), row_tracks.len().max(area_rows));
+                    if r.is_some() { row = r; }
+                    row_span = rs2;
+                }
+                // Named lines from areas: grid-column: header-start / header-end
+                for (name, &(ar, ac, ars, acs)) in &areas {
+                    if self.style(*item, "grid-column").contains(&format!("{name}-start")) {
+                        col = Some(ac);
+                        if self.style(*item, "grid-column").contains(&format!("{name}-end")) {
+                            col_span = acs;
+                        }
+                    }
+                    if self.style(*item, "grid-row").contains(&format!("{name}-start")) {
+                        row = Some(ar);
+                        if self.style(*item, "grid-row").contains(&format!("{name}-end")) {
+                            row_span = ars;
+                        }
+                    }
+                }
+            }
+            places.push(Place { row, col, row_span: row_span.max(1), col_span: col_span.max(1) });
+        }
+        // Implicit tracks for explicit placement beyond the template.
+        let need_cols = places.iter().filter_map(|pl| pl.col.map(|c| c + pl.col_span)).max().unwrap_or(0);
+        let auto_col = parse_tracks(self.style(id, "grid-auto-columns")).into_iter().next().unwrap_or(Track::Auto);
+        while col_tracks.len() < need_cols {
+            col_tracks.push(auto_col);
+        }
         let cols = col_tracks.len();
-        // Auto-placement, row flow, honoring column spans.
-        let mut placements: Vec<(usize, usize)> = Vec::new(); // (row, col)
+        let spans: Vec<(usize, usize)> = places.iter().map(|pl| (pl.col_span.min(cols).max(1), pl.row_span)).collect();
+        let dense = self.style(id, "grid-auto-flow").contains("dense");
+        let mut placements: Vec<Option<(usize, usize)>> = vec![None; items.len()];
         let mut occupied: Vec<Vec<bool>> = Vec::new();
-        for (index, (col_span, row_span)) in spans.iter().enumerate() {
-            let col_span = (*col_span).min(cols).max(1);
-            let row_span = (*row_span).max(1);
-            let mut placed = None;
-            let mut row = 0usize;
+        let mark = |occupied: &mut Vec<Vec<bool>>, row: usize, col: usize, rs: usize, cs: usize| {
+            while occupied.len() < row + rs {
+                occupied.push(vec![false; cols]);
+            }
+            for r in 0..rs {
+                for c in 0..cs {
+                    if col + c < cols {
+                        occupied[row + r][col + c] = true;
+                    }
+                }
+            }
+        };
+        for (index, place) in places.iter().enumerate() {
+            if let (Some(row), Some(col)) = (place.row, place.col) {
+                mark(&mut occupied, row, col, spans[index].1, spans[index].0);
+                placements[index] = Some((row, col));
+            }
+        }
+        let mut cursor = (0usize, 0usize);
+        for index in 0..items.len() {
+            if placements[index].is_some() {
+                continue;
+            }
+            let (col_span, row_span) = spans[index];
+            let fixed_col = places[index].col;
+            let fixed_row = places[index].row;
+            let (mut row, mut col) = if dense { (0, 0) } else { cursor };
+            if let Some(r) = fixed_row { row = r; }
+            if let Some(c) = fixed_col { col = c; }
             'search: loop {
                 while occupied.len() <= row + row_span {
                     occupied.push(vec![false; cols]);
                 }
-                for col in 0..=cols - col_span {
+                let col_range: Vec<usize> = match fixed_col {
+                    Some(c) => vec![c.min(cols - col_span)],
+                    None => (col..=cols - col_span).collect(),
+                };
+                for candidate in col_range {
                     let free = (0..row_span).all(|r| {
-                        (0..col_span).all(|c| !occupied[row + r][col + c])
+                        (0..col_span).all(|c| !occupied[row + r][candidate + c])
                     });
                     if free {
-                        placed = Some((row, col));
+                        mark(&mut occupied, row, candidate, row_span, col_span);
+                        placements[index] = Some((row, candidate));
+                        if !dense {
+                            cursor = (row, candidate + col_span);
+                            if cursor.1 >= cols {
+                                cursor = (row + 1, 0);
+                            }
+                        }
                         break 'search;
                     }
                 }
-                row += 1;
-            }
-            let (row, col) = placed.unwrap();
-            for r in 0..row_span {
-                for c in 0..col_span {
-                    occupied[row + r][col + c] = true;
+                if fixed_row.is_some() {
+                    // Locked row full: place at its start anyway (overlap).
+                    let candidate = fixed_col.unwrap_or(0).min(cols - col_span);
+                    mark(&mut occupied, row, candidate, row_span, col_span);
+                    placements[index] = Some((row, candidate));
+                    break 'search;
                 }
+                row += 1;
+                col = fixed_col.unwrap_or(0);
             }
-            let _ = index;
-            placements.push((row, col));
         }
+        let placements: Vec<(usize, usize)> = placements.into_iter().map(|p| p.unwrap_or((0, 0))).collect();
         let rows = placements
             .iter()
             .zip(spans.iter())
             .map(|((row, _), (_, row_span))| row + row_span)
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(area_rows);
+        let auto_row = parse_tracks(self.style(id, "grid-auto-rows")).into_iter().next();
+        while row_tracks.len() < rows {
+            row_tracks.push(auto_row.unwrap_or(Track::Auto));
+        }
         // Column widths.
         let mut col_widths = vec![0.0; cols];
         let mut fr_total = 0.0;
@@ -1504,7 +2285,18 @@ impl<'a> Ctx<'a> {
                     ..Default::default()
                 }
             };
+            // Hand this item's spanned tracks to a possible subgrid.
+            let spanned_cols: Vec<f64> = col_widths[col..col + spans[j].0.min(cols - col)].to_vec();
+            let spanned_rows: Vec<f64> = (0..spans[j].1)
+                .map(|r| match row_tracks.get(row + r) {
+                    Some(Track::Fixed(v)) => *v,
+                    Some(Track::Percent(p)) => ch.unwrap_or(0.0) * p / 100.0,
+                    _ => 0.0,
+                })
+                .collect();
+            self.pending_subgrid = Some((spanned_cols, spanned_rows));
             let (w, h) = self.layout_box(*item, 0.0, 0.0, cw, ch, opts);
+            self.pending_subgrid = None;
             item_sizes.push((w + margin.horizontal(), h + margin.vertical()));
         }
         // Row heights: template tracks, else tallest item.
@@ -1539,6 +2331,28 @@ impl<'a> Ctx<'a> {
             for r in 0..rows {
                 if let Some(Track::Fr(f)) = row_tracks.get(r) {
                     row_heights[r] = remaining * f / fr_rows;
+                }
+            }
+        }
+        // Rowspan distribution: an item taller than its spanned rows
+        // grows the growable (auto/fr/minmax) rows equally.
+        for (j, _) in items.iter().enumerate() {
+            let (row, _) = placements[j];
+            let span = spans[j].1;
+            if span > 1 && row + span <= rows {
+                let spanned: f64 = row_heights[row..row + span].iter().sum::<f64>()
+                    + row_gap * span.saturating_sub(1) as f64;
+                let excess = item_sizes[j].1 - spanned;
+                if excess > 0.5 {
+                    let growable: Vec<usize> = (row..row + span)
+                        .filter(|r| matches!(row_tracks.get(*r), Some(Track::Auto) | Some(Track::Fr(_)) | Some(Track::MinMax(_, _)) | None))
+                        .collect();
+                    if !growable.is_empty() {
+                        let each = excess / growable.len() as f64;
+                        for r in growable {
+                            row_heights[r] += each;
+                        }
+                    }
                 }
             }
         }
@@ -1590,7 +2404,10 @@ impl<'a> Ctx<'a> {
                 "end" | "self-end" | "flex-end" => span_h - item_sizes[j].1,
                 _ => 0.0,
             };
-            let fx = col_x[col] + x_offset.max(0.0) + margin.left;
+            let mut fx = col_x[col] + x_offset.max(0.0) + margin.left;
+            if self.style(id, "direction") == "rtl" {
+                fx = cx + cw - (fx - cx) - item_sizes[j].0 + margin.horizontal();
+            }
             let fy = row_y[row] + y_offset.max(0.0) + margin.top;
             let current = self.boxes.get(item).copied().unwrap_or_default();
             self.shift_subtree(*item, fx - current.x, fy - current.y);
@@ -1658,11 +2475,38 @@ impl<'a> Ctx<'a> {
                 .unwrap_or(1)
                 .clamp(1, 64)
         };
-        let cols = rows
-            .iter()
-            .map(|row| self.row_cells(*row).iter().map(|c| span_of(self, *c, "colspan")).sum::<usize>())
-            .max()
-            .unwrap_or(0);
+        let cols = {
+            // Simulate occupancy so rowspan reservations count.
+            let mut occupied: Vec<Vec<bool>> = Vec::new();
+            let mut width = 0usize;
+            for (r, row) in rows.iter().enumerate() {
+                while occupied.len() <= r {
+                    occupied.push(Vec::new());
+                }
+                let mut col = 0usize;
+                for cell in self.row_cells(*row) {
+                    while occupied[r].get(col).copied().unwrap_or(false) {
+                        col += 1;
+                    }
+                    let colspan = span_of(self, cell, "colspan");
+                    let rowspan = span_of(self, cell, "rowspan");
+                    for rr in r..r + rowspan {
+                        while occupied.len() <= rr {
+                            occupied.push(Vec::new());
+                        }
+                        if occupied[rr].len() < col + colspan {
+                            occupied[rr].resize(col + colspan, false);
+                        }
+                        for cc in col..col + colspan {
+                            occupied[rr][cc] = true;
+                        }
+                    }
+                    width = width.max(col + colspan);
+                    col += colspan;
+                }
+            }
+            width
+        };
         if cols == 0 {
             return cursor - cy;
         }
@@ -1721,60 +2565,102 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        // Lay out cells row by row.
-        for row in &rows {
-            cursor += spacing;
-            let row_y = cursor;
+        // Place cells on an occupancy grid so rowspan cells reserve
+        // their slots in later rows, lay each out at its column width,
+        // then distribute rowspan excess height across spanned rows.
+        struct PlacedCell { cell: NodeId, row: usize, col: usize, rowspan: usize, h: f64 }
+        let mut placed: Vec<PlacedCell> = Vec::new();
+        let mut occupied: Vec<Vec<bool>> = vec![vec![false; cols]; rows.len()];
+        for (r, row) in rows.iter().enumerate() {
             let mut col = 0usize;
-            let mut row_h = 0.0f64;
-            let mut cell_positions: Vec<(NodeId, f64, usize)> = Vec::new();
             for cell in self.row_cells(*row) {
-                let span = span_of(self, cell, "colspan").min(cols - col.min(cols - 1));
-                let cell_w: f64 = col_widths[col..col + span].iter().sum::<f64>()
-                    + spacing * span.saturating_sub(1) as f64;
-                let cell_x = cx + spacing + col_widths[..col].iter().sum::<f64>()
-                    + spacing * col as f64;
+                while col < cols && occupied[r][col] {
+                    col += 1;
+                }
+                if col >= cols {
+                    self.zero_subtree(cell, cx, cursor);
+                    continue;
+                }
+                let colspan = span_of(self, cell, "colspan").min(cols - col);
+                let rowspan = span_of(self, cell, "rowspan").min(rows.len() - r).max(1);
+                for rr in r..r + rowspan {
+                    for cc in col..col + colspan {
+                        occupied[rr][cc] = true;
+                    }
+                }
+                let cell_w: f64 = col_widths[col..col + colspan].iter().sum::<f64>()
+                    + spacing * colspan.saturating_sub(1) as f64;
                 let pad = self.edges(cell, "padding", cw);
                 let border = self.borders(cell);
-                let (_, h) = self.layout_box(cell, cell_x, row_y, cw, ch, Opts {
+                let (_, h) = self.layout_box(cell, 0.0, 0.0, cw, ch, Opts {
                     forced_content_w: Some((cell_w - pad.horizontal() - border.horizontal()).max(0.0)),
                     ..Default::default()
                 });
-                if span_of(self, cell, "rowspan") == 1 {
-                    row_h = row_h.max(h);
-                }
-                cell_positions.push((cell, cell_x, span));
-                col += span;
+                placed.push(PlacedCell { cell, row: r, col, rowspan, h });
+                col += colspan;
             }
-            // Stretch cells to row height.
-            for (cell, cell_x, span) in cell_positions {
-                let cell_w: f64 = {
-                    let start = col_widths[..].iter().position(|_| false).unwrap_or(0);
-                    let _ = start;
-                    self.boxes.get(&cell).map(|g| g.width).unwrap_or(0.0)
-                };
-                let _ = span;
-                if let Some(g) = self.boxes.get_mut(&cell) {
-                    if g.height < row_h {
-                        g.height = row_h;
-                        g.content_height = (row_h - (g.client_height - g.content_height) - (g.height - g.client_height)).max(0.0);
-                        g.client_height = row_h - (g.height - g.client_height);
-                        g.scroll_height = g.scroll_height.max(row_h);
+        }
+        let mut row_heights = vec![0.0f64; rows.len()];
+        for (r, row) in rows.iter().enumerate() {
+            if let Some(h) = self.len(*row, self.style(*row, "height"), ch, self.font_size(*row)) {
+                row_heights[r] = h;
+            }
+        }
+        for pc in &placed {
+            if pc.rowspan == 1 {
+                row_heights[pc.row] = row_heights[pc.row].max(pc.h);
+            }
+        }
+        // Rowspan distribution: excess over spanned rows (plus spacing
+        // between them) grows those rows equally.
+        for pc in &placed {
+            if pc.rowspan > 1 {
+                let spanned: f64 = row_heights[pc.row..pc.row + pc.rowspan].iter().sum::<f64>()
+                    + spacing * pc.rowspan.saturating_sub(1) as f64;
+                let excess = pc.h - spanned;
+                if excess > 0.5 {
+                    let each = excess / pc.rowspan as f64;
+                    for rr in pc.row..pc.row + pc.rowspan {
+                        row_heights[rr] += each;
                     }
-                    g.x = cell_x;
-                    let _ = cell_w;
                 }
             }
+        }
+        let mut row_ys = Vec::new();
+        let mut y = cursor;
+        for h in &row_heights {
+            y += spacing;
+            row_ys.push(y);
+            y += h;
+        }
+        for pc in &placed {
+            let cell_x = cx + spacing + col_widths[..pc.col].iter().sum::<f64>()
+                + spacing * pc.col as f64;
+            let span_h: f64 = row_heights[pc.row..pc.row + pc.rowspan].iter().sum::<f64>()
+                + spacing * pc.rowspan.saturating_sub(1) as f64;
+            let current = self.boxes.get(&pc.cell).copied().unwrap_or_default();
+            self.shift_subtree(pc.cell, cell_x - current.x, row_ys[pc.row] - current.y);
+            if let Some(g) = self.boxes.get_mut(&pc.cell) {
+                if g.height < span_h {
+                    let extra = span_h - g.height;
+                    g.height = span_h;
+                    g.content_height += extra;
+                    g.client_height += extra;
+                    g.scroll_height = g.scroll_height.max(span_h);
+                    g.rect_height = g.rect_height.max(span_h);
+                }
+            }
+        }
+        for (r, row) in rows.iter().enumerate() {
             self.boxes.insert(*row, Geometry {
-                x: cx, y: row_y, width: cw, height: row_h,
-                content_width: cw, content_height: row_h,
-                client_width: cw, client_height: row_h,
-                scroll_width: cw, scroll_height: row_h,
+                x: cx, y: row_ys[r], width: cw, height: row_heights[r],
+                content_width: cw, content_height: row_heights[r],
+                client_width: cw, client_height: row_heights[r],
+                scroll_width: cw, scroll_height: row_heights[r],
                 ..Default::default()
             });
-            cursor = row_y + row_h;
         }
-        cursor += spacing;
+        cursor = y + spacing;
         // Row group geometry as union of rows.
         for child in self.doc.children(id) {
             if matches!(self.tag(child), "thead" | "tbody" | "tfoot" | "colgroup") {
@@ -1861,6 +2747,22 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// CSS margin collapsing: largest positive plus most negative.
+fn collapse_margins(a: f64, b: f64) -> f64 {
+    a.max(b).max(0.0) + a.min(b).min(0.0)
+}
+
+fn mat_mul(m: [f64; 6], n: [f64; 6]) -> [f64; 6] {
+    [
+        m[0] * n[0] + m[2] * n[1],
+        m[1] * n[0] + m[3] * n[1],
+        m[0] * n[2] + m[2] * n[3],
+        m[1] * n[2] + m[3] * n[3],
+        m[0] * n[4] + m[2] * n[5] + m[4],
+        m[1] * n[4] + m[3] * n[5] + m[5],
+    ]
+}
+
 fn is_block_level(display: &str) -> bool {
     matches!(
         display,
@@ -1870,26 +2772,15 @@ fn is_block_level(display: &str) -> bool {
         || display.contains("grid") && !display.starts_with("inline")
 }
 
-fn is_bold(weight: &str) -> bool {
-    matches!(weight.trim(), "bold" | "bolder")
-        || weight.trim().parse::<u32>().map(|w| w >= 600).unwrap_or(false)
-}
-
-/// Deterministic text advance: character-class factors times font size.
+/// Deterministic text advance from the embedded metric tables
+/// (sans class; layout itself resolves the element font-family).
 pub fn text_width(text: &str, font_size: f64, bold: bool) -> f64 {
-    let factor: f64 = text
-        .chars()
-        .map(|ch| match ch {
-            ' ' | '\t' => 0.28,
-            'i' | 'l' | 'j' | 't' | 'f' | 'r' | '.' | ',' | ':' | ';' | '!' | '\'' | '|' | '(' | ')' | '[' | ']' => 0.30,
-            'm' | 'w' | 'M' | 'W' => 0.85,
-            'A'..='Z' => 0.68,
-            '0'..='9' => 0.55,
-            c if (c as u32) >= 0x1100 => 1.0,
-            _ => 0.50,
-        })
-        .sum();
-    factor * font_size * if bold { 1.05 } else { 1.0 }
+    font::measure(text, &TextStyle {
+        family: Family::Sans,
+        size: font_size,
+        weight: if bold { 700 } else { 400 },
+        ..Default::default()
+    })
 }
 
 fn split_number_unit(v: &str) -> Option<(f64, &str)> {
@@ -2022,47 +2913,84 @@ fn track_length(raw: &str) -> Option<f64> {
     })
 }
 
-fn grid_span(raw: &str) -> usize {
-    let raw = raw.trim().to_ascii_lowercase();
-    if let Some(pos) = raw.find("span") {
-        let rest = raw[pos + 4..].trim();
-        if let Ok(n) = rest.split_whitespace().next().unwrap_or("").parse::<usize>() {
-            return n.max(1);
+/// grid-template-areas: quoted row strings of cell names ('.' = empty).
+/// Returns name -> (row, col, row_span, col_span); non-rectangular or
+/// ragged definitions are dropped, per spec invalidity.
+fn parse_grid_areas(raw: &str) -> std::collections::HashMap<String, (usize, usize, usize, usize)> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut rest = raw.trim();
+    while let Some(start) = rest.find(['"', '\'']) {
+        let quote = rest.as_bytes()[start] as char;
+        let Some(end) = rest[start + 1..].find(quote) else { break };
+        let row = &rest[start + 1..start + 1 + end];
+        rows.push(row.split_whitespace().map(str::to_string).collect());
+        rest = &rest[start + 1 + end + 1..];
+    }
+    let mut out = std::collections::HashMap::new();
+    if rows.is_empty() || rows.iter().any(|r| r.len() != rows[0].len()) {
+        return out;
+    }
+    for (r, row) in rows.iter().enumerate() {
+        for (c, name) in row.iter().enumerate() {
+            if name == "." || name.chars().all(|ch| ch == '.') {
+                continue;
+            }
+            let entry = out.entry(name.clone()).or_insert((r, c, 1, 1));
+            entry.2 = entry.2.max(r + 1 - entry.0);
+            entry.3 = entry.3.max(c + 1 - entry.1);
+            entry.0 = entry.0.min(r);
+            entry.1 = entry.1.min(c);
         }
     }
-    if let Some((a, b)) = raw.split_once('/') {
-        if let (Ok(a), Ok(b)) = (a.trim().parse::<i64>(), b.trim().parse::<i64>()) {
-            if b > a {
-                return (b - a) as usize;
+    // Verify rectangularity; drop names that do not fill their box.
+    out.retain(|name, &mut (r, c, rs, cs)| {
+        (r..r + rs).all(|rr| (c..c + cs).all(|cc| rows[rr][cc] == *name))
+    });
+    out
+}
+
+/// Parse one axis placement: "2", "2 / 4", "span 2", "2 / span 3",
+/// "-1" (from the end), "auto". Returns (start index, span).
+fn parse_axis(raw: &str, end_raw: Option<&str>, track_count: usize) -> (Option<usize>, usize) {
+    let raw = raw.trim().to_ascii_lowercase();
+    let (start_part, end_part) = match raw.split_once('/') {
+        Some((a, b)) => (a.trim().to_string(), Some(b.trim().to_string())),
+        None => (raw.clone(), end_raw.map(|e| e.trim().to_ascii_lowercase())),
+    };
+    let line = |part: &str| -> Option<i64> {
+        let n: i64 = part.trim().parse().ok()?;
+        if n > 0 {
+            Some(n - 1)
+        } else if n < 0 {
+            Some((track_count as i64 + 1 + n).max(0))
+        } else {
+            None
+        }
+    };
+    let span_of = |part: &str| -> Option<usize> {
+        part.strip_prefix("span")
+            .and_then(|rest| rest.trim().parse::<usize>().ok())
+            .map(|n| n.max(1))
+    };
+    if let Some(span) = span_of(&start_part) {
+        // "span 2 / 4": end line given, start derived.
+        if let Some(end) = end_part.as_deref().and_then(line) {
+            return (Some((end - span as i64).max(0) as usize), span);
+        }
+        return (None, span);
+    }
+    let start = line(&start_part);
+    if let Some(end) = end_part.as_deref() {
+        if let Some(span) = span_of(end) {
+            return (start.map(|s| s.max(0) as usize), span);
+        }
+        if let (Some(s), Some(e)) = (start, line(end)) {
+            if e > s {
+                return (Some(s as usize), (e - s) as usize);
             }
         }
     }
-    1
-}
-
-fn parse_translate(transform: &str) -> Option<(String, String)> {
-    let lower = transform.to_ascii_lowercase();
-    for name in ["translate3d(", "translate("] {
-        if let Some(start) = lower.find(name) {
-            let inner = &transform[start + name.len()..];
-            let end = inner.find(')')?;
-            let args = split_top_level(&inner[..end], ',');
-            let tx = args.first().cloned().unwrap_or_else(|| "0".into());
-            let ty = args.get(1).cloned().unwrap_or_else(|| "0".into());
-            return Some((tx, ty));
-        }
-    }
-    if let Some(start) = lower.find("translatex(") {
-        let inner = &transform[start + 11..];
-        let end = inner.find(')')?;
-        return Some((inner[..end].to_string(), "0".into()));
-    }
-    if let Some(start) = lower.find("translatey(") {
-        let inner = &transform[start + 11..];
-        let end = inner.find(')')?;
-        return Some(("0".into(), inner[..end].to_string()));
-    }
-    None
+    (start.map(|s| s.max(0) as usize), 1)
 }
 
 #[cfg(test)]
@@ -2102,6 +3030,173 @@ mod tests {
         assert_eq!(b.width, 800.0);
         let c = by_id(&doc, &tree, "c");
         assert_eq!(c.y, 115.0);
+    }
+
+
+    #[test]
+    fn parent_child_and_empty_margin_collapsing() {
+        // Child margin collapses through parent top: both at 30.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #p{margin-top:10px} #c{margin-top:30px;height:10px}</style>             <div id=p><div id=c></div></div>",
+        );
+        assert_eq!(by_id(&doc, &tree, "p").y, 30.0);
+        assert_eq!(by_id(&doc, &tree, "c").y, 30.0);
+        // Padding blocks collapse: parent 10, child 10+1+30.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #p{margin-top:10px;padding-top:1px} #c{margin-top:30px;height:10px}</style>             <div id=p><div id=c></div></div>",
+        );
+        assert_eq!(by_id(&doc, &tree, "p").y, 10.0);
+        assert_eq!(by_id(&doc, &tree, "c").y, 41.0);
+        // Bottom collapse: gap to next sibling is max(40, 10, 5) = 40,
+        // and parent height excludes the collapsed margin.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #p{margin-bottom:10px} #c{height:10px;margin-bottom:40px}              #n{height:5px;margin-top:5px}</style><div id=p><div id=c></div></div><div id=n></div>",
+        );
+        assert_eq!(by_id(&doc, &tree, "p").height, 10.0);
+        assert_eq!(by_id(&doc, &tree, "n").y, 50.0);
+        // Empty block self-collapses: gap = max(10, 20, 30, 5) = 30.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #a{height:10px;margin-bottom:10px}              #e{margin-top:20px;margin-bottom:30px} #b{height:10px;margin-top:5px}</style>             <div id=a></div><div id=e></div><div id=b></div>",
+        );
+        assert_eq!(by_id(&doc, &tree, "b").y, 40.0);
+        // Negative margins: 30 + (-10) = 20 gap.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #a{height:10px;margin-bottom:30px}              #b{height:10px;margin-top:-10px}</style><div id=a></div><div id=b></div>",
+        );
+        assert_eq!(by_id(&doc, &tree, "b").y, 30.0);
+        // BFC (overflow hidden) contains child margins.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #p{margin-top:10px;overflow:hidden} #c{margin-top:30px;height:10px}</style>             <div id=p><div id=c></div></div>",
+        );
+        assert_eq!(by_id(&doc, &tree, "p").y, 10.0);
+        assert_eq!(by_id(&doc, &tree, "c").y, 40.0);
+    }
+
+
+    #[test]
+    fn transforms_full_matrix() {
+        // Rotate 90deg about center: 100x40 box AABB becomes 40x100,
+        // layout size preserved.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #r{width:100px;height:40px;transform:rotate(90deg)}</style><div id=r></div>",
+        );
+        let r = by_id(&doc, &tree, "r");
+        assert_eq!((r.width, r.height), (100.0, 40.0));
+        assert!((r.rect_width - 40.0).abs() < 0.01, "{}", r.rect_width);
+        assert!((r.rect_height - 100.0).abs() < 0.01);
+        assert!((r.x - 30.0).abs() < 0.01 && (r.y + 30.0).abs() < 0.01, "{} {}", r.x, r.y);
+        assert!(r.transform.is_some());
+        // Scale + translate with origin at top left.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #s{width:50px;height:20px;transform-origin:0 0;transform:translate(10px,5px) scale(2)}</style><div id=s></div>",
+        );
+        let s = by_id(&doc, &tree, "s");
+        assert_eq!((s.x, s.y, s.rect_width, s.rect_height), (10.0, 5.0, 100.0, 40.0));
+        // Percent translate, skew, matrix().
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #t{width:80px;height:10px;transform:translateX(50%)}              #k{width:100px;height:50px;transform:skewX(45deg);transform-origin:0 0}              #m{width:10px;height:10px;transform:matrix(2,0,0,3,7,9);transform-origin:0 0}</style>             <div id=t></div><div id=k></div><div id=m></div>",
+        );
+        assert_eq!(by_id(&doc, &tree, "t").x, 40.0);
+        let k = by_id(&doc, &tree, "k");
+        assert!((k.rect_width - 150.0).abs() < 0.01, "{}", k.rect_width);
+        let m = by_id(&doc, &tree, "m");
+        assert_eq!((m.rect_width, m.rect_height), (20.0, 30.0));
+        // Child moves with transformed parent.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #p{width:100px;height:100px;transform:translate(50px,50px)}              #c{width:10px;height:10px}</style><div id=p><div id=c></div></div>",
+        );
+        assert_eq!((by_id(&doc, &tree, "c").x, by_id(&doc, &tree, "c").y), (50.0, 50.0));
+    }
+
+
+    #[test]
+    fn grid_areas_lines_subgrid_rowspan() {
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #g{display:grid;width:400px;gap:0;             grid-template-areas:'head head' 'side main';grid-template-columns:100px 1fr;             grid-template-rows:50px 80px} #h{grid-area:head} #s{grid-area:side} #m{grid-area:main}</style>             <div id=g><div id=m></div><div id=h></div><div id=s></div></div>",
+        );
+        assert_eq!((by_id(&doc, &tree, "h").x, by_id(&doc, &tree, "h").y, by_id(&doc, &tree, "h").width, by_id(&doc, &tree, "h").height), (0.0, 0.0, 400.0, 50.0));
+        assert_eq!((by_id(&doc, &tree, "s").x, by_id(&doc, &tree, "s").y, by_id(&doc, &tree, "s").width), (0.0, 50.0, 100.0));
+        assert_eq!((by_id(&doc, &tree, "m").x, by_id(&doc, &tree, "m").y, by_id(&doc, &tree, "m").width, by_id(&doc, &tree, "m").height), (100.0, 50.0, 300.0, 80.0));
+        // Explicit lines incl. negative end line.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #g{display:grid;width:300px;grid-template-columns:100px 100px 100px;grid-template-rows:20px 20px}              #a{grid-column:2 / -1;grid-row:2} .i{height:20px}</style>             <div id=g><div class=i id=a></div></div>",
+        );
+        assert_eq!((by_id(&doc, &tree, "a").x, by_id(&doc, &tree, "a").y, by_id(&doc, &tree, "a").width), (100.0, 20.0, 200.0));
+        // Subgrid inherits parent column tracks for its span.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #g{display:grid;width:400px;grid-template-columns:100px 150px 150px}              #sub{display:grid;grid-column:span 2;grid-template-columns:subgrid} .i{height:30px}</style>             <div id=g><div id=sub><div class=i id=a></div><div class=i id=b></div></div><div class=i id=c></div></div>",
+        );
+        assert_eq!(by_id(&doc, &tree, "a").width, 100.0);
+        assert_eq!((by_id(&doc, &tree, "b").x, by_id(&doc, &tree, "b").width), (100.0, 150.0));
+        assert_eq!(by_id(&doc, &tree, "c").x, 250.0);
+        // Rowspan distribution: tall spanning item grows auto rows.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #g{display:grid;width:200px;grid-template-columns:100px 100px}              #tall{grid-row:span 2;height:120px} .i{height:20px}</style>             <div id=g><div id=tall></div><div class=i id=a></div><div class=i id=b></div></div>",
+        );
+        assert_eq!(by_id(&doc, &tree, "tall").height, 120.0);
+        assert_eq!(by_id(&doc, &tree, "b").y, 60.0);
+        assert_eq!(by_id(&doc, &tree, "g").height, 120.0);
+    }
+
+    #[test]
+    fn table_rowspan_occupancy_and_distribution() {
+        let (doc, tree) = layout(
+            "<style>body{margin:0} table{border-collapse:collapse;width:300px} td{padding:0}              #tall{height:100px} .s{height:20px}</style>             <table><tr><td id=tall rowspan=2>x</td><td class=s id=a>a</td></tr>             <tr><td class=s id=b>b</td></tr></table>",
+        );
+        // b lands in column 2 of row 2 (tall reserves column 1), and
+        // the 100px rowspan distributes: rows 50/50, b at y=50.
+        assert_eq!(by_id(&doc, &tree, "tall").height, 100.0);
+        assert_eq!(by_id(&doc, &tree, "b").x, by_id(&doc, &tree, "a").x);
+        assert!(by_id(&doc, &tree, "b").x > 0.0);
+        assert_eq!(by_id(&doc, &tree, "b").y, 50.0);
+    }
+
+
+    #[test]
+    fn multicol_balance_span_and_width() {
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #m{column-count:2;column-gap:20px;width:420px}              .i{height:40px}</style><div id=m><div class=i id=a></div><div class=i id=b></div>             <div class=i id=c></div><div class=i id=d></div></div>",
+        );
+        // Column width (420-20)/2 = 200; balanced 2 per column.
+        assert_eq!((by_id(&doc, &tree, "a").x, by_id(&doc, &tree, "a").width), (0.0, 200.0));
+        assert_eq!(by_id(&doc, &tree, "b").y, 40.0);
+        assert_eq!((by_id(&doc, &tree, "c").x, by_id(&doc, &tree, "c").y), (220.0, 0.0));
+        assert_eq!(by_id(&doc, &tree, "m").height, 80.0);
+        // column-width derives the count; column-span all breaks.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #m{column-width:100px;column-gap:0;width:320px}              .i{height:30px} #span{column-span:all;height:10px}</style>             <div id=m><div class=i id=a></div><div class=i id=b></div><div class=i id=c></div>             <div id=span></div><div class=i id=d></div></div>",
+        );
+        assert!((by_id(&doc, &tree, "b").x - 320.0 / 3.0).abs() < 0.01);
+        assert_eq!((by_id(&doc, &tree, "span").y, by_id(&doc, &tree, "span").width), (30.0, 320.0));
+        assert_eq!(by_id(&doc, &tree, "d").y, 40.0);
+    }
+
+    #[test]
+    fn writing_mode_vertical_and_direction() {
+        // vertical-rl: block children become columns right to left,
+        // text runs top to bottom (height = text advance).
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #v{writing-mode:vertical-rl;width:200px;height:300px}              .i{height:40px}</style><div id=v><div class=i id=a></div><div class=i id=b></div></div>",
+        );
+        let a = by_id(&doc, &tree, "a");
+        let b = by_id(&doc, &tree, "b");
+        assert_eq!((a.height, b.height), (300.0, 300.0));
+        assert!(a.x > b.x, "rl stacks right first: {} vs {}", a.x, b.x);
+        assert_eq!(a.width, 40.0);
+        assert_eq!(b.x, a.x - 40.0);
+        // vertical-lr stacks left to right.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #v{writing-mode:vertical-lr;width:200px;height:300px}              .i{height:40px}</style><div id=v><div class=i id=a></div><div class=i id=b></div></div>",
+        );
+        assert_eq!(by_id(&doc, &tree, "a").x, 0.0);
+        assert_eq!(by_id(&doc, &tree, "b").x, 40.0);
+        // direction rtl: inline start is right, flex row reverses.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #r{direction:rtl;width:200px}              #f{display:flex;direction:rtl;width:200px} .i{width:50px;height:10px}</style>             <div id=r><span id=s>hi</span></div><div id=f><div class=i id=a></div><div class=i id=b></div></div>",
+        );
+        assert!(by_id(&doc, &tree, "s").x > 150.0, "{}", by_id(&doc, &tree, "s").x);
+        assert_eq!(by_id(&doc, &tree, "a").x, 150.0);
+        assert_eq!(by_id(&doc, &tree, "b").x, 100.0);
     }
 
     #[test]

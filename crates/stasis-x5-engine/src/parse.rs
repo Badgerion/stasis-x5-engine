@@ -5,7 +5,7 @@
 //! The guest stays authoritative for mutation, listeners, and snapshots,
 //! so the snapshot format and dirty-page diff are unchanged.
 
-use crate::native::css::{compute_document_styles_with, ComputedStyleMap, CORE_PROPERTIES};
+use crate::native::css::{compute_document_styles_with, initial_value, ComputedStyleMap, CORE_PROPERTIES};
 use crate::native::dom::{Document, Namespace, NodeId, NodeKind, QuirksMode};
 use crate::native::html::parse_document;
 use crate::native::layout::{layout_document, Geometry, LayoutTree, Viewport};
@@ -110,13 +110,21 @@ fn convert(
             ..base
         },
         NodeKind::Element(data) => {
+            // Transfer only computed values that differ from the
+            // property initial value; the guest fills initials back in
+            // getComputedStyle. Keeps transfer and snapshot diff small.
+            let tag = doc.resolve(data.name).to_string();
             let computed = styles.and_then(|map| map.get(&id)).map(|style| {
                 CORE_PROPERTIES
                     .iter()
                     .filter_map(|prop| {
-                        style
-                            .get(*prop)
-                            .map(|value| (prop.to_string(), value.clone()))
+                        style.get(*prop).and_then(|value| {
+                            if initial_value(prop, &tag).as_deref() == Some(value.as_str()) {
+                                None
+                            } else {
+                                Some((prop.to_string(), value.clone()))
+                            }
+                        })
                     })
                     .collect::<BTreeMap<_, _>>()
             });
@@ -442,4 +450,77 @@ pub fn run_scripts_js(tree: &TransferTree, resolver: Option<&mut ScriptResolver>
 /// order. This is the one-call host entry for a parsed page.
 pub fn load_and_run_js(tree: &TransferTree, resolver: Option<&mut ScriptResolver>) -> String {
     format!("{}; {}", load_transfer_js(tree), run_scripts_js(tree, resolver))
+}
+
+/// Guest code applying a transfer tree's geometry onto existing guest
+/// nodes after mutation, preserving identity/listeners/state.
+pub fn apply_geometry_js(tree: &TransferTree) -> String {
+    let payload = serde_json::to_string(tree).expect("transfer tree serializes");
+    format!("globalThis.__stasisApplyGeometry({payload})")
+}
+
+/// Host-driven relayout code for a serialized guest document: parse
+/// and lay out on the host, return guest code that applies the fresh
+/// geometry in place. Pair with __stasisSerializeForRelayout in guest.
+pub fn relayout_js(
+    html: &str,
+    options: TransferOptions,
+    resolver: Option<&mut StylesheetResolver>,
+) -> String {
+    let tree = parse_html_transfer_options(html, options, resolver);
+    apply_geometry_js(&tree)
+}
+
+/// Host-table entry enabling guest-initiated __stasisRelayout(): the
+/// guest sends its serialized document, the host re-parses and lays
+/// out natively and returns the transfer tree as JSON. Register it in
+/// the host table before creating/forking the engine; the name is
+/// part of the host table hash like every host function. External
+/// stylesheets are not resolved on this path (style elements travel
+/// in the serialized document); use Engine::relayout with a resolver
+/// when external sheets matter.
+pub fn relayout_host_entry(options: TransferOptions) -> (String, crate::engine::HostFn) {
+    let entry: crate::engine::HostFn = std::sync::Arc::new(move |args: &[Value]| {
+        let html = args.first().and_then(Value::as_str).unwrap_or_default();
+        let mut opts = options;
+        if let Some(viewport) = args.get(1) {
+            if let (Some(w), Some(h)) = (
+                viewport.get("width").and_then(Value::as_f64),
+                viewport.get("height").and_then(Value::as_f64),
+            ) {
+                opts.viewport = Viewport { width: w, height: h };
+            }
+        }
+        let tree = parse_html_transfer_options(html, opts, None);
+        serde_json::to_value(&tree).map_err(|e| e.to_string())
+    });
+    ("__stasisRelayoutHost".to_string(), entry)
+}
+
+impl crate::engine::Engine {
+    /// Recompute layout after guest mutation, in place: serialize the
+    /// live guest document, re-parse and lay out natively on the host
+    /// (stylesheet resolver honored), apply fresh geometry/computed
+    /// styles onto the existing guest nodes. Identity, listeners,
+    /// closures, and snapshot state are preserved. Returns the guest
+    /// apply report {applied, mismatches, dirty}.
+    pub fn relayout(
+        &mut self,
+        options: TransferOptions,
+        resolver: Option<&mut StylesheetResolver>,
+    ) -> crate::format::Result<Value> {
+        let payload = self.eval("globalThis.__stasisSerializeForRelayout()")?;
+        let html = payload.get("html").and_then(Value::as_str).unwrap_or_default().to_string();
+        let mut opts = options;
+        if let Some(viewport) = payload.get("viewport") {
+            if let (Some(w), Some(h)) = (
+                viewport.get("width").and_then(Value::as_f64),
+                viewport.get("height").and_then(Value::as_f64),
+            ) {
+                opts.viewport = Viewport { width: w, height: h };
+            }
+        }
+        let tree = parse_html_transfer_options(&html, opts, resolver);
+        self.eval(&apply_geometry_js(&tree))
+    }
 }

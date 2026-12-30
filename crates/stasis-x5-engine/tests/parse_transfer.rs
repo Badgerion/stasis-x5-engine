@@ -1,6 +1,6 @@
 #![cfg(feature = "host-parse")]
 use serde_json::json;
-use stasis_x5_engine::parse::{load_transfer_js, parse_html_transfer, parse_html_transfer_with, transfer_stats};
+use stasis_x5_engine::parse::{load_transfer_js, parse_html_transfer, parse_html_transfer_with, relayout_host_entry, transfer_stats, TransferOptions};
 use stasis_x5_engine::*;
 
 fn no_host() -> HostTable {
@@ -211,4 +211,55 @@ fn scripts_run_in_order_with_error_isolation() {
     let snap = e.snapshot();
     let mut r = restore_engine(&[&snap], None, no_host(), system_clock()).unwrap();
     assert_eq!(r.eval("order.length").unwrap(), json!(6));
+}
+
+#[test]
+fn guest_mutation_relayout_in_place() {
+    let html = "<!doctype html><style>body{margin:0} #a{height:40px;width:100px}</style>\
+                <div id=a></div><button id=b>0</button>";
+    let tree = parse_html_transfer(html, true);
+    let mut e = create_engine(no_host(), system_clock()).unwrap();
+    e.eval(&load_transfer_js(&tree)).unwrap();
+    assert_eq!(e.eval("document.getElementById('a').getBoundingClientRect().height").unwrap(), json!(40));
+    assert_eq!(e.eval("globalThis.__stasisLayoutDirty").unwrap(), json!(false));
+    // Mutate: grow #a, append a block, wire a listener with closure state.
+    e.eval(
+        "globalThis.n=0; const b=document.getElementById('b');\
+         b.onclick=()=>{ n++; b.textContent=String(n); }; globalThis.b=b;\
+         document.getElementById('a').style.height='90px';\
+         const d=document.createElement('div'); d.id='c'; d.style.height='30px';\
+         document.body.appendChild(d); globalThis.c=d;",
+    ).unwrap();
+    assert_eq!(e.eval("globalThis.__stasisLayoutDirty").unwrap(), json!(true));
+    // Stale until relayout, honestly.
+    assert_eq!(e.eval("document.getElementById('a').getBoundingClientRect().height").unwrap(), json!(40));
+    let report = e.relayout(TransferOptions::default(), None).unwrap();
+    assert_eq!(report["mismatches"], json!(0), "{report}");
+    assert_eq!(e.eval("globalThis.__stasisLayoutDirty").unwrap(), json!(false));
+    assert_eq!(e.eval("document.getElementById('a').getBoundingClientRect().height").unwrap(), json!(90));
+    // Appended node got geometry, below #a and the button.
+    let cy = e.eval("document.getElementById('c').getBoundingClientRect().y").unwrap();
+    assert!(cy.as_f64().unwrap() >= 90.0, "c.y {cy}");
+    assert_eq!(e.eval("document.getElementById('c').getBoundingClientRect().height").unwrap(), json!(30));
+    // Identity and listener survived relayout; snapshot keeps geometry.
+    assert_eq!(e.eval("c===document.getElementById('c') && b===document.getElementById('b')").unwrap(), json!(true));
+    let snap = e.snapshot();
+    let mut r = restore_engine(&[&snap], None, no_host(), system_clock()).unwrap();
+    assert_eq!(
+        r.eval("b.click(); [n, document.getElementById('a').getBoundingClientRect().height]").unwrap(),
+        json!([1, 90])
+    );
+}
+
+#[test]
+fn guest_initiated_relayout_via_host_entry() {
+    let host = host_table(vec![relayout_host_entry(TransferOptions::default())]);
+    let html = "<!doctype html><style>body{margin:0} #a{height:10px}</style><div id=a>hi</div>";
+    let tree = parse_html_transfer(html, true);
+    let mut e = create_engine(host, system_clock()).unwrap();
+    e.eval(&load_transfer_js(&tree)).unwrap();
+    e.eval("document.getElementById('a').style.height='55px'").unwrap();
+    let report = e.eval("globalThis.__stasisRelayout()").unwrap();
+    assert_eq!(report["mismatches"], json!(0), "{report}");
+    assert_eq!(e.eval("document.getElementById('a').getBoundingClientRect().height").unwrap(), json!(55));
 }

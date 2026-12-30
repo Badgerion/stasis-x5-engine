@@ -304,8 +304,10 @@ globalThis.dispatchEvent = function (event) { return dispatchEventImpl(globalThi
 // ---- Mutation observation ----
 const __stasisObservers = [];
 let __stasisSuppressMutations = 0;
+globalThis.__stasisLayoutDirty = false;
 function queueMutation(record) {
   if (__stasisSuppressMutations > 0) return;
+  globalThis.__stasisLayoutDirty = true;
   for (const observer of __stasisObservers.slice()) {
     for (const entry of observer._targets) {
       const opts = entry.options;
@@ -640,6 +642,7 @@ class StasisStyleDeclaration {
     if (!this._el) return;
     const text = this.cssText;
     if (text) this._el._attrs.style = text; else delete this._el._attrs.style;
+    globalThis.__stasisLayoutDirty = true;
   }
   setProperty(name, value) {
     name = String(name).trim().toLowerCase();
@@ -887,15 +890,18 @@ class StasisElement extends StasisNode {
   get innerText() { return this.textContent; }
   set innerText(value) { this.textContent = value; }
   // Geometry comes from the native host layout transferred with the
-  // tree (this._geometry). Elements created or mutated in the guest
-  // after transfer keep their last transferred geometry; a fresh host
-  // parse and transfer recomputes it. No geometry means zero, honestly.
+  // tree (this._geometry). Mutations set __stasisLayoutDirty; call
+  // __stasisRelayout() (host function registered) or the host-side
+  // Engine::relayout to recompute geometry in place, preserving node
+  // identity, listeners, and closures. No geometry means zero.
   getBoundingClientRect() {
     const g = this._geometry;
     if (!g) return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0,
       toJSON() { return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; } };
+    const rw = g.rectWidth || g.width;
+    const rh = g.rectHeight || g.height;
     const rect = { x: g.x, y: g.y, top: g.y, left: g.x,
-      right: g.x + g.width, bottom: g.y + g.height, width: g.width, height: g.height };
+      right: g.x + rw, bottom: g.y + rh, width: rw, height: rh };
     rect.toJSON = function () { return { x: rect.x, y: rect.y, top: rect.top, left: rect.left,
       right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height }; };
     return rect;
@@ -1671,7 +1677,15 @@ function getComputedStyleImpl(el) {
   const props = {
     display: BLOCK_TAGS[el.tagName] ? 'block' : (el.tagName === 'LI' ? 'list-item' : 'inline'),
     visibility: 'visible', opacity: '1', position: 'static', color: 'rgb(0, 0, 0)',
-    'font-size': '16px', 'font-family': 'sans-serif', 'line-height': 'normal',
+    'font-size': '16px', 'font-family': 'serif', 'font-weight': '400', 'font-style': 'normal',
+    'line-height': 'normal', 'text-align': 'start', 'letter-spacing': 'normal',
+    'word-spacing': 'normal', 'white-space': 'normal', 'writing-mode': 'horizontal-tb',
+    'text-orientation': 'mixed', direction: 'ltr', 'column-count': 'auto',
+    'column-width': 'auto', 'column-span': 'none', 'column-fill': 'balance',
+    'grid-template-columns': 'none', 'grid-template-rows': 'none',
+    'grid-template-areas': 'none', 'grid-area': 'auto', transform: 'none',
+    'transform-origin': '50% 50%', float: 'none', clear: 'none', cursor: 'auto',
+    'box-sizing': 'content-box', 'vertical-align': 'baseline',
     width: 'auto', height: 'auto', margin: '0px', padding: '0px',
     'background-color': 'rgba(0, 0, 0, 0)', overflow: 'visible', 'z-index': 'auto',
   };
@@ -2185,6 +2199,7 @@ globalThis.__stasisLoadTransfer = function (tree) {
     globalThis.devicePixelRatio = 1;
   }
   if (tree.documentHeight !== undefined) doc._documentHeight = tree.documentHeight;
+  globalThis.__stasisLayoutDirty = false;
   return top;
 };
 
@@ -2216,6 +2231,70 @@ globalThis.__stasisRunScripts = function (entries) {
   }
   globalThis.__stasisScriptResults = results;
   return results;
+};
+
+// ---- Guest mutation relayout ----
+// Serialize the live document for host re-parse/re-layout. Form values
+// are reflected into attributes first so they survive the round trip.
+globalThis.__stasisSerializeForRelayout = function () {
+  const doc = globalThis.document;
+  __stasisSuppressMutations++;
+  try {
+    for (const el of descendants(doc, [])) {
+      if (el.tagName === 'INPUT' && el.value !== undefined) el._attrs.value = String(el.value);
+      if (el.tagName === 'TEXTAREA' && el.value !== undefined && el.textContent !== String(el.value)) {
+        el.textContent = String(el.value);
+      }
+    }
+  } finally { __stasisSuppressMutations--; }
+  const html = '<!DOCTYPE html>' + (doc.documentElement ? doc.documentElement.outerHTML : '');
+  return { html: html, viewport: doc._viewport || { width: globalThis.innerWidth || 1024, height: globalThis.innerHeight || 768 },
+    dirty: !!globalThis.__stasisLayoutDirty };
+};
+// Apply a fresh transfer tree's geometry/computed styles onto the
+// existing guest nodes, matched by element-child path and tag name.
+// Node identity, listeners, and application state are untouched.
+globalThis.__stasisApplyGeometry = function (tree) {
+  const doc = globalThis.document;
+  let applied = 0;
+  let mismatches = 0;
+  function applyChildren(transferNodes, guestParent) {
+    const transferEls = (transferNodes || []).filter(n => n.kind === 'element');
+    const guestEls = guestParent.children || [];
+    const count = Math.max(transferEls.length, guestEls.length);
+    for (let i = 0; i < count; i++) {
+      const t = transferEls[i];
+      const g = guestEls[i];
+      if (!t || !g || String(t.name).toLowerCase() !== g.localName) {
+        mismatches++;
+        continue;
+      }
+      if (t.geometry) { g._geometry = t.geometry; applied++; }
+      if (t.computed) g._computedStyle = t.computed;
+      applyChildren(t.children, g);
+      if (t.template && g.content) applyChildren(t.template.children, g.content);
+    }
+  }
+  applyChildren(tree.children, doc);
+  if (tree.viewport) {
+    doc._viewport = tree.viewport;
+    globalThis.innerWidth = tree.viewport.width;
+    globalThis.innerHeight = tree.viewport.height;
+  }
+  if (tree.documentHeight !== undefined) doc._documentHeight = tree.documentHeight;
+  globalThis.__stasisLayoutDirty = false;
+  return { applied: applied, mismatches: mismatches, dirty: false };
+};
+// One-call relayout when the host registered __stasisRelayoutHost
+// (see relayout_host_entry in the Rust host). Without it, returns the
+// serialized document for host-driven relayout instead of guessing.
+globalThis.__stasisRelayout = function () {
+  const payload = globalThis.__stasisSerializeForRelayout();
+  if (typeof globalThis.__stasisRelayoutHost === 'function') {
+    const tree = globalThis.__stasisRelayoutHost(payload.html, payload.viewport);
+    return globalThis.__stasisApplyGeometry(tree);
+  }
+  return { dirty: payload.dirty, html: payload.html, viewport: payload.viewport, needsHost: true };
 };
 
 globalThis.__stasisDomVersion = '1';

@@ -960,6 +960,15 @@ impl TreeBuilder {
                 _ => return,
             }
         }
+        // In column group: anything but col/html pops the colgroup and
+        // is reprocessed (foster parenting then applies in the table).
+        if self.current_tag() == "colgroup"
+            && !matches!(name.as_str(), "col" | "html" | "template" | "script" | "style")
+        {
+            self.stack.pop();
+            self.start_tag(name, attributes, self_closing, tokenizer);
+            return;
+        }
         // In a table context, content that does not belong in the table
         // is foster parented before the table.
         const TABLE_ALLOWED: &[&str] = &[
@@ -1130,6 +1139,12 @@ impl TreeBuilder {
                 }
             }
             "col" => {
+                if self.current_tag() != "colgroup" && self.nearest_table().is_some() {
+                    // Bare col in a table implies a colgroup wrapper.
+                    self.clear_stack_to(&["table", "template", "html"]);
+                    self.active.push(Active::Marker);
+                    self.insert_element("colgroup", Namespace::Html, Vec::new(), true);
+                }
                 if self.current_tag() == "colgroup" {
                     self.insert_element("col", Namespace::Html, attributes, false);
                 }
@@ -1156,6 +1171,15 @@ impl TreeBuilder {
                         self.insert_element("tr", Namespace::Html, Vec::new(), true);
                     }
                     self.active.push(Active::Marker);
+                    self.insert_element(&name, Namespace::Html, attributes, true);
+                }
+            }
+            "rb" | "rtc" | "rt" | "rp" => {
+                // Ruby annotations close an open annotation first.
+                if self.has_in_scope(&["ruby"], Scope::Default) {
+                    while matches!(self.current_tag(), "rb" | "rtc" | "rt" | "rp") {
+                        self.stack.pop();
+                    }
                     self.insert_element(&name, Namespace::Html, attributes, true);
                 }
             }
@@ -2456,5 +2480,31 @@ mod tests {
         // Foreign breakout and integration point.
         let doc = parse_document("<svg><p>breakout</p></svg><p>after");
         assert_eq!(body_children(&doc), vec!["svg", "p", "p"]);
+    }
+    #[test]
+    fn spec_hardening_colgroup_ruby() {
+        // Bare col implies colgroup.
+        let doc = parse_document("<table><col span=2><tr><td>x</table>");
+        let table = doc.descendants(doc.root()).into_iter().find(|id| doc.tag_name(*id) == Some("table")).unwrap();
+        let kids: Vec<_> = doc.children(table).iter().filter_map(|id| doc.tag_name(*id)).collect();
+        assert_eq!(kids, vec!["colgroup", "tbody"]);
+        // Non-col content pops colgroup and foster-parents.
+        let doc = parse_document("<table><colgroup><col><div>hi</div><tr><td>x</table>");
+        assert_eq!(body_children(&doc), vec!["div", "table"]);
+        let colgroup = doc.descendants(doc.root()).into_iter().find(|id| doc.tag_name(*id) == Some("colgroup")).unwrap();
+        assert_eq!(doc.children(colgroup).len(), 1);
+        // Ruby annotations are siblings, not nested.
+        let doc = parse_document("<ruby>base<rt>note<rp>(</rp><rt>two</ruby>");
+        let ruby = doc.descendants(doc.root()).into_iter().find(|id| doc.tag_name(*id) == Some("ruby")).unwrap();
+        let kids: Vec<_> = doc.children(ruby).iter().filter_map(|id| doc.tag_name(*id)).collect();
+        assert_eq!(kids, vec!["rt", "rp", "rt"]);
+        // Quirks: HTML 4.01 transitional without system is quirks,
+        // with system limited-quirks, strict is no-quirks.
+        let doc = parse_document("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\"><p>x");
+        assert_eq!(doc.quirks_mode(), QuirksMode::Quirks);
+        let doc = parse_document("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\"><p>x");
+        assert_eq!(doc.quirks_mode(), QuirksMode::LimitedQuirks);
+        let doc = parse_document("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\"><p>x");
+        assert_eq!(doc.quirks_mode(), QuirksMode::NoQuirks);
     }
 }

@@ -187,7 +187,7 @@ revive: form state, custom element state, shadow trees, storage, cookies.
 | Shadow DOM | attachShadow open and closed, query isolation, slot assignedNodes/assignedElements with flatten, event retargeting, composed vs non-composed propagation. Shadow trees are not cloned by cloneNode. |
 | Events | Event handler IDL properties (onclick, oninput, onsubmit, onkeydown, and the standard on* set) exist on the node prototype, setting registers a listener, null removes, handler functions survive snapshot/restore. Capture, target, and bubble phases, once, passive flag, stopPropagation, stopImmediatePropagation, preventDefault, Event and CustomEvent with detail, composedPath, focus/blur/focusin/focusout with activeElement, click activation behaviour for checkbox, radio, submit, and reset. |
 | DOM APIs | cloneNode deep, insertAdjacentHTML/Element/Text, outerHTML, dataset, inline style with cssText and setProperty, append/prepend/before/after/replaceWith/remove, getElementsByTagName/ClassName. |
-| Computed style | Inline style plus a simple stylesheet cascade subset (specificity and order, simple selectors). Geometry comes from native host layout transferred with the tree; guest-created nodes report zeros until a host re-parse. |
+| Computed style | Inline style plus a simple stylesheet cascade subset (specificity and order, simple selectors). Geometry comes from native host layout transferred with the tree; mutations mark layout dirty and relayout (host `Engine::relayout` or guest `__stasisRelayout`) recomputes it in place. |
 | MutationObserver | childList, attributes with filter and old value, characterData, subtree, microtask delivery, takeRecords, disconnect. Pending records and observers are guest heap state and survive restore. |
 | TreeWalker / NodeIterator | whatToShow bitmask, filter function or object, accept/reject/skip, next/previous, parent, child, sibling navigation. |
 | Range / Selection | setStart/setEnd/selectNode/selectNodeContents/collapse, commonAncestorContainer, toString, clone/extract/delete contents for whole-child ranges and single text slices. Cross-parent partial extraction throws as a documented gap. |
@@ -234,24 +234,39 @@ bounded, core never fetches), proper guest template content fragment
 computed core set with border/inset/overflow/flex/gap shorthand
 expansion.
 
-Layout is native too (`native/layout.rs`): block stacking with sibling
-margin collapsing and auto-margin centering, inline formatting with
-line breaking, text alignment, and float intrusion, flex row/column
-with wrap, grow/shrink, gap, justify and align, grid tracks
-(px/%/fr/auto/minmax/repeat) with spans and auto-placement, tables
-with column sizing, colspan, captions and border collapse,
+Layout is native too (`native/layout.rs`): block stacking with sibling,
+parent-child, and empty-block margin collapsing (negative margins,
+BFC containment) and auto-margin centering, inline formatting with
+line breaking, text alignment, direction rtl, and float intrusion,
+flex row/column with wrap, grow/shrink, gap, justify and align, grid
+tracks (px/%/fr/auto/minmax/repeat) with named areas, explicit and
+negative lines, named lines, subgrid track inheritance, spans,
+auto-placement (sparse and dense), implicit tracks, and rowspan
+height distribution, tables with column sizing, colspan, rowspan
+occupancy and height distribution, captions and border collapse,
+multi-column layout (column-count/width, balancing, column-fill auto,
+column-span all, break-before column), vertical writing modes
+(vertical-rl/lr column stacking via axis transposition), full 2D
+transform lists (translate/scale/rotate/skew/matrix/matrix3d) as one
+affine matrix about transform-origin with AABB rect geometry,
 absolute/fixed/relative positioning, floats with clear, overflow
 scroll extents, replaced elements with intrinsic sizes and
 aspect-ratio, framesets, min/max clamping, box-sizing, percentage and
-vw/vh/calc lengths. Text measurement is deterministic character-class
-advances times font size, no font files, so geometry is reproducible
-across machines rather than font-exact. Geometry transfers with the
+vw/vh/calc lengths. Text measurement uses authored embedded metric
+tables (`native/font.rs`, no font files read or copied): per-glyph
+advances for sans/serif/mono classes, kerning pairs, weight widening,
+script fallbacks (CJK full-width, combining marks zero), and vertical
+metrics driving line-height normal and ch/ex/cap/ic units, so
+geometry is reproducible across machines. Geometry transfers with the
 tree (`parse_html_transfer_options` takes a viewport, default
 1024x768) and surfaces in the guest as `getBoundingClientRect`,
 `getClientRects`, `offset*`, `client*`, `scroll*`, `innerWidth` and
-`innerHeight`, surviving snapshot/restore in guest heap. Guest-side
-mutations after transfer keep last transferred geometry until the next
-host parse.
+`innerHeight`, surviving snapshot/restore in guest heap. Guest
+mutations set `__stasisLayoutDirty`; relayout recomputes geometry in
+place without touching node identity, listeners, or closures, either
+host-driven (`Engine::relayout`, stylesheet resolver honored) or
+guest-initiated (`__stasisRelayout()` with `relayout_host_entry`
+registered in the host table).
 
 Scripts execute after transfer through the integrated API:
 `load_and_run_js(tree, resolver)` loads the tree then runs classic
@@ -266,12 +281,23 @@ parsing, unlike parser-inserted execution mid-document.
 Native gaps, exact: HTML is a progressing subset, not full WHATWG
 conformance (adoption agency and insertion modes cover common paths
 plus probed edges: stray end tags, table form/input fostering, script
-double-escape, isindex; not every spec edge). CSS covers the expanded
-core cascade, property coverage beyond the core set is pass-through.
-Layout is a deterministic approximation: no real font metrics, no
-parent-child margin collapsing, no multi-column, writing modes,
-grid named areas/lines, subgrid, or table row-span height
-distribution; transforms apply translate only.
+double-escape, isindex, implied colgroup, colgroup pop and foster,
+ruby annotation implied ends, quirks doctype classes; not every spec
+edge). CSS covers the expanded core cascade, property coverage beyond
+the core set is pass-through. Layout is deterministic but not
+browser-exact: metric tables are authored approximations of generic
+families, not any real font, with no shaping, ligatures beyond kern
+pairs, or bidi reordering; multi-column segments (inline runs) do not
+split mid-segment and column rules are not painted into geometry;
+writing modes transpose axes at the outermost vertical container, so
+mixed-orientation inline layout and text-orientation glyph rotation
+are not modeled; grid subgrid row inheritance uses fixed/percent row
+tracks from the parent (auto parent rows hand over zero); transforms
+are 2D affine (perspective is identity, rotateX/Y are cosine
+foreshortening, nested transformed AABBs compose approximately);
+relayout re-parses the serialized guest document, so geometry
+matching is by element-child path and tag, and shadow DOM internals
+are not relaid out.
 
 ## Measured
 
@@ -365,7 +391,7 @@ Unproven, in order:
 2. ARM restore. Theory is favorable, wasm32 memory image is little-endian
    with offset pointers, but no ARM machine has run it. No portability claim
    until tested.
-3. Layout fidelity. Native deterministic layout ships; real font metrics and the remaining CSS layout modes are unproven.
+3. Layout fidelity. Native deterministic layout ships with authored metric tables, multicol, writing modes, grid areas/subgrid, and full transforms; browser-exact shaping and remaining spec edges are unproven.
 4. Authenticated encryption envelope with key management, expiry, deletion.
 5. Browser integration: snapshot plus journal as checkpoint, replay as
    reconciliation.

@@ -579,6 +579,47 @@ fn parse_declaration_block(block: &str) -> Vec<Declaration> {
                 declarations.push(Declaration { property: second.to_string(), value: values.get(1).unwrap_or(&values[0]).to_string(), important });
             }
         }
+        if property == "columns" {
+            for value in value.split_whitespace() {
+                let name = if value.parse::<u32>().is_ok() { "column-count" } else { "column-width" };
+                declarations.push(Declaration { property: name.to_string(), value: value.to_string(), important });
+            }
+        }
+        if property == "column-rule" {
+            for value in value.split_whitespace() {
+                let name = if matches!(value, "none"|"hidden"|"solid"|"dashed"|"dotted"|"double"|"groove"|"ridge"|"inset"|"outset") {
+                    "column-rule-style"
+                } else if matches!(value, "thin"|"medium"|"thick") || value.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                    "column-rule-width"
+                } else { "column-rule-color" };
+                declarations.push(Declaration { property: name.to_string(), value: value.to_string(), important });
+            }
+        }
+        if property == "font" {
+            // font: [style] [weight] size[/line-height] family...
+            let mut rest = value.trim();
+            for token in value.split_whitespace() {
+                let lower = token.to_ascii_lowercase();
+                if matches!(lower.as_str(), "italic"|"oblique") {
+                    declarations.push(Declaration { property: "font-style".into(), value: lower, important });
+                    rest = rest[token.len()..].trim_start();
+                } else if matches!(lower.as_str(), "bold"|"bolder"|"lighter") || lower.parse::<u32>().map(|w| (100..=900).contains(&w)).unwrap_or(false) {
+                    declarations.push(Declaration { property: "font-weight".into(), value: lower, important });
+                    rest = rest[token.len()..].trim_start();
+                } else if lower == "normal" || lower == "small-caps" {
+                    rest = rest[token.len()..].trim_start();
+                } else { break; }
+            }
+            if let Some((size_part, family)) = rest.split_once(char::is_whitespace) {
+                let (size, lh) = match size_part.split_once('/') {
+                    Some((a,b)) => (a, Some(b.to_string())),
+                    None => (size_part, None),
+                };
+                declarations.push(Declaration { property: "font-size".into(), value: size.to_string(), important });
+                if let Some(lh) = lh { declarations.push(Declaration { property: "line-height".into(), value: lh, important }); }
+                declarations.push(Declaration { property: "font-family".into(), value: family.trim().to_string(), important });
+            }
+        }
         if property == "flex" {
             let values: Vec<&str> = value.split_whitespace().collect();
             let (grow, shrink, basis) = match values.as_slice() {
@@ -1358,6 +1399,12 @@ pub const CORE_PROPERTIES: &[&str] = &[
     "flex-shrink", "flex-basis", "justify-content", "align-items",
     "align-content", "align-self", "order", "gap", "row-gap",
     "column-gap", "grid-template-columns", "grid-template-rows",
+    "grid-template-areas", "grid-area", "grid-column", "grid-row",
+    "grid-column-start", "grid-column-end", "grid-row-start", "grid-row-end",
+    "justify-self", "writing-mode", "text-orientation", "direction",
+    "column-count", "column-width", "column-span", "column-fill",
+    "column-rule-width", "column-rule-style", "column-rule-color",
+    "break-inside", "break-before", "break-after",
     "list-style-type", "border-collapse", "table-layout", "transform",
     "transform-origin", "transition-property", "animation-name",
     "pointer-events", "user-select", "object-fit", "aspect-ratio",
@@ -1365,7 +1412,7 @@ pub const CORE_PROPERTIES: &[&str] = &[
     "outline-style", "outline-color",
 ];
 
-fn initial_value(property: &str, tag: &str) -> Option<String> {
+pub(crate) fn initial_value(property: &str, tag: &str) -> Option<String> {
     Some(
         match property {
             "display" => ua_display(tag),
@@ -1418,7 +1465,17 @@ fn initial_value(property: &str, tag: &str) -> Option<String> {
             "align-items" | "align-self" => "normal",
             "order" => "0",
             "gap" | "row-gap" | "column-gap" => "normal",
-            "grid-template-columns" | "grid-template-rows" => "none",
+            "grid-template-columns" | "grid-template-rows" | "grid-template-areas" => "none",
+            "grid-area" | "grid-column" | "grid-row" | "grid-column-start"
+            | "grid-column-end" | "grid-row-start" | "grid-row-end" => "auto",
+            "justify-self" => "auto",
+            "column-count" | "column-width" => "auto",
+            "column-span" => "none",
+            "column-fill" => "balance",
+            "column-rule-width" => "medium",
+            "column-rule-style" => "none",
+            "column-rule-color" => "currentcolor",
+            "break-inside" | "break-before" | "break-after" => "auto",
             "list-style-type" => "disc",
             "list-style-position" => "outside",
             "list-style-image" => "none",
