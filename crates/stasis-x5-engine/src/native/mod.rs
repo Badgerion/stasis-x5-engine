@@ -2,5 +2,6 @@
 //! engine, built inside Stasis with no third-party parser dependency.
 
 pub mod css;
+pub mod entities;
 pub mod dom;
 pub mod html;

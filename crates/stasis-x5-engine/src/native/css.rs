@@ -2,8 +2,9 @@
 //! matching, cascade with specificity and importance, inheritance,
 //! custom properties with var() substitution, and computed styles for
 //! the core property set the transfer layer carries. Written from the
-//! CSS Syntax, Selectors, and Cascade rules; external stylesheets are
-//! not fetched here, the host shell owns network access.
+//! CSS Syntax, Selectors, and Cascade rules. External stylesheets
+//! enter only through a host-supplied resolver (see parse.rs); the
+//! core never touches the network itself.
 
 use super::dom::{Document, Namespace, NodeId, NodeKind};
 use std::collections::{BTreeMap, HashMap};
@@ -535,7 +536,7 @@ fn parse_declaration_block(block: &str) -> Vec<Declaration> {
             value = stripped;
         }
         // Expand box shorthands the transfer set reads.
-        if matches!(property.as_str(), "margin" | "padding") {
+        if matches!(property.as_str(), "margin" | "padding" | "border-width" | "border-style" | "border-color" | "inset") {
             let values: Vec<&str> = value.split_whitespace().collect();
             if (1..=4).contains(&values.len()) {
                 let (top, right, bottom, left) = match values.len() {
@@ -550,12 +551,47 @@ fn parse_declaration_block(block: &str) -> Vec<Declaration> {
                     ("bottom", bottom),
                     ("left", left),
                 ] {
+                    let longhand = if property == "inset" {
+                        suffix.to_string()
+                    } else if let Some(base) = property.strip_prefix("border-") {
+                        format!("border-{suffix}-{base}")
+                    } else {
+                        format!("{property}-{suffix}")
+                    };
                     declarations.push(Declaration {
-                        property: format!("{property}-{suffix}"),
+                        property: longhand,
                         value: side.to_string(),
                         important,
                     });
                 }
+            }
+        }
+        // Two-value pair shorthands.
+        let pair: Option<(&str, &str)> = match property.as_str() {
+            "overflow" => Some(("overflow-x", "overflow-y")),
+            "gap" => Some(("row-gap", "column-gap")),
+            _ => None,
+        };
+        if let Some((first, second)) = pair {
+            let values: Vec<&str> = value.split_whitespace().collect();
+            if (1..=2).contains(&values.len()) {
+                declarations.push(Declaration { property: first.to_string(), value: values[0].to_string(), important });
+                declarations.push(Declaration { property: second.to_string(), value: values.get(1).unwrap_or(&values[0]).to_string(), important });
+            }
+        }
+        if property == "flex" {
+            let values: Vec<&str> = value.split_whitespace().collect();
+            let (grow, shrink, basis) = match values.as_slice() {
+                ["none"] => ("0", "0", "auto"),
+                ["auto"] => ("1", "1", "auto"),
+                [g] => (*g, "1", "0%"),
+                [g, sh] if sh.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) => (*g, *sh, "0%"),
+                [g, b] => (*g, "1", *b),
+                [g, sh, b, ..] => (*g, *sh, *b),
+                _ => ("0", "1", "auto"),
+            };
+            for (name, val) in [("flex-grow", grow), ("flex-shrink", shrink), ("flex-basis", basis)] {
+                declarations.push(Declaration { property: name.to_string(), value: val.to_string(), important });
             }
         }
         declarations.push(Declaration {
@@ -1264,21 +1300,15 @@ fn matches_from(doc: &Document, id: NodeId, selector: &ComplexSelector, index: u
 pub type ComputedStyleMap = HashMap<NodeId, BTreeMap<String, String>>;
 
 const INHERITED: &[&str] = &[
-    "color",
-    "font-family",
-    "font-size",
-    "font-style",
-    "font-weight",
-    "line-height",
-    "visibility",
-    "text-align",
-    "text-indent",
-    "letter-spacing",
-    "word-spacing",
-    "white-space",
-    "cursor",
-    "direction",
-    "list-style-type",
+    "color", "font-family", "font-size", "font-style", "font-weight",
+    "font-variant", "font-stretch", "line-height", "visibility",
+    "text-align", "text-indent", "text-transform", "letter-spacing",
+    "word-spacing", "white-space", "cursor", "direction", "list-style-type",
+    "list-style-position", "list-style-image", "border-collapse",
+    "border-spacing", "caption-side", "empty-cells", "quotes", "orphans",
+    "widows", "tab-size", "hyphens", "overflow-wrap", "word-break",
+    "text-shadow", "caret-color", "accent-color", "color-scheme",
+    "writing-mode", "text-orientation", "line-break", "ruby-position",
 ];
 
 fn ua_display(tag: &str) -> &'static str {
@@ -1287,7 +1317,7 @@ fn ua_display(tag: &str) -> &'static str {
         | "param" | "rp" | "script" | "style" | "template" | "title" => "none",
         "address" | "article" | "aside" | "blockquote" | "body" | "center" | "dd" | "details"
         | "dialog" | "dir" | "div" | "dl" | "dt" | "fieldset" | "figcaption" | "figure"
-        | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup"
+        | "footer" | "form" | "frameset" | "frame" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup"
         | "hr" | "html" | "legend" | "listing" | "main" | "menu" | "nav" | "ol" | "p" | "pre"
         | "search" | "section" | "summary" | "ul" => "block",
         "li" => "list-item",
@@ -1306,6 +1336,35 @@ fn ua_display(tag: &str) -> &'static str {
     }
 }
 
+/// Computed property set always materialized and transferred.
+pub const CORE_PROPERTIES: &[&str] = &[
+    "display", "visibility", "opacity", "position", "top", "right",
+    "bottom", "left", "inset", "color", "background-color",
+    "background-image", "background-position", "background-size",
+    "background-repeat", "font-size", "font-family", "font-weight",
+    "font-style", "font-variant", "line-height", "text-align",
+    "text-decoration-line", "text-transform", "letter-spacing",
+    "word-spacing", "white-space", "vertical-align", "width", "height",
+    "min-width", "min-height", "max-width", "max-height", "margin",
+    "margin-top", "margin-right", "margin-bottom", "margin-left",
+    "padding", "padding-top", "padding-right", "padding-bottom",
+    "padding-left", "border-top-width", "border-right-width",
+    "border-bottom-width", "border-left-width", "border-top-style",
+    "border-right-style", "border-bottom-style", "border-left-style",
+    "border-top-color", "border-right-color", "border-bottom-color",
+    "border-left-color", "border-radius", "box-sizing", "overflow",
+    "overflow-x", "overflow-y", "z-index", "float", "clear", "cursor",
+    "direction", "flex-direction", "flex-wrap", "flex-grow",
+    "flex-shrink", "flex-basis", "justify-content", "align-items",
+    "align-content", "align-self", "order", "gap", "row-gap",
+    "column-gap", "grid-template-columns", "grid-template-rows",
+    "list-style-type", "border-collapse", "table-layout", "transform",
+    "transform-origin", "transition-property", "animation-name",
+    "pointer-events", "user-select", "object-fit", "aspect-ratio",
+    "content", "box-shadow", "text-shadow", "outline-width",
+    "outline-style", "outline-color",
+];
+
 fn initial_value(property: &str, tag: &str) -> Option<String> {
     Some(
         match property {
@@ -1313,23 +1372,81 @@ fn initial_value(property: &str, tag: &str) -> Option<String> {
             "visibility" => "visible",
             "opacity" => "1",
             "position" => "static",
+            "top" | "right" | "bottom" | "left" | "inset" => "auto",
             "color" => "rgb(0, 0, 0)",
             "background-color" => "rgba(0, 0, 0, 0)",
+            "background-image" => "none",
+            "background-position" => "0% 0%",
+            "background-size" => "auto",
+            "background-repeat" => "repeat",
             "font-size" => "16px",
             "font-family" => "serif",
             "font-weight" => "400",
-            "font-style" => "normal",
+            "font-style" | "font-variant" => "normal",
+            "font-stretch" => "100%",
             "line-height" => "normal",
-            "width" | "height" => "auto",
+            "text-align" => "start",
+            "text-indent" => "0px",
+            "text-transform" | "text-decoration-line" => "none",
+            "letter-spacing" | "word-spacing" => "normal",
+            "white-space" => "normal",
+            "vertical-align" => "baseline",
+            "width" | "height" | "min-width" | "min-height" => "auto",
+            "max-width" | "max-height" => "none",
             "margin" | "padding" | "margin-top" | "margin-right" | "margin-bottom"
             | "margin-left" | "padding-top" | "padding-right" | "padding-bottom"
             | "padding-left" => "0px",
-            "overflow" => "visible",
+            "border-top-width" | "border-right-width" | "border-bottom-width"
+            | "border-left-width" | "outline-width" => "medium",
+            "border-top-style" | "border-right-style" | "border-bottom-style"
+            | "border-left-style" | "outline-style" => "none",
+            "border-top-color" | "border-right-color" | "border-bottom-color"
+            | "border-left-color" | "outline-color" => "currentcolor",
+            "border-radius" => "0px",
+            "box-sizing" => "content-box",
+            "overflow" | "overflow-x" | "overflow-y" => "visible",
             "z-index" => "auto",
-            "text-align" => "start",
-            "white-space" => "normal",
+            "float" | "clear" => "none",
             "cursor" => "auto",
             "direction" => "ltr",
+            "flex-direction" => "row",
+            "flex-wrap" => "nowrap",
+            "flex-grow" => "0",
+            "flex-shrink" => "1",
+            "flex-basis" => "auto",
+            "justify-content" | "align-content" => "normal",
+            "align-items" | "align-self" => "normal",
+            "order" => "0",
+            "gap" | "row-gap" | "column-gap" => "normal",
+            "grid-template-columns" | "grid-template-rows" => "none",
+            "list-style-type" => "disc",
+            "list-style-position" => "outside",
+            "list-style-image" => "none",
+            "border-collapse" => "separate",
+            "border-spacing" => "0px",
+            "table-layout" => "auto",
+            "caption-side" => "top",
+            "empty-cells" => "show",
+            "transform" => "none",
+            "transform-origin" => "50% 50%",
+            "transition-property" => "all",
+            "animation-name" => "none",
+            "pointer-events" => "auto",
+            "user-select" => "auto",
+            "object-fit" => "fill",
+            "aspect-ratio" => "auto",
+            "content" => "normal",
+            "box-shadow" | "text-shadow" => "none",
+            "quotes" => "auto",
+            "orphans" | "widows" => "2",
+            "tab-size" => "8",
+            "hyphens" => "manual",
+            "overflow-wrap" | "word-break" | "line-break" => "normal",
+            "caret-color" | "accent-color" => "auto",
+            "color-scheme" => "normal",
+            "writing-mode" => "horizontal-tb",
+            "text-orientation" => "mixed",
+            "ruby-position" => "alternate",
             _ => return None,
         }
         .to_string(),
@@ -1346,11 +1463,30 @@ struct CascadeValue {
 /// style elements in document order, inline style, inheritance, and
 /// custom property substitution.
 pub fn compute_document_styles(doc: &Document) -> ComputedStyleMap {
+    compute_document_styles_with(doc, None)
+}
+
+/// Like compute_document_styles, but author sheets come from the caller
+/// in document order (style elements plus host-resolved external
+/// sheets interleaved). None means style elements only.
+pub fn compute_document_styles_with(
+    doc: &Document,
+    sheets: Option<&[String]>,
+) -> ComputedStyleMap {
     let mut rules: Vec<Rule> = Vec::new();
-    for id in doc.descendants(doc.root()) {
-        if doc.tag_name(id) == Some("style") {
-            let css = doc.text_content(id);
-            rules.extend(parse_stylesheet(&css, rules.len()));
+    match sheets {
+        Some(sheets) => {
+            for css in sheets {
+                rules.extend(parse_stylesheet(css, rules.len()));
+            }
+        }
+        None => {
+            for id in doc.descendants(doc.root()) {
+                if doc.tag_name(id) == Some("style") {
+                    let css = doc.text_content(id);
+                    rules.extend(parse_stylesheet(&css, rules.len()));
+                }
+            }
         }
     }
     let mut computed: ComputedStyleMap = HashMap::new();
@@ -1453,25 +1589,9 @@ pub fn compute_document_styles(doc: &Document) -> ComputedStyleMap {
                 properties.push(inherited.to_string());
             }
         }
-        for core in [
-            "display",
-            "visibility",
-            "opacity",
-            "position",
-            "color",
-            "background-color",
-            "font-size",
-            "font-family",
-            "font-weight",
-            "font-style",
-            "line-height",
-            "width",
-            "height",
-            "overflow",
-            "z-index",
-        ] {
+        for core in CORE_PROPERTIES {
             if !properties.iter().any(|property| property == core) {
-                properties.push(core.to_string());
+                properties.push((*core).to_string());
             }
         }
         for property in properties {
@@ -1720,5 +1840,26 @@ mod tests {
         assert_eq!(style["margin-top"], "1px");
         assert_eq!(style["margin-left"], "2px");
         assert_eq!(style["color"], "rgb(0, 0, 0)");
+    }
+    #[test]
+    fn expanded_core_properties() {
+        let style = style_for(
+            "<style>#a { border-width: 1px 2px; inset: 0 auto; overflow: hidden auto; flex: 2; gap: 4px 8px; }</style><div id=a>t</div>",
+            "a",
+        );
+        assert_eq!(style["border-top-width"], "1px");
+        assert_eq!(style["border-right-width"], "2px");
+        assert_eq!(style["top"], "0");
+        assert_eq!(style["right"], "auto");
+        assert_eq!(style["overflow-x"], "hidden");
+        assert_eq!(style["overflow-y"], "auto");
+        assert_eq!(style["flex-grow"], "2");
+        assert_eq!(style["flex-basis"], "0%");
+        assert_eq!(style["row-gap"], "4px");
+        assert_eq!(style["column-gap"], "8px");
+        for prop in CORE_PROPERTIES {
+            assert!(style.contains_key(*prop), "missing {prop}");
+        }
+        assert!(CORE_PROPERTIES.len() >= 90);
     }
 }

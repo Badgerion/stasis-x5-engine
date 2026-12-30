@@ -6,6 +6,7 @@
 // observation, tree walking, ranges. No layout: geometry is not computed,
 // getComputedStyle is inline style plus a simple stylesheet cascade subset.
 export const GUEST_BOOTSTRAP = String.raw`
+
 'use strict';
 // ---- Timers: guest queue, host clock ----
 globalThis.__stasisTimers = [];
@@ -368,7 +369,7 @@ class StasisMutationObserver {
 }
 
 // ---- Nodes ----
-const VOID_TAGS = { AREA:1, BASE:1, BR:1, COL:1, EMBED:1, HR:1, IMG:1, INPUT:1, LINK:1, META:1, SOURCE:1, TRACK:1, WBR:1 };
+const VOID_TAGS = { AREA:1, BASE:1, BR:1, COL:1, EMBED:1, FRAME:1, HR:1, IMG:1, INPUT:1, LINK:1, META:1, PARAM:1, SOURCE:1, TRACK:1, WBR:1 };
 const RAW_TEXT_TAGS = { SCRIPT:1, STYLE:1 };
 const RCDATA_TAGS = { TEXTAREA:1, TITLE:1 };
 function isConnectedNode(node) {
@@ -545,7 +546,7 @@ class StasisNode {
     const wanted = String(names).split(/\s+/).filter(Boolean);
     return descendants(this, []).filter(el => wanted.every(n => el.classList.contains(n)));
   }
-  get innerHTML() { return this.childNodes.map(serializeNode).join(''); }
+  get innerHTML() { const kids = (this.tagName === 'TEMPLATE' && this.content) ? this.content.childNodes : this.childNodes; return kids.map(serializeNode).join(''); }
   set innerHTML(html) {
     const removed = this.childNodes.slice();
     for (const c of removed) {
@@ -556,8 +557,10 @@ class StasisNode {
     this.childNodes = [];
     const contextTag = this.nodeType === 1 ? this.tagName : null;
     const nodes = parseHTML(String(html), this.ownerDocument || (this.nodeType === 9 ? this : null), contextTag);
+    const target = (this.tagName === 'TEMPLATE' && this.content) ? this.content : this;
+    if (target !== this) { for (const c of target.childNodes.slice()) c.parentNode = null; target.childNodes = []; }
     __stasisSuppressMutations++;
-    try { for (const node of nodes) this.appendChild(node); }
+    try { for (const node of nodes) target.appendChild(node); }
     finally { __stasisSuppressMutations--; }
     queueMutation({ type: 'childList', target: this, addedNodes: nodes, removedNodes: removed, previousSibling: null, nextSibling: null, attributeName: null, oldValue: null });
   }
@@ -606,8 +609,12 @@ function cloneNodeImpl(node, deep) {
   copy.ownerDocument = node.ownerDocument;
   if (deep) {
     __stasisSuppressMutations++;
-    try { for (const child of node.childNodes) copy.appendChild(cloneNodeImpl(child, true)); }
-    finally { __stasisSuppressMutations--; }
+    try {
+      for (const child of node.childNodes) copy.appendChild(cloneNodeImpl(child, true));
+      if (node.tagName === 'TEMPLATE' && node.content && copy.content) {
+        for (const child of node.content.childNodes) copy.content.appendChild(cloneNodeImpl(child, true));
+      }
+    } finally { __stasisSuppressMutations--; }
   }
   return copy;
 }
@@ -713,6 +720,10 @@ function initElementFields(el, tag, doc) {
     el.style = makeStyleProxy(el._styleDecl);
   }
   if (!el.dataset) el.dataset = makeDatasetProxy(el);
+  if (el.tagName === 'TEMPLATE' && !el.content) {
+    el.content = new StasisDocumentFragment();
+    el.content.ownerDocument = doc || null;
+  }
   if (doc) el.ownerDocument = doc;
   return el;
 }
@@ -1482,7 +1493,8 @@ function parseHTML(html, doc, contextTag) {
   const currentParent = function () { return stack.length ? stack[stack.length - 1] : null; };
   const attach = function (node) {
     const parent = currentParent();
-    if (parent) attachRaw(parent, node);
+    if (parent && parent.tagName === 'TEMPLATE' && parent.content) attachRaw(parent.content, node);
+    else if (parent) attachRaw(parent, node);
     else { node.parentNode = null; roots.push(node); }
     if (doc) setOwnerDocumentDeep(node, doc);
   };
@@ -1605,7 +1617,8 @@ function serializeNode(node) {
   const tag = node.localName || node.tagName.toLowerCase();
   const attrs = Object.keys(node._attrs).map(k => ' ' + k + '="' + escapeAttr(node._attrs[k]) + '"').join('');
   if (VOID_TAGS[node.tagName]) return '<' + tag + attrs + '>';
-  return '<' + tag + attrs + '>' + node.childNodes.map(serializeNode).join('') + '</' + tag + '>';
+  const kids = (node.tagName === 'TEMPLATE' && node.content) ? node.content.childNodes : node.childNodes;
+  return '<' + tag + attrs + '>' + kids.map(serializeNode).join('') + '</' + tag + '>';
 }
 
 // ---- Computed style: inline plus simple stylesheet cascade, no layout ----
@@ -2130,7 +2143,7 @@ globalThis.__stasisLoadTransfer = function (tree) {
   doc.documentElement = doc.children.find(el => el.tagName === 'HTML') || doc.children[0] || null;
   if (doc.documentElement) {
     doc.head = doc.documentElement.children.find(el => el.tagName === 'HEAD') || null;
-    doc.body = doc.documentElement.children.find(el => el.tagName === 'BODY') || null;
+    doc.body = doc.documentElement.children.find(el => el.tagName === 'BODY' || el.tagName === 'FRAMESET') || null;
   }
   doc.activeElement = doc.body;
   doc.compatMode = tree.quirks === 'quirks' ? 'BackCompat' : 'CSS1Compat';

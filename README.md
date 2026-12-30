@@ -221,14 +221,25 @@ Computed styles for a core property set transfer with each element and
 surface through `getComputedStyle`. Feature `host-parse`, on by
 default, no third-party parser dependency.
 
+Closed Dec 30, 2026: frameset documents (frameset replaces empty
+body, nested framesets, frame, noframes, after-frameset content
+dropped), select insertion mode (option/optgroup/hr/script/template
+only, input/textarea/table pop the select, nested select ends it),
+the full 2,231-entry named character reference table with
+longest-prefix and attribute legacy rules, external stylesheets via
+host resolver only (`parse_html_transfer_with`, link rel=stylesheet
+interleaved with style elements, @import expansion depth/cycle
+bounded, core never fetches), proper guest template content fragment
+(transfer, innerHTML, clone, snapshot/restore), and a 90+ property
+computed core set with border/inset/overflow/flex/gap shorthand
+expansion.
+
 Native gaps, exact: HTML is a progressing subset, not full WHATWG
-conformance (frameset documents, select insertion mode details,
-script execution during parse, and the full named-entity table are
-not complete; scripts run in the guest after transfer if the caller
-asks). CSS covers the core cascade; external stylesheets are not
-fetched, layout is not computed, and property coverage beyond the
-core set is pass-through. Template contents transfer as children (no
-guest template content fragment yet).
+conformance (script execution during parse is guest-side after
+transfer; adoption agency and insertion modes cover the common
+paths, not every spec edge). CSS covers the expanded core cascade;
+layout is not computed, and property coverage beyond the core set is
+pass-through.
 
 ## Measured
 

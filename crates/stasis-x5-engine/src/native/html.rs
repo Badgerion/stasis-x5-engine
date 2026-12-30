@@ -396,153 +396,6 @@ impl<'a> Tokenizer<'a> {
     }
 }
 
-fn named_entity(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "amp" => "&",
-        "lt" => "<",
-        "gt" => ">",
-        "quot" => "\"",
-        "apos" => "'",
-        "nbsp" => "\u{00a0}",
-        "copy" => "\u{00a9}",
-        "reg" => "\u{00ae}",
-        "trade" => "\u{2122}",
-        "hellip" => "\u{2026}",
-        "mdash" => "\u{2014}",
-        "ndash" => "\u{2013}",
-        "lsquo" => "\u{2018}",
-        "rsquo" => "\u{2019}",
-        "ldquo" => "\u{201c}",
-        "rdquo" => "\u{201d}",
-        "laquo" => "\u{00ab}",
-        "raquo" => "\u{00bb}",
-        "times" => "\u{00d7}",
-        "divide" => "\u{00f7}",
-        "plusmn" => "\u{00b1}",
-        "deg" => "\u{00b0}",
-        "micro" => "\u{00b5}",
-        "para" => "\u{00b6}",
-        "middot" => "\u{00b7}",
-        "bull" => "\u{2022}",
-        "dagger" => "\u{2020}",
-        "Dagger" => "\u{2021}",
-        "permil" => "\u{2030}",
-        "prime" => "\u{2032}",
-        "Prime" => "\u{2033}",
-        "euro" => "\u{20ac}",
-        "pound" => "\u{00a3}",
-        "yen" => "\u{00a5}",
-        "cent" => "\u{00a2}",
-        "curren" => "\u{00a4}",
-        "sect" => "\u{00a7}",
-        "uml" => "\u{00a8}",
-        "ordf" => "\u{00aa}",
-        "ordm" => "\u{00ba}",
-        "iexcl" => "\u{00a1}",
-        "iquest" => "\u{00bf}",
-        "szlig" => "\u{00df}",
-        "agrave" => "\u{00e0}",
-        "aacute" => "\u{00e1}",
-        "acirc" => "\u{00e2}",
-        "atilde" => "\u{00e3}",
-        "auml" => "\u{00e4}",
-        "aring" => "\u{00e5}",
-        "aelig" => "\u{00e6}",
-        "ccedil" => "\u{00e7}",
-        "egrave" => "\u{00e8}",
-        "eacute" => "\u{00e9}",
-        "ecirc" => "\u{00ea}",
-        "euml" => "\u{00eb}",
-        "igrave" => "\u{00ec}",
-        "iacute" => "\u{00ed}",
-        "icirc" => "\u{00ee}",
-        "iuml" => "\u{00ef}",
-        "ntilde" => "\u{00f1}",
-        "ograve" => "\u{00f2}",
-        "oacute" => "\u{00f3}",
-        "ocirc" => "\u{00f4}",
-        "otilde" => "\u{00f5}",
-        "ouml" => "\u{00f6}",
-        "oslash" => "\u{00f8}",
-        "ugrave" => "\u{00f9}",
-        "uacute" => "\u{00fa}",
-        "ucirc" => "\u{00fb}",
-        "uuml" => "\u{00fc}",
-        "yacute" => "\u{00fd}",
-        "yuml" => "\u{00ff}",
-        "Agrave" => "\u{00c0}",
-        "Aacute" => "\u{00c1}",
-        "Acirc" => "\u{00c2}",
-        "Atilde" => "\u{00c3}",
-        "Auml" => "\u{00c4}",
-        "Aring" => "\u{00c5}",
-        "AElig" => "\u{00c6}",
-        "Ccedil" => "\u{00c7}",
-        "Egrave" => "\u{00c8}",
-        "Eacute" => "\u{00c9}",
-        "Ecirc" => "\u{00ca}",
-        "Euml" => "\u{00cb}",
-        "Ntilde" => "\u{00d1}",
-        "Ouml" => "\u{00d6}",
-        "Uuml" => "\u{00dc}",
-        "alpha" => "\u{03b1}",
-        "beta" => "\u{03b2}",
-        "gamma" => "\u{03b3}",
-        "delta" => "\u{03b4}",
-        "epsilon" => "\u{03b5}",
-        "theta" => "\u{03b8}",
-        "lambda" => "\u{03bb}",
-        "mu" => "\u{03bc}",
-        "pi" => "\u{03c0}",
-        "sigma" => "\u{03c3}",
-        "tau" => "\u{03c4}",
-        "phi" => "\u{03c6}",
-        "omega" => "\u{03c9}",
-        "Alpha" => "\u{0391}",
-        "Beta" => "\u{0392}",
-        "Gamma" => "\u{0393}",
-        "Delta" => "\u{0394}",
-        "Theta" => "\u{0398}",
-        "Lambda" => "\u{039b}",
-        "Pi" => "\u{03a0}",
-        "Sigma" => "\u{03a3}",
-        "Phi" => "\u{03a6}",
-        "Omega" => "\u{03a9}",
-        "infin" => "\u{221e}",
-        "ne" => "\u{2260}",
-        "le" => "\u{2264}",
-        "ge" => "\u{2265}",
-        "minus" => "\u{2212}",
-        "lowast" => "\u{2217}",
-        "radic" => "\u{221a}",
-        "prop" => "\u{221d}",
-        "part" => "\u{2202}",
-        "int" => "\u{222b}",
-        "asymp" => "\u{2248}",
-        "equiv" => "\u{2261}",
-        "isin" => "\u{2208}",
-        "notin" => "\u{2209}",
-        "ni" => "\u{220b}",
-        "prod" => "\u{220f}",
-        "sum" => "\u{2211}",
-        "larr" => "\u{2190}",
-        "uarr" => "\u{2191}",
-        "rarr" => "\u{2192}",
-        "darr" => "\u{2193}",
-        "harr" => "\u{2194}",
-        "spades" => "\u{2660}",
-        "clubs" => "\u{2663}",
-        "hearts" => "\u{2665}",
-        "diams" => "\u{2666}",
-        "check" => "\u{2713}",
-        "cross" => "\u{2717}",
-        "star" => "\u{2605}",
-        "Tab" => "\t",
-        "NewLine" => "\n",
-        _ => return None,
-    })
-}
-
 fn decode_entities(input: &str, in_attribute: bool) -> String {
     if !input.contains('&') {
         return input.replace('\0', "\u{fffd}");
@@ -593,32 +446,26 @@ fn decode_entities(input: &str, in_attribute: bool) -> String {
             rest = after;
             continue;
         }
-        let name_len = tail
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .map(|c| c.len_utf8())
-            .sum::<usize>();
-        let name = &tail[..name_len];
-        let after_name = &tail[name_len..];
-        if let Some(value) = named_entity(name) {
-            if after_name.starts_with(';') {
-                out.push_str(value);
-                rest = &after_name[1..];
-                continue;
+        // Longest-prefix match against the full named reference table.
+        // Keys carry their semicolon when required; legacy keys without
+        // one match too, except in attributes before alphanumerics/=.
+        let limit = tail.len().min(32);
+        let mut matched: Option<(usize, &str)> = None;
+        for len in (1..=limit).rev() {
+            if !tail.is_char_boundary(len) { continue; }
+            if let Some(value) = super::entities::lookup(&tail[..len]) {
+                matched = Some((len, value));
+                break;
             }
-            // A small legacy set may omit the semicolon in text. In an
-            // attribute, a following alphanumeric or equals sign means the
-            // reference is literal text.
-            let legacy = matches!(name, "amp" | "lt" | "gt" | "quot" | "copy" | "nbsp" | "reg");
-            let blocked = in_attribute
-                && after_name
-                    .chars()
-                    .next()
-                    .map(|c| c.is_ascii_alphanumeric() || c == '=')
-                    .unwrap_or(false);
-            if legacy && !blocked {
+        }
+        if let Some((len, value)) = matched {
+            let key = &tail[..len];
+            let after = &tail[len..];
+            let blocked = in_attribute && !key.ends_with(';')
+                && after.chars().next().map(|c| c.is_ascii_alphanumeric() || c == '=').unwrap_or(false);
+            if !blocked {
                 out.push_str(value);
-                rest = after_name;
+                rest = after;
                 continue;
             }
         }
@@ -710,6 +557,7 @@ struct TreeBuilder {
     body: Option<NodeId>,
     form: Option<NodeId>,
     foster: bool,
+    frameset: Option<NodeId>,
     strip_first_newline: bool,
     seen_doctype: bool,
 }
@@ -726,6 +574,7 @@ pub fn parse_document(input: &str) -> Document {
         body: None,
         form: None,
         foster: false,
+        frameset: None,
         strip_first_newline: false,
         seen_doctype: false,
     };
@@ -739,7 +588,7 @@ pub fn parse_document(input: &str) -> Document {
     }
     builder.ensure_html();
     builder.ensure_head();
-    builder.ensure_body();
+    if builder.frameset.is_none() { builder.ensure_body(); }
     builder.doc
 }
 
@@ -790,6 +639,7 @@ impl TreeBuilder {
     }
 
     fn ensure_body(&mut self) -> NodeId {
+        if let Some(frameset) = self.frameset { return frameset; }
         let html = self.ensure_html();
         self.ensure_head();
         if let Some(body) = self.body {
@@ -940,6 +790,13 @@ impl TreeBuilder {
     }
 
     fn text(&mut self, mut text: String) {
+        if self.frameset.is_some() && !matches!(self.current_tag(), "noframes" | "script" | "style" | "template") {
+            // In frameset: whitespace inserts, other text is dropped.
+            if text.trim().is_empty() && self.stack.iter().any(|id| self.tag(*id) == "frameset") {
+                self.insert_text(&text);
+            }
+            return;
+        }
         if self.strip_first_newline {
             self.strip_first_newline = false;
             if text.starts_with('\n') {
@@ -959,7 +816,9 @@ impl TreeBuilder {
                 }
                 return;
             }
-            if !matches!(self.current_tag(), "title" | "style" | "script" | "noscript" | "textarea" | "template") {
+            if !matches!(self.current_tag(), "title" | "style" | "script" | "noscript" | "textarea" | "template")
+                && !self.stack.iter().any(|id| self.tag(*id) == "template")
+            {
                 self.ensure_body();
             }
         }
@@ -979,10 +838,30 @@ impl TreeBuilder {
             }
             return;
         }
-        if !matches!(self.current_tag(), "style" | "script" | "title" | "textarea") {
+        if !matches!(self.current_tag(), "style" | "script" | "title" | "textarea")
+            && !self.in_select()
+        {
             self.reconstruct_formatting();
         }
         self.insert_text(&text);
+    }
+
+    fn in_select(&self) -> bool {
+        // Select insertion mode applies unless a template opened inside
+        // the select (template contents use their own insertion mode).
+        let mut seen_select = false;
+        for id in &self.stack {
+            match self.tag(*id) {
+                "select" => seen_select = true,
+                "template" if seen_select => return false,
+                _ => {}
+            }
+        }
+        seen_select
+    }
+
+    fn in_frameset(&self) -> bool {
+        self.stack.iter().any(|id| self.tag(*id) == "frameset")
     }
 
     fn start_tag(
@@ -992,6 +871,33 @@ impl TreeBuilder {
         self_closing: bool,
         tokenizer: &mut Tokenizer,
     ) {
+        if self.in_frameset() && !matches!(name.as_str(), "frameset" | "frame" | "noframes" | "script" | "template" | "html") {
+            return;
+        }
+        if self.frameset.is_some() && !self.in_frameset()
+            && !matches!(name.as_str(), "noframes" | "html" | "frameset")
+            && !matches!(self.current_tag(), "noframes" | "template")
+        {
+            // After frameset: only noframes content is processed.
+            return;
+        }
+        if self.in_select() {
+            match name.as_str() {
+                "script" | "template" => {
+                    if self.current_tag() == "option" { self.stack.pop(); }
+                    if self.current_tag() == "optgroup" { self.stack.pop(); }
+                }
+                "html" | "option" | "optgroup" | "hr" => {}
+                "select" => { self.end_tag("select"); return; }
+                "input" | "keygen" | "textarea" => {
+                    self.pop_until_tag("select");
+                }
+                "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th" => {
+                    self.pop_until_tag("select");
+                }
+                _ => return,
+            }
+        }
         // In a table context, content that does not belong in the table
         // is foster parented before the table.
         const TABLE_ALLOWED: &[&str] = &[
@@ -1037,6 +943,9 @@ impl TreeBuilder {
                 return;
             }
             "body" => {
+                if self.frameset.is_some() {
+                    return;
+                }
                 if self.body.is_none() {
                     self.ensure_head();
                     let body = self.ensure_body();
@@ -1047,9 +956,47 @@ impl TreeBuilder {
                 return;
             }
             "frameset" => {
-                // Frameset documents are outside the subset; treat as body
-                // content container so frame children still land somewhere.
-                self.ensure_body();
+                if self.in_frameset() {
+                    self.insert_element("frameset", Namespace::Html, attributes, true);
+                    return;
+                }
+                // A frameset replaces an empty body; with real body
+                // content already parsed it is ignored (frameset-ok flag).
+                let body_empty = match self.body {
+                    None => true,
+                    Some(body) => self.doc.children(body).iter().all(|id| {
+                        matches!(&self.doc.get(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if t.trim().is_empty())
+                            || matches!(&self.doc.get(*id).map(|n| &n.kind), Some(NodeKind::Comment(_)))
+                    }),
+                };
+                if !body_empty {
+                    return;
+                }
+                self.ensure_head();
+                if let Some(body) = self.body.take() {
+                    self.doc.detach(body);
+                    self.stack.retain(|id| *id != body);
+                }
+                while self.stack.len() > 1 { self.stack.pop(); }
+                let html = self.ensure_html();
+                if self.stack.is_empty() { self.stack.push(html); }
+                let frameset = self.doc.create_element("frameset", Namespace::Html, attributes);
+                self.doc.append_child(html, frameset);
+                self.frameset = Some(frameset);
+                self.body = Some(frameset);
+                self.stack.push(frameset);
+                return;
+            }
+            "frame" => {
+                if self.in_frameset() {
+                    self.insert_element("frame", Namespace::Html, attributes, false);
+                }
+                return;
+            }
+            "noframes" if self.frameset.is_some() => {
+                self.insert_element("noframes", Namespace::Html, attributes, true);
+                tokenizer.mode = TextMode::RawText("noframes".to_string());
+                return;
             }
             _ => {}
         }
@@ -1062,7 +1009,7 @@ impl TreeBuilder {
             self.head_element(&name, attributes, self_closing, tokenizer);
             return;
         }
-        if self.body.is_none() {
+        if self.body.is_none() && !self.stack.iter().any(|id| self.tag(*id) == "template") {
             self.ensure_body();
         }
 
@@ -1112,7 +1059,9 @@ impl TreeBuilder {
                 self.foster = false;
             }
             "caption" | "colgroup" | "tbody" | "thead" | "tfoot" => {
-                if self.nearest_table().is_some() {
+                if self.nearest_table().is_none() && self.stack.iter().any(|id| self.tag(*id) == "template") {
+                    self.insert_element(&name, Namespace::Html, attributes, true);
+                } else if self.nearest_table().is_some() {
                     self.clear_stack_to(&["table", "template", "html"]);
                     self.active.push(Active::Marker);
                     self.insert_element(&name, Namespace::Html, attributes, true);
@@ -1124,7 +1073,9 @@ impl TreeBuilder {
                 }
             }
             "tr" => {
-                if self.nearest_table().is_some() {
+                if self.nearest_table().is_none() && self.stack.iter().any(|id| self.tag(*id) == "template") {
+                    self.insert_element("tr", Namespace::Html, attributes, true);
+                } else if self.nearest_table().is_some() {
                     self.clear_stack_to(&["tbody", "thead", "tfoot", "table", "template", "html"]);
                     if self.current_tag() == "table" {
                         self.insert_element("tbody", Namespace::Html, Vec::new(), true);
@@ -1134,7 +1085,9 @@ impl TreeBuilder {
                 }
             }
             "td" | "th" => {
-                if self.nearest_table().is_some() {
+                if self.nearest_table().is_none() && self.stack.iter().any(|id| self.tag(*id) == "template") {
+                    self.insert_element(&name, Namespace::Html, attributes, true);
+                } else if self.nearest_table().is_some() {
                     self.clear_stack_to(&["tr", "table", "template", "html"]);
                     if self.current_tag() == "table" {
                         self.insert_element("tbody", Namespace::Html, Vec::new(), true);
@@ -1208,6 +1161,12 @@ impl TreeBuilder {
                 self.insert_element(&name, Namespace::Html, attributes, false);
             }
             "hr" => {
+                if self.in_select() {
+                    if self.current_tag() == "option" { self.stack.pop(); }
+                    if self.current_tag() == "optgroup" { self.stack.pop(); }
+                    self.insert_element("hr", Namespace::Html, attributes, false);
+                    return;
+                }
                 if self.has_in_scope(&["p"], Scope::Button) {
                     self.close_p();
                 }
@@ -1433,7 +1392,37 @@ impl TreeBuilder {
     }
 
     fn end_tag(&mut self, name: &str) {
+        if self.in_select() {
+            match name {
+                "option" | "optgroup" | "select" | "template" | "script" => {}
+                "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th" => {
+                    // In select in table: pop the select, reprocess.
+                    if self.nearest_table().is_some() {
+                        self.pop_until_tag("select");
+                    } else {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+        if self.in_frameset() && !matches!(name, "frameset" | "noframes" | "script" | "template" | "body" | "html") {
+            return;
+        }
+        if self.frameset.is_some() && !self.in_frameset()
+            && !matches!(name, "noframes" | "body" | "html")
+            && !matches!(self.current_tag(), "noframes" | "template")
+        {
+            return;
+        }
         match name {
+            "frameset" => {
+                if self.current_tag() == "frameset" {
+                    self.stack.pop();
+                } else if self.in_frameset() {
+                    self.pop_until_tag("frameset");
+                }
+            }
             "body" | "html" => {
                 // Content after body end still lands in the body in the
                 // subset; only the stack unwinds.
@@ -2260,5 +2249,44 @@ mod tests {
         assert_eq!(doc.attribute(svg, "viewBox"), Some("0 0 1 1"));
         assert!(doc.text_content(doc.root()).contains("html"));
         assert!(doc.text_content(doc.root()).contains("in"));
+    }
+    #[test]
+    fn full_named_entities() {
+        assert_eq!(super::super::entities::NAMED_REFERENCES.len(), 2231);
+        let doc = parse_document("<p>&CounterClockwiseContourIntegral; &ThickSpace;x &fjlig; &NotEqualTilde; &ampx &copy=1</p><a title='&copy=1 &copyx &ampx'>t</a>");
+        let text = doc.text_content(doc.root());
+        assert!(text.contains("\u{2233}"), "{text:?}");
+        assert!(text.contains("\u{205f}\u{200a}x"));
+        assert!(text.contains("fj"));
+        assert!(text.contains("&x"), "legacy amp without semicolon: {text:?}");
+        let a = doc.descendants(doc.root()).into_iter().find(|id| doc.tag_name(*id) == Some("a")).unwrap();
+        assert_eq!(doc.attribute(a, "title"), Some("&copy=1 &copyx &ampx"));
+    }
+
+    #[test]
+    fn frameset_document() {
+        let doc = parse_document("<!doctype html><title>t</title><frameset cols='20%,80%'><frame src=a><frameset rows='50%,50%'><frame src=b><frame src=c></frameset><noframes>no</noframes></frameset><p>late</p>");
+        let tags: Vec<_> = doc.descendants(doc.root()).into_iter().filter_map(|id| doc.tag_name(id).map(str::to_string)).collect();
+        assert!(tags.contains(&"frameset".to_string()) && !tags.contains(&"body".to_string()) && !tags.contains(&"p".to_string()), "{tags:?}");
+        assert_eq!(tags.iter().filter(|t| *t == "frame").count(), 3);
+        assert!(doc.text_content(doc.root()).contains("no"));
+        // Frameset after body content is ignored.
+        let doc2 = parse_document("<p>hi</p><frameset><frame></frameset>");
+        assert!(doc2.descendants(doc2.root()).into_iter().all(|id| doc2.tag_name(id) != Some("frameset")));
+    }
+
+    #[test]
+    fn select_insertion_mode() {
+        let doc = parse_document("<select><option>a<div>drop</div><option>b<script>1</script><hr><option>c<input id=after><p>after</p>");
+        let select = doc.descendants(doc.root()).into_iter().find(|id| doc.tag_name(*id) == Some("select")).unwrap();
+        let kids: Vec<_> = doc.children(select).iter().filter_map(|id| doc.tag_name(*id).map(str::to_string)).collect();
+        assert_eq!(kids, vec!["option", "option", "script", "hr", "option"], "{kids:?}");
+        assert!(doc.descendants(select).into_iter().all(|id| doc.tag_name(id) != Some("div")));
+        // input popped the select and landed in body.
+        assert!(doc.descendants(doc.root()).into_iter().any(|id| doc.attribute(id, "id") == Some("after")));
+        // Nested select acts as end tag; table inside select pops it.
+        let doc2 = parse_document("<select><option>a<select><p>x</p>");
+        assert_eq!(doc2.descendants(doc2.root()).into_iter().filter(|id| doc2.tag_name(*id) == Some("select")).count(), 1);
+        assert!(doc2.text_content(doc2.root()).contains("x"));
     }
 }
