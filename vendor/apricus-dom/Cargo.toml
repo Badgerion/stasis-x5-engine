@@ -1,0 +1,9 @@
+[package]
+name = "apricus-dom"
+version = "0.4.0"
+edition = "2021"
+license = "MPL-2.0"
+repository = "https://github.com/hey-arofia/apricus-engine"
+publish = false
+
+[dependencies]

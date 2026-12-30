@@ -198,6 +198,22 @@ Timers: `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` on a
 guest queue. The host injects the clock and calls `engine.tick()` to fire
 due timers. Pending timers and promises survive snapshot and restore.
 
+## Host parse transfer (prototype)
+
+The Rust host can parse HTML with a vendored WHATWG parser and CSS engine
+(see vendor/NOTICE.md for attribution and license), serialize the tree
+once, and build guest DOM nodes from it via `__stasisLoadTransfer`. The
+guest stays authoritative for mutation, listeners, and snapshots, so the
+snapshot format is unchanged. `parse_html_transfer(html, with_styles)`
+returns the transfer tree, `load_transfer_js` gives the guest bootstrap
+call. Computed styles for a core property set transfer with each element
+and surface through `getComputedStyle`. Feature `host-parse`, on by
+default; the vendored CSS crate builds serially, its parallel feature is
+off. Scripts are not executed during host parse; the guest runs them
+after transfer if the caller asks. Template contents transfer as
+children (no guest template content fragment yet).
+
+
 ## Measured
 
 One x86_64 Linux machine, Node v24, `npm run bench` and

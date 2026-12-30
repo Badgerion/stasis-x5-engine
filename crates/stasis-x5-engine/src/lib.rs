@@ -3,6 +3,8 @@
 //! guest DOM inside snapshotable linear memory, shared base images,
 //! dirty-page diffs, instance pooling with tenant-isolated checkout.
 pub mod engine;
+#[cfg(feature = "host-parse")]
+pub mod parse;
 pub mod format;
 pub use engine::*;
 pub use format::{

@@ -1625,6 +1625,7 @@ function getComputedStyleImpl(el) {
     width: 'auto', height: 'auto', margin: '0px', padding: '0px',
     'background-color': 'rgba(0, 0, 0, 0)', overflow: 'visible', 'z-index': 'auto',
   };
+  if (el._computedStyle) { for (const k of Object.keys(el._computedStyle)) props[k] = el._computedStyle[k]; }
   if (el.hasAttribute && el.hasAttribute('hidden')) props.display = 'none';
   const doc = el.ownerDocument;
   if (doc) {
@@ -2073,5 +2074,61 @@ globalThis.customElements = {
 };
 globalThis.getComputedStyle = getComputedStyleImpl;
 globalThis.getSelection = function () { return globalThis.document.getSelection(); };
+
+// Host parse transfer: build guest DOM nodes from a serialized tree the
+// host parsed. Guest nodes are authoritative after this; snapshot and
+// listeners behave exactly as with guest-parsed DOM.
+globalThis.__stasisLoadTransfer = function (tree) {
+  const doc = globalThis.document;
+  function build(node) {
+    if (node.kind === 'text') return doc.createTextNode(node.text || '');
+    if (node.kind === 'comment') return doc.createComment(node.text || '');
+    if (node.kind === 'doctype') {
+      const dt = new StasisNode(10);
+      dt.nodeName = node.name || 'html';
+      dt.name = node.name || 'html';
+      return dt;
+    }
+    if (node.kind === 'fragment' || node.kind === 'document') {
+      const frag = doc.createDocumentFragment();
+      for (const child of node.children || []) frag.appendChild(build(child));
+      return frag;
+    }
+    const el = node.namespace
+      ? doc.createElementNS(node.namespace, node.name)
+      : doc.createElement(node.name);
+    __stasisSuppressMutations++;
+    try {
+      for (const pair of node.attributes || []) el.setAttribute(pair[0], pair[1]);
+    } finally { __stasisSuppressMutations--; }
+    if (node.computed) el._computedStyle = node.computed;
+    for (const child of node.children || []) el.appendChild(build(child));
+    if (node.template) {
+      const frag = build(node.template);
+      const target = el.content || el;
+      if (frag.nodeType === 11) {
+        for (const child of frag.childNodes.slice()) target.appendChild(child);
+      }
+    }
+    return el;
+  }
+  const removed = doc.childNodes.slice();
+  for (const child of removed) { child.parentNode = null; }
+  doc.childNodes = [];
+  let top = 0;
+  __stasisSuppressMutations++;
+  try {
+    for (const child of tree.children || []) { doc.appendChild(build(child)); top++; }
+  } finally { __stasisSuppressMutations--; }
+  doc.documentElement = doc.children.find(el => el.tagName === 'HTML') || doc.children[0] || null;
+  if (doc.documentElement) {
+    doc.head = doc.documentElement.children.find(el => el.tagName === 'HEAD') || null;
+    doc.body = doc.documentElement.children.find(el => el.tagName === 'BODY') || null;
+  }
+  doc.activeElement = doc.body;
+  doc.compatMode = tree.quirks === 'quirks' ? 'BackCompat' : 'CSS1Compat';
+  return top;
+};
+
 globalThis.__stasisDomVersion = '1';
 'stasis-guest-ready';

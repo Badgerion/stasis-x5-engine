@@ -14,8 +14,15 @@ name = "stasis-x5"
 path = "src/main.rs"
 
 [dependencies]
+apricus-dom = { path = "../../vendor/apricus-dom", optional = true }
+apricus-html = { path = "../../vendor/apricus-html", optional = true }
+apricus-css = { path = "../../vendor/apricus-css", optional = true }
 wasmtime = { version = "29", default-features = false, features = ["runtime", "cranelift", "parallel-compilation"] }
 brotli = "7"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[features]
+default = ["host-parse"]
+host-parse = ["dep:apricus-dom", "dep:apricus-html", "dep:apricus-css"]
