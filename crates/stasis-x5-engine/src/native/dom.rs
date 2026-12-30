@@ -56,6 +56,9 @@ pub struct ElementData {
     pub namespace: Namespace,
     pub attributes: Vec<Attribute>,
     pub template_contents: Option<NodeId>,
+    /// Declarative shadow root contents (fragment) and mode.
+    pub shadow_contents: Option<NodeId>,
+    pub shadow_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +195,8 @@ impl Document {
             namespace,
             attributes,
             template_contents: None,
+            shadow_contents: None,
+            shadow_mode: None,
         }))
     }
 
@@ -255,6 +260,34 @@ impl Document {
         }
     }
 
+    /// Set parent link without child-list membership (shadow root
+    /// fragment points at its host for inheritance/selector walks).
+    pub fn set_parent(&mut self, id: NodeId, parent: Option<NodeId>) {
+        if let Some(node) = self.get_mut(id) {
+            node.parent = parent;
+        }
+    }
+
+    /// Host element if this node is inside a shadow tree.
+    pub fn shadow_host(&self, id: NodeId) -> Option<NodeId> {
+        let mut current = Some(id);
+        while let Some(node) = current {
+            if let Some(parent) = self.parent(node) {
+                if matches!(self.get(parent).map(|n| &n.kind), Some(NodeKind::DocumentFragment)) {
+                    if let Some(host) = self.parent(parent) {
+                        if self.element(host).and_then(|d| d.shadow_contents) == Some(parent) {
+                            return Some(host);
+                        }
+                    }
+                }
+                current = Some(parent);
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
         self.get(id).and_then(|node| node.parent)
     }
@@ -277,6 +310,11 @@ impl Document {
             out.push(current);
             if let Some(data) = self.element(current) {
                 if let Some(contents) = data.template_contents {
+                    let mut inner = self.children(contents);
+                    inner.reverse();
+                    stack.extend(inner);
+                }
+                if let Some(contents) = data.shadow_contents {
                     let mut inner = self.children(contents);
                     inner.reverse();
                     stack.extend(inner);
@@ -394,6 +432,8 @@ impl Document {
         let kind = match kind {
             NodeKind::Element(mut data) => {
                 data.template_contents = None;
+                data.shadow_contents = None;
+                data.shadow_mode = None;
                 NodeKind::Element(data)
             }
             other => other,
@@ -411,6 +451,15 @@ impl Document {
             let contents_clone = self.clone_deep(contents);
             if let Some(data) = self.element_mut(clone) {
                 data.template_contents = Some(contents_clone);
+            }
+        }
+        if let Some(contents) = self.element(id).and_then(|data| data.shadow_contents) {
+            let contents_clone = self.clone_deep(contents);
+            let mode = self.element(id).and_then(|data| data.shadow_mode.clone());
+            self.set_parent(contents_clone, Some(clone));
+            if let Some(data) = self.element_mut(clone) {
+                data.shadow_contents = Some(contents_clone);
+                data.shadow_mode = mode;
             }
         }
         clone

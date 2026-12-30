@@ -5,10 +5,10 @@
 //! The guest stays authoritative for mutation, listeners, and snapshots,
 //! so the snapshot format and dirty-page diff are unchanged.
 
-use crate::native::css::{compute_document_styles_with, initial_value, ComputedStyleMap, CORE_PROPERTIES};
+use crate::native::css::{compute_document_styles_scoped, initial_value, ComputedStyleMap, CORE_PROPERTIES};
 use crate::native::dom::{Document, Namespace, NodeId, NodeKind, QuirksMode};
 use crate::native::html::parse_document;
-use crate::native::layout::{layout_document, Geometry, LayoutTree, Viewport};
+use crate::native::layout::{layout_document, ColumnRule, Geometry, LayoutTree, Viewport};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -30,6 +30,12 @@ pub struct TransferNode {
     pub children: Vec<TransferNode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<Box<TransferNode>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<Box<TransferNode>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_mode: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub column_rules: Vec<ColumnRule>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub geometry: Option<Geometry>,
 }
@@ -86,6 +92,11 @@ fn convert(
         computed: None,
         children,
         template: None,
+        shadow: None,
+        shadow_mode: None,
+        column_rules: layout
+            .and_then(|tree| tree.column_rules.get(&id).cloned())
+            .unwrap_or_default(),
         geometry: layout.and_then(|tree| tree.get(id).copied()),
     };
     Some(match &node.kind {
@@ -132,6 +143,11 @@ fn convert(
                 .template_contents
                 .and_then(|contents| convert(doc, contents, styles, layout, count))
                 .map(Box::new);
+            let shadow = data
+                .shadow_contents
+                .and_then(|contents| convert(doc, contents, styles, layout, count))
+                .map(Box::new);
+            let shadow_mode = data.shadow_mode.clone();
             TransferNode {
                 kind: "element",
                 name: Some(doc.resolve(data.name).to_string()),
@@ -143,6 +159,8 @@ fn convert(
                     .collect(),
                 computed,
                 template,
+                shadow,
+                shadow_mode,
                 ..base
             }
         }
@@ -247,12 +265,13 @@ pub fn parse_html_transfer_options(
     let mut loaded: Vec<String> = Vec::new();
     let styles = if options.with_styles || options.layout {
         let sheets = resolver.map(|resolver| {
-            let mut sheets: Vec<String> = Vec::new();
+            let mut sheets: Vec<(Option<NodeId>, String)> = Vec::new();
             for id in doc.descendants(doc.root()) {
                 match doc.tag_name(id) {
                     Some("style") => {
                         let css = doc.text_content(id);
-                        sheets.push(expand_imports(&css, resolver, 0, &mut Vec::new(), &mut loaded));
+                        sheets.push((doc.shadow_host(id),
+                            expand_imports(&css, resolver, 0, &mut Vec::new(), &mut loaded)));
                     }
                     Some("link") => {
                         let rel = doc.attribute(id, "rel").unwrap_or("");
@@ -265,7 +284,8 @@ pub fn parse_html_transfer_options(
                         if let Some(href) = doc.attribute(id, "href") {
                             if let Some(css) = resolver(href) {
                                 loaded.push(href.to_string());
-                                sheets.push(expand_imports(&css, resolver, 0, &mut vec![href.to_string()], &mut loaded));
+                                sheets.push((doc.shadow_host(id),
+                                    expand_imports(&css, resolver, 0, &mut vec![href.to_string()], &mut loaded)));
                             }
                         }
                     }
@@ -274,7 +294,16 @@ pub fn parse_html_transfer_options(
             }
             sheets
         });
-        Some(compute_document_styles_with(&doc, sheets.as_deref()))
+        Some(match sheets {
+            Some(sheets) => compute_document_styles_scoped(&doc, sheets),
+            None => {
+                let scoped = doc.descendants(doc.root()).into_iter()
+                    .filter(|id| doc.tag_name(*id) == Some("style"))
+                    .map(|id| (doc.shadow_host(id), doc.text_content(id)))
+                    .collect();
+                compute_document_styles_scoped(&doc, scoped)
+            }
+        })
     } else {
         None
     };
@@ -471,15 +500,30 @@ pub fn relayout_js(
     apply_geometry_js(&tree)
 }
 
+/// Host callback supplying external stylesheet text for guest-driven
+/// relayout. Send + Sync because it lives in the host table.
+pub type SharedStylesheetResolver =
+    std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// Host-table entry enabling guest-initiated __stasisRelayout(): the
-/// guest sends its serialized document, the host re-parses and lays
-/// out natively and returns the transfer tree as JSON. Register it in
-/// the host table before creating/forking the engine; the name is
-/// part of the host table hash like every host function. External
-/// stylesheets are not resolved on this path (style elements travel
-/// in the serialized document); use Engine::relayout with a resolver
-/// when external sheets matter.
+/// guest sends its serialized document (shadow trees included as
+/// declarative templates), the host re-parses and lays out natively
+/// and returns the transfer tree as JSON. Register it in the host
+/// table before creating/forking the engine; the name is part of the
+/// host table hash like every host function.
+///
+/// External stylesheets resolve, in order: a guest-supplied map
+/// (__stasisRelayout({stylesheets: {href: css}})) passed as the third
+/// argument, then the host resolver from
+/// relayout_host_entry_with_resolver when registered.
 pub fn relayout_host_entry(options: TransferOptions) -> (String, crate::engine::HostFn) {
+    relayout_host_entry_with_resolver(options, None)
+}
+
+pub fn relayout_host_entry_with_resolver(
+    options: TransferOptions,
+    resolver: Option<SharedStylesheetResolver>,
+) -> (String, crate::engine::HostFn) {
     let entry: crate::engine::HostFn = std::sync::Arc::new(move |args: &[Value]| {
         let html = args.first().and_then(Value::as_str).unwrap_or_default();
         let mut opts = options;
@@ -491,7 +535,22 @@ pub fn relayout_host_entry(options: TransferOptions) -> (String, crate::engine::
                 opts.viewport = Viewport { width: w, height: h };
             }
         }
-        let tree = parse_html_transfer_options(html, opts, None);
+        let guest_sheets: std::collections::HashMap<String, String> = args
+            .get(2)
+            .and_then(|v| v.get("stylesheets"))
+            .and_then(Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|css| (k.clone(), css.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let host_resolver = resolver.clone();
+        let mut resolve = |href: &str| -> Option<String> {
+            guest_sheets.get(href).cloned()
+                .or_else(|| host_resolver.as_ref().and_then(|r| r(href)))
+        };
+        let tree = parse_html_transfer_options(html, opts, Some(&mut resolve));
         serde_json::to_value(&tree).map_err(|e| e.to_string())
     });
     ("__stasisRelayoutHost".to_string(), entry)

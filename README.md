@@ -245,18 +245,31 @@ auto-placement (sparse and dense), implicit tracks, and rowspan
 height distribution, tables with column sizing, colspan, rowspan
 occupancy and height distribution, captions and border collapse,
 multi-column layout (column-count/width, balancing, column-fill auto,
-column-span all, break-before column), vertical writing modes
-(vertical-rl/lr column stacking via axis transposition), full 2D
-transform lists (translate/scale/rotate/skew/matrix/matrix3d) as one
-affine matrix about transform-origin with AABB rect geometry,
+column-span all, break-before column, inline runs splitting across
+columns at line granularity with orphans/widows, column-rule geometry
+recorded on the container and transferred as `columnRules`), vertical
+writing modes (vertical-rl/lr and sideways column stacking via axis
+transposition, text-orientation upright/mixed/sideways advances, nested
+horizontal-tb subtrees keeping physical orientation), full transform
+lists as one 4x4 matrix about transform-origin: 2D functions plus
+translate3d/z, scale3d/z, rotateX/Y/Z, rotate3d axis-angle,
+perspective() and parent perspective/perspective-origin with real
+projective divide, matrix3d, backface-visibility, preserve-3d
+composition for direct transformed descendants, AABB rect geometry
+and the effective matrix transferred as `transform3d`,
 absolute/fixed/relative positioning, floats with clear, overflow
 scroll extents, replaced elements with intrinsic sizes and
 aspect-ratio, framesets, min/max clamping, box-sizing, percentage and
 vw/vh/calc lengths. Text measurement uses authored embedded metric
 tables (`native/font.rs`, no font files read or copied): per-glyph
 advances for sans/serif/mono classes, kerning pairs, weight widening,
-script fallbacks (CJK full-width, combining marks zero), and vertical
-metrics driving line-height normal and ch/ex/cap/ic units, so
+script fallbacks (CJK full-width, combining marks zero), text shaping
+(Latin ligatures, Arabic joining forms and lam-alef, Indic conjuncts,
+emoji ZWJ sequences and flag pairs as single clusters), a UAX #9
+bidirectional implementation (explicit embeddings/overrides/isolates,
+weak and neutral resolution, implicit levels, visual ordering of
+inline items), and vertical metrics driving line-height normal and
+ch/ex/cap/ic units, so
 geometry is reproducible across machines. Geometry transfers with the
 tree (`parse_html_transfer_options` takes a viewport, default
 1024x768) and surfaces in the guest as `getBoundingClientRect`,
@@ -266,7 +279,26 @@ mutations set `__stasisLayoutDirty`; relayout recomputes geometry in
 place without touching node identity, listeners, or closures, either
 host-driven (`Engine::relayout`, stylesheet resolver honored) or
 guest-initiated (`__stasisRelayout()` with `relayout_host_entry`
-registered in the host table).
+registered in the host table). Shadow DOM relayouts too: guest shadow
+trees serialize as declarative templates, host layout expands slots
+(assigned nodes, named slots, fallback) and scopes shadow styles
+(document rules do not reach in; `:host`, `:host-context`, and
+`::slotted` do), and geometry applies back onto the existing shadow
+nodes. Declarative shadow DOM parses natively on the host and in
+guest `innerHTML`; `assignedSlot` and `getHTML({serializableShadowRoots})`
+are supported. External stylesheets on the guest relayout path resolve
+from a guest-supplied map
+(`__stasisRelayout({stylesheets: {href: css}})`) or a host resolver
+registered with `relayout_host_entry_with_resolver`. CSS nesting
+(`&`, implicit descendant, nested @media/@layer/@scope), @scope with
+limits, cascade @layer ordering (important reverses), @property
+registration (initial value, inherits), `:nth-child(of ...)`, and UA
+hints for closed details/dialog/popover, `input[type=hidden]`, and
+`dir` are implemented; dialog/popover/details guest APIs
+(show/showModal/close, showPopover/hidePopover/togglePopover, open,
+toggle events) are present. Subgrid auto parent rows are sized from
+subgrid item contributions per track and relaid out against final
+parent tracks.
 
 Scripts execute after transfer through the integrated API:
 `load_and_run_js(tree, resolver)` loads the tree then runs classic
@@ -280,24 +312,24 @@ parsing, unlike parser-inserted execution mid-document.
 
 Native gaps, exact: HTML is a progressing subset, not full WHATWG
 conformance (adoption agency and insertion modes cover common paths
-plus probed edges: stray end tags, table form/input fostering, script
-double-escape, isindex, implied colgroup, colgroup pop and foster,
-ruby annotation implied ends, quirks doctype classes; not every spec
-edge). CSS covers the expanded core cascade, property coverage beyond
-the core set is pass-through. Layout is deterministic but not
-browser-exact: metric tables are authored approximations of generic
-families, not any real font, with no shaping, ligatures beyond kern
-pairs, or bidi reordering; multi-column segments (inline runs) do not
-split mid-segment and column rules are not painted into geometry;
-writing modes transpose axes at the outermost vertical container, so
-mixed-orientation inline layout and text-orientation glyph rotation
-are not modeled; grid subgrid row inheritance uses fixed/percent row
-tracks from the parent (auto parent rows hand over zero); transforms
-are 2D affine (perspective is identity, rotateX/Y are cosine
-foreshortening, nested transformed AABBs compose approximately);
-relayout re-parses the serialized guest document, so geometry
-matching is by element-child path and tag, and shadow DOM internals
-are not relaid out.
+plus probed edges; not every spec edge). CSS covers the expanded core
+cascade; property coverage beyond the core set is pass-through, and
+@container queries, :scope root resolution inside @scope (matches
+html/shadow host only), and animation/transition interpolation are
+not modeled. Layout is deterministic but not browser-exact: metric
+tables are authored approximations of generic families, not any real
+font; shaping covers ligatures, Arabic joining, Indic conjuncts, and
+emoji clusters but not full OpenType feature sets, complex-script
+reordering beyond bidi, or glyph-level positioning. Multicol block
+segments do not split mid-block. Writing modes transpose at the
+outermost vertical container; nested vertical inside a horizontal
+island inside vertical is approximate. Transforms project corners of
+the border box; preserve-3d composition is exact for direct
+transformed descendants, deeper chains flatten approximately, and
+transform-origin z is honored but perspective-origin uses the parent
+border box. Relayout matches geometry by element-child path and tag
+(shadow trees included); a guest mutation that changes tree shape
+between serialize and apply reports mismatches instead of guessing.
 
 ## Measured
 

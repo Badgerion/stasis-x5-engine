@@ -55,6 +55,27 @@ pub struct Geometry {
     /// transform about its transform-origin, when transformed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<[f64; 6]>,
+    /// Effective 4x4 row-major transform (perspective included) about
+    /// transform-origin, when the transform is 3D or a parent
+    /// perspective applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform3d: Option<[f64; 16]>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub backface_hidden: bool,
+}
+
+fn is_false(v: &bool) -> bool { !*v }
+
+/// Painted column rule geometry for a multicol container.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnRule {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub style: String,
+    pub color: String,
 }
 
 fn is_zero(v: &f64) -> bool { *v == 0.0 }
@@ -64,6 +85,7 @@ pub struct LayoutTree {
     pub viewport: Viewport,
     pub boxes: HashMap<NodeId, Geometry>,
     pub document_height: f64,
+    pub column_rules: HashMap<NodeId, Vec<ColumnRule>>,
 }
 
 impl LayoutTree {
@@ -114,6 +136,9 @@ pub fn layout_document(doc: &Document, styles: &ComputedStyleMap, viewport: View
         fragments: HashMap::new(),
         abs_queue: Vec::new(),
         pending_subgrid: None,
+        subgrid_contributions: HashMap::new(),
+        column_rules: HashMap::new(),
+        untransformed: HashMap::new(),
     };
     let html = doc
         .children(doc.root())
@@ -133,7 +158,7 @@ pub fn layout_document(doc: &Document, styles: &ComputedStyleMap, viewport: View
             document_height = document_height.max(g.height);
         }
     }
-    LayoutTree { viewport, boxes: ctx.boxes, document_height }
+    LayoutTree { viewport, boxes: ctx.boxes, document_height, column_rules: ctx.column_rules }
 }
 
 struct Ctx<'a> {
@@ -146,7 +171,14 @@ struct Ctx<'a> {
     abs_queue: Vec<(NodeId, Option<NodeId>)>,
     /// Track sizes handed from a parent grid to a subgrid item:
     /// (column widths for its column span, row heights for its row span).
-    pending_subgrid: Option<(Vec<f64>, Vec<f64>)>,
+    /// Rows are None for parent auto/fr tracks the subgrid content
+    /// must size, Some for fixed/percent tracks handed down.
+    pending_subgrid: Option<(Vec<f64>, Vec<Option<f64>>)>,
+    /// Row heights a subgrid computed for auto parent tracks.
+    subgrid_contributions: HashMap<NodeId, Vec<f64>>,
+    column_rules: HashMap<NodeId, Vec<ColumnRule>>,
+    /// Pre-transform border boxes, for preserve-3d composition.
+    untransformed: HashMap<NodeId, Geometry>,
 }
 
 impl<'a> Ctx<'a> {
@@ -215,6 +247,10 @@ impl<'a> Ctx<'a> {
             weight,
             italic: matches!(self.style(id, "font-style").trim(), "italic" | "oblique"),
             kerning: self.style(id, "font-kerning").trim() != "none",
+            ligatures: !matches!(self.style(id, "font-variant-ligatures").trim(),
+                "none" | "no-common-ligatures")
+                && !self.style(id, "font-feature-settings").contains("\"liga\" 0")
+                && !self.style(id, "font-feature-settings").contains("'liga' 0"),
             letter_spacing: self.length(self.style(id, "letter-spacing"), None, self.font_size(id)).unwrap_or(0.0),
             word_spacing: self.length(self.style(id, "word-spacing"), None, self.font_size(id)).unwrap_or(0.0),
         }
@@ -436,6 +472,58 @@ impl<'a> Ctx<'a> {
     }
 
     /// Max-content width approximation (border box), deterministic.
+    /// Children as layout sees them: shadow tree instead of light
+    /// children for a host, slot elements replaced by assigned nodes
+    /// (or fallback), display:contents flattened.
+    fn effective_children(&self, id: NodeId) -> Vec<NodeId> {
+        let base = match self.doc.element(id).and_then(|d| d.shadow_contents) {
+            Some(contents) => self.doc.children(contents),
+            None => self.doc.children(id),
+        };
+        self.expand_slots(base, id)
+    }
+
+    fn expand_slots(&self, children: Vec<NodeId>, context: NodeId) -> Vec<NodeId> {
+        let host = if self.doc.element(context)
+            .map(|d| d.shadow_contents.is_some()).unwrap_or(false)
+        {
+            Some(context)
+        } else {
+            self.doc.shadow_host(context)
+        };
+        let mut out = Vec::new();
+        for child in children {
+            if self.tag(child) == "slot" {
+                if let Some(host) = host {
+                    let name = self.doc.attribute(child, "name").unwrap_or("");
+                    let assigned: Vec<NodeId> = self.doc.children(host)
+                        .into_iter()
+                        .filter(|node| {
+                            let slot = if self.doc.is_element(*node) {
+                                self.doc.attribute(*node, "slot").unwrap_or("")
+                            } else {
+                                ""
+                            };
+                            slot == name
+                        })
+                        .collect();
+                    if assigned.is_empty() {
+                        out.extend(self.expand_slots(self.doc.children(child), child));
+                    } else {
+                        out.extend(assigned);
+                    }
+                    continue;
+                }
+            }
+            if self.doc.is_element(child) && self.display(child) == "contents" {
+                out.extend(self.effective_children(child));
+                continue;
+            }
+            out.push(child);
+        }
+        out
+    }
+
     fn measure_max_content(&self, id: NodeId) -> f64 {
         let fs = self.font_size(id);
         let pad = self.edges(id, "padding", 0.0);
@@ -451,7 +539,7 @@ impl<'a> Ctx<'a> {
             return self.intrinsic_size(id).0 + extra;
         }
         let display = self.display(id).to_string();
-        let children: Vec<NodeId> = self.doc.children(id);
+        let children: Vec<NodeId> = self.effective_children(id);
         let child_outer = |ctx: &Self, child: NodeId| -> f64 {
             match &ctx.doc.get(child).map(|n| &n.kind) {
                 Some(NodeKind::Text(text)) => {
@@ -540,6 +628,9 @@ impl<'a> Ctx<'a> {
         if let Some(contents) = self.doc.element(id).and_then(|d| d.template_contents) {
             self.zero_subtree(contents, x, y);
         }
+        if let Some(contents) = self.doc.element(id).and_then(|d| d.shadow_contents) {
+            self.zero_subtree(contents, x, y);
+        }
     }
 
     fn shift_subtree(&mut self, id: NodeId, dx: f64, dy: f64) {
@@ -557,6 +648,77 @@ impl<'a> Ctx<'a> {
                 for f in frags {
                     f.x += dx;
                     f.y += dy;
+                }
+            }
+        }
+    }
+
+    /// Shift only the parts of a subtree whose provisional y lies in
+    /// [y0, y1): one line of an inline run splitting across columns.
+    /// Fragments move by line; atomic boxes move when their center is
+    /// on the line. Inline owner unions are recomputed afterwards.
+    fn shift_region(&mut self, roots: &[NodeId], y0: f64, y1: f64, dx: f64, dy: f64) {
+        let mut all: Vec<NodeId> = roots.to_vec();
+        for root in roots {
+            all.extend(self.doc.descendants(*root));
+        }
+        for node in all {
+            if let Some(frags) = self.fragments.get_mut(&node) {
+                for f in frags.iter_mut() {
+                    if f.y >= y0 - 0.5 && f.y < y1 - 0.5 {
+                        f.x += dx;
+                        f.y += dy;
+                    }
+                }
+            }
+            let move_box = self.boxes.get(&node)
+                .map(|g| {
+                    let center = g.y + g.height / 2.0;
+                    (g.width > 0.0 || g.height > 0.0)
+                        && center >= y0 - 0.5 && center < y1 - 0.5
+                        && self.doc.is_element(node)
+                        && (self.display(node) != "inline" || self.is_replaced(node))
+                })
+                .unwrap_or(false);
+            if move_box {
+                if let Some(g) = self.boxes.get_mut(&node) {
+                    g.x += dx;
+                    g.y += dy;
+                }
+            }
+        }
+    }
+
+    fn recompute_inline_unions(&mut self, roots: &[NodeId]) {
+        let mut all: Vec<NodeId> = roots.to_vec();
+        for root in roots {
+            all.extend(self.doc.descendants(*root));
+        }
+        for owner in all {
+            let is_atomic = self.doc.is_element(owner)
+                && (self.display(owner) != "inline" || self.is_replaced(owner));
+            if is_atomic {
+                continue;
+            }
+            if let Some(frags) = self.fragments.get(&owner).cloned() {
+                if frags.is_empty() {
+                    continue;
+                }
+                let min_x = frags.iter().map(|f| f.x).fold(f64::INFINITY, f64::min);
+                let min_y = frags.iter().map(|f| f.y).fold(f64::INFINITY, f64::min);
+                let max_x = frags.iter().map(|f| f.x + f.w).fold(f64::NEG_INFINITY, f64::max);
+                let max_y = frags.iter().map(|f| f.y + f.h).fold(f64::NEG_INFINITY, f64::max);
+                if let Some(g) = self.boxes.get_mut(&owner) {
+                    g.x = min_x;
+                    g.y = min_y;
+                    g.width = max_x - min_x;
+                    g.height = max_y - min_y;
+                    g.content_width = g.width;
+                    g.content_height = g.height;
+                    g.client_width = g.width;
+                    g.client_height = g.height;
+                    g.scroll_width = g.width;
+                    g.scroll_height = g.height;
                 }
             }
         }
@@ -678,6 +840,8 @@ impl<'a> Ctx<'a> {
             rect_width: 0.0,
             rect_height: 0.0,
             transform: None,
+            transform3d: None,
+            backface_hidden: false,
         });
 
         // Relative positioning and translate transforms shift the painted
@@ -699,68 +863,120 @@ impl<'a> Ctx<'a> {
         if dx != 0.0 || dy != 0.0 {
             self.shift_subtree(id, dx, dy);
         }
-        // Full 2D transform list as one affine matrix about
-        // transform-origin. Painted geometry (x/y/rect size) becomes
-        // the axis-aligned bounding box; layout size is preserved.
-        if let Some(matrix) = self.transform_matrix(id, width, height) {
+        // Transform list as one 4x4 matrix about transform-origin,
+        // with parent perspective composed in. Painted geometry
+        // (x/y/rect size) becomes the projected axis-aligned bounding
+        // box; layout size is preserved (offsetWidth semantics).
+        if let Some(matrix) = self.transform_matrix3d(id, width, height) {
             let origin = self.transform_origin(id, width, height);
             let current = self.boxes.get(&id).copied().unwrap_or_default();
+            self.untransformed.insert(id, current);
             let ox = current.x + origin.0;
             let oy = current.y + origin.1;
-            let effective = mat_mul(
-                [1.0, 0.0, 0.0, 1.0, ox, oy],
-                mat_mul(matrix, [1.0, 0.0, 0.0, 1.0, -ox, -oy]),
+            let mut effective = mat4_mul(
+                mat4_translate(ox, oy, origin.2),
+                mat4_mul(matrix, mat4_translate(-ox, -oy, -origin.2)),
             );
-            if let Some(g) = self.boxes.get_mut(&id) {
-                g.transform = Some(effective);
+            // Parent perspective property: perspective-origin is
+            // relative to the parent border box.
+            if let Some(parent) = self.doc.parent(id).filter(|p| self.doc.is_element(*p)) {
+                if let Some(dist) = self.length(self.style(parent, "perspective"), None, fs)
+                    .filter(|d| *d > 0.0)
+                {
+                    let pbox = self.boxes.get(&parent).copied().unwrap_or_default();
+                    let porigin = self.transform_origin(parent, pbox.width, pbox.height);
+                    let px = pbox.x + porigin.0;
+                    let py = pbox.y + porigin.1;
+                    let mut persp = MAT4_IDENTITY;
+                    persp[14] = -1.0 / dist;
+                    effective = mat4_mul(
+                        mat4_translate(px, py, 0.0),
+                        mat4_mul(persp, mat4_mul(mat4_translate(-px, -py, 0.0), effective)),
+                    );
+                }
             }
-            self.apply_matrix_subtree(id, effective);
+            let is_3d = effective[2] != 0.0 || effective[6] != 0.0
+                || effective[8] != 0.0 || effective[9] != 0.0
+                || effective[11] != 0.0 || effective[14] != 0.0
+                || effective[10] != 1.0;
+            let backface = self.style(id, "backface-visibility") == "hidden"
+                && effective[10] < 0.0;
+            if let Some(g) = self.boxes.get_mut(&id) {
+                g.transform = Some([effective[0], effective[4], effective[1],
+                    effective[5], effective[3], effective[7]]);
+                if is_3d {
+                    g.transform3d = Some(effective);
+                }
+                g.backface_hidden = backface;
+            }
+            self.apply_projective_subtree(id, effective);
+            if self.boxes.get(&id).map(|g| g.backface_hidden).unwrap_or(false) {
+                if let Some(g) = self.boxes.get_mut(&id) {
+                    g.rect_width = 0.0;
+                    g.rect_height = 0.0;
+                }
+            }
         }
         (width, height)
     }
 
 
-    fn transform_origin(&self, id: NodeId, w: f64, h: f64) -> (f64, f64) {
+    fn transform_origin(&self, id: NodeId, w: f64, h: f64) -> (f64, f64, f64) {
         let raw = self.style(id, "transform-origin").trim().to_ascii_lowercase();
         let fs = self.font_size(id);
         let mut x = w / 2.0;
         let mut y = h / 2.0;
+        let mut z = 0.0f64;
         let mut seen_x = false;
+        let mut seen_y = false;
         for token in raw.split_whitespace() {
             match token {
                 "left" => { x = 0.0; seen_x = true; }
                 "right" => { x = w; seen_x = true; }
-                "top" => { y = 0.0; }
-                "bottom" => { y = h; }
+                "top" => { y = 0.0; seen_y = true; }
+                "bottom" => { y = h; seen_y = true; }
                 "center" => {
-                    if !seen_x { x = w / 2.0; seen_x = true; } else { y = h / 2.0; }
+                    if !seen_x { x = w / 2.0; seen_x = true; } else { y = h / 2.0; seen_y = true; }
                 }
                 other => {
                     if !seen_x {
                         x = self.length(other, Some(w), fs).unwrap_or(x);
                         seen_x = true;
-                    } else {
+                    } else if !seen_y {
                         y = self.length(other, Some(h), fs).unwrap_or(y);
+                        seen_y = true;
+                    } else {
+                        z = self.length(other, None, fs).unwrap_or(0.0);
                     }
                 }
             }
         }
-        (x, y)
+        (x, y, z)
     }
 
-    /// Parse a CSS transform list into one affine matrix [a,b,c,d,e,f]
-    /// mapping (x,y) to (a*x + c*y + e, b*x + d*y + f). Supports
-    /// translate/scale/rotate/skew/matrix/matrix3d (2D projection),
-    /// rotateX/rotateY as cosine foreshortening, perspective as identity
-    /// (no 3D projection in the geometry model).
-    fn transform_matrix(&self, id: NodeId, w: f64, h: f64) -> Option<[f64; 6]> {
+    /// Parse a CSS transform list into one 4x4 row-major matrix.
+    /// Full 3D: translate3d/z, scale3d/z, rotateX/Y/Z and rotate3d
+    /// (axis-angle), perspective(), matrix3d (column-major input per
+    /// spec, transposed here), plus the 2D functions. Projection
+    /// happens when corners are mapped, so perspective foreshortening
+    /// is real, not a cosine approximation.
+    fn transform_matrix3d(&self, id: NodeId, w: f64, h: f64) -> Option<Mat4> {
         let raw = self.style(id, "transform").trim().to_ascii_lowercase();
+        let parent_perspective = self.doc.parent(id)
+            .filter(|p| self.doc.is_element(*p))
+            .map(|p| self.style(p, "perspective").trim() != "none"
+                && !self.style(p, "perspective").trim().is_empty())
+            .unwrap_or(false);
         if raw.is_empty() || raw == "none" {
+            // Parent perspective alone does nothing without a transform
+            // (translateZ etc. come through the transform list).
+            let _ = parent_perspective;
             return None;
         }
         let fs = self.font_size(id);
         let len_x = |v: &str| self.length(v.trim(), Some(w), fs).unwrap_or(0.0);
         let len_y = |v: &str| self.length(v.trim(), Some(h), fs).unwrap_or(0.0);
+        let len_z = |v: &str| self.length(v.trim(), None, fs).unwrap_or(0.0);
         let angle = |v: &str| -> f64 {
             let v = v.trim();
             if let Some(n) = v.strip_suffix("deg") { n.parse::<f64>().unwrap_or(0.0).to_radians() }
@@ -771,7 +987,7 @@ impl<'a> Ctx<'a> {
         };
         let num = |v: &str| v.trim().trim_end_matches('%').parse::<f64>().unwrap_or(0.0)
             / if v.trim().ends_with('%') { 100.0 } else { 1.0 };
-        let mut result = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut result = MAT4_IDENTITY;
         let mut rest = raw.as_str();
         let mut any = false;
         while let Some(open) = rest.find('(') {
@@ -779,60 +995,116 @@ impl<'a> Ctx<'a> {
             let Some(close) = rest[open..].find(')') else { break };
             let args: Vec<&str> = rest[open + 1..open + close].split(',').collect();
             let arg = |i: usize| args.get(i).copied().unwrap_or("0");
-            let m: [f64; 6] = match name {
-                "translate" | "translate3d" => [1.0, 0.0, 0.0, 1.0, len_x(arg(0)), len_y(arg(1))],
-                "translatex" => [1.0, 0.0, 0.0, 1.0, len_x(arg(0)), 0.0],
-                "translatey" => [1.0, 0.0, 0.0, 1.0, 0.0, len_y(arg(0))],
-                "scale" | "scale3d" => {
-                    let sx = num(arg(0));
-                    let sy = if args.len() > 1 { num(arg(1)) } else { sx };
-                    [sx, 0.0, 0.0, sy, 0.0, 0.0]
+            let mut m = MAT4_IDENTITY;
+            match name {
+                "translate" => { m[3] = len_x(arg(0)); m[7] = len_y(arg(1)); }
+                "translate3d" => { m[3] = len_x(arg(0)); m[7] = len_y(arg(1)); m[11] = len_z(arg(2)); }
+                "translatex" => m[3] = len_x(arg(0)),
+                "translatey" => m[7] = len_y(arg(0)),
+                "translatez" => m[11] = len_z(arg(0)),
+                "scale" => {
+                    m[0] = num(arg(0));
+                    m[5] = if args.len() > 1 { num(arg(1)) } else { m[0] };
                 }
-                "scalex" => [num(arg(0)), 0.0, 0.0, 1.0, 0.0, 0.0],
-                "scaley" => [1.0, 0.0, 0.0, num(arg(0)), 0.0, 0.0],
+                "scale3d" => { m[0] = num(arg(0)); m[5] = num(arg(1)); m[10] = num(arg(2)); }
+                "scalex" => m[0] = num(arg(0)),
+                "scaley" => m[5] = num(arg(0)),
+                "scalez" => m[10] = num(arg(0)),
                 "rotate" | "rotatez" => {
                     let a = angle(arg(0));
-                    [a.cos(), a.sin(), -a.sin(), a.cos(), 0.0, 0.0]
+                    m[0] = a.cos(); m[1] = -a.sin(); m[4] = a.sin(); m[5] = a.cos();
                 }
-                "rotatex" => [1.0, 0.0, 0.0, angle(arg(0)).cos(), 0.0, 0.0],
-                "rotatey" => [angle(arg(0)).cos(), 0.0, 0.0, 1.0, 0.0, 0.0],
-                "skew" => [1.0, angle(arg(1)).tan(), angle(arg(0)).tan(), 1.0, 0.0, 0.0],
-                "skewx" => [1.0, 0.0, angle(arg(0)).tan(), 1.0, 0.0, 0.0],
-                "skewy" => [1.0, angle(arg(0)).tan(), 0.0, 1.0, 0.0, 0.0],
-                "matrix" => [num(arg(0)), num(arg(1)), num(arg(2)), num(arg(3)), num(arg(4)), num(arg(5))],
-                "matrix3d" => [num(arg(0)), num(arg(1)), num(arg(4)), num(arg(5)), num(arg(12)), num(arg(13))],
-                "perspective" => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                _ => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            };
-            result = mat_mul(result, m);
+                "rotatex" => {
+                    let a = angle(arg(0));
+                    m[5] = a.cos(); m[6] = -a.sin(); m[9] = a.sin(); m[10] = a.cos();
+                }
+                "rotatey" => {
+                    let a = angle(arg(0));
+                    m[0] = a.cos(); m[2] = a.sin(); m[8] = -a.sin(); m[10] = a.cos();
+                }
+                "rotate3d" => {
+                    let (mut x, mut y, mut z) = (num(arg(0)), num(arg(1)), num(arg(2)));
+                    let len = (x * x + y * y + z * z).sqrt();
+                    if len > 0.0 {
+                        x /= len; y /= len; z /= len;
+                        let a = angle(arg(3));
+                        let (c, s) = (a.cos(), a.sin());
+                        let t = 1.0 - c;
+                        m = [
+                            t*x*x + c, t*x*y - s*z, t*x*z + s*y, 0.0,
+                            t*x*y + s*z, t*y*y + c, t*y*z - s*x, 0.0,
+                            t*x*z - s*y, t*y*z + s*x, t*z*z + c, 0.0,
+                            0.0, 0.0, 0.0, 1.0,
+                        ];
+                    }
+                }
+                "skew" => { m[1] = angle(arg(0)).tan(); m[4] = angle(arg(1)).tan(); }
+                "skewx" => m[1] = angle(arg(0)).tan(),
+                "skewy" => m[4] = angle(arg(0)).tan(),
+                "matrix" => {
+                    m[0] = num(arg(0)); m[4] = num(arg(1));
+                    m[1] = num(arg(2)); m[5] = num(arg(3));
+                    m[3] = num(arg(4)); m[7] = num(arg(5));
+                }
+                "matrix3d" => {
+                    // Spec input is column-major.
+                    for c in 0..4 {
+                        for r in 0..4 {
+                            m[r * 4 + c] = num(arg(c * 4 + r));
+                        }
+                    }
+                }
+                "perspective" => {
+                    let d = len_z(arg(0));
+                    if d > 0.0 { m[14] = -1.0 / d; }
+                }
+                _ => {}
+            }
+            result = mat4_mul(result, m);
             any = true;
             rest = &rest[open + close + 1..];
         }
-        if any && result != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+        if any && result != MAT4_IDENTITY {
             Some(result)
         } else {
             None
         }
     }
 
-    fn apply_matrix_subtree(&mut self, id: NodeId, m: [f64; 6]) {
+    /// Project a subtree through a 4x4 matrix: corners map with
+    /// perspective divide, geometry becomes the projected AABB.
+    /// Descendants with their own 3D transform under a preserve-3d
+    /// ancestor compose parent * child against their pre-transform
+    /// box instead of flattening twice.
+    fn apply_projective_subtree(&mut self, id: NodeId, m: Mat4) {
+        let preserve = self.style(id, "transform-style") == "preserve-3d";
         let mut all = vec![id];
         all.extend(self.doc.descendants(id));
         for node in all {
+            let composed = if preserve && node != id {
+                self.boxes.get(&node).and_then(|g| g.transform3d)
+                    .and_then(|child| self.untransformed.get(&node)
+                        .map(|orig| (mat4_mul(m, child), *orig)))
+            } else {
+                None
+            };
             if let Some(g) = self.boxes.get_mut(&node) {
                 if g.width > 0.0 || g.height > 0.0 {
-                    let rw = if g.rect_width > 0.0 { g.rect_width } else { g.width };
-                    let rh = if g.rect_height > 0.0 { g.rect_height } else { g.height };
-                    let corners = [
-                        (g.x, g.y), (g.x + rw, g.y), (g.x, g.y + rh), (g.x + rw, g.y + rh),
-                    ];
+                    let (matrix, bx, by, bw, bh) = match composed {
+                        Some((matrix, orig)) => (matrix, orig.x, orig.y, orig.width, orig.height),
+                        None => {
+                            let rw = if g.rect_width > 0.0 { g.rect_width } else { g.width };
+                            let rh = if g.rect_height > 0.0 { g.rect_height } else { g.height };
+                            (m, g.x, g.y, rw, rh)
+                        }
+                    };
+                    let corners = [(bx, by), (bx + bw, by), (bx, by + bh), (bx + bw, by + bh)];
                     let mut min_x = f64::INFINITY;
                     let mut min_y = f64::INFINITY;
                     let mut max_x = f64::NEG_INFINITY;
                     let mut max_y = f64::NEG_INFINITY;
                     for (px, py) in corners {
-                        let tx = m[0] * px + m[2] * py + m[4];
-                        let ty = m[1] * px + m[3] * py + m[5];
+                        let (tx, ty) = mat4_project(matrix, px, py, 0.0);
                         min_x = min_x.min(tx); max_x = max_x.max(tx);
                         min_y = min_y.min(ty); max_y = max_y.max(ty);
                     }
@@ -850,8 +1122,7 @@ impl<'a> Ctx<'a> {
                     let mut max_x = f64::NEG_INFINITY;
                     let mut max_y = f64::NEG_INFINITY;
                     for (px, py) in corners {
-                        let tx = m[0] * px + m[2] * py + m[4];
-                        let ty = m[1] * px + m[3] * py + m[5];
+                        let (tx, ty) = mat4_project(m, px, py, 0.0);
                         min_x = min_x.min(tx); max_x = max_x.max(tx);
                         min_y = min_y.min(ty); max_y = max_y.max(ty);
                     }
@@ -905,9 +1176,12 @@ impl<'a> Ctx<'a> {
     }
 
     /// Multi-column layout: segments (block children, inline runs) are
-    /// measured at column width, balanced across columns with
-    /// break-inside avoidance per segment, column-span: all breaks the
-    /// column row at full width. Inline runs do not split mid-run.
+    /// measured at column width and balanced across columns.
+    /// Inline runs split at line granularity across columns (with
+    /// orphans/widows respected); block segments stay whole unless
+    /// they are themselves multicol. column-span: all breaks the
+    /// column row at full width. Column rules are recorded as
+    /// geometry on the container.
     fn layout_multicol(&mut self, id: NodeId, cx: f64, cy: f64, cw: f64, ch: Option<f64>) -> f64 {
         let fs = self.font_size(id);
         let gap = {
@@ -934,8 +1208,8 @@ impl<'a> Ctx<'a> {
 
         // Segment the children: inline runs together, block children
         // alone, spanners alone at full width.
-        struct Segment { nodes: Vec<NodeId>, span_all: bool, break_before: bool }
-        let children = self.doc.children(id);
+        struct Segment { nodes: Vec<NodeId>, span_all: bool, break_before: bool, inline: bool }
+        let children = self.effective_children(id);
         let mut segments: Vec<Segment> = Vec::new();
         let mut index = 0;
         while index < children.len() {
@@ -949,6 +1223,7 @@ impl<'a> Ctx<'a> {
                     nodes: vec![child],
                     span_all: self.style(child, "column-span") == "all",
                     break_before: matches!(self.style(child, "break-before"), "column" | "page" | "all"),
+                    inline: false,
                 });
                 index += 1;
             } else {
@@ -966,7 +1241,7 @@ impl<'a> Ctx<'a> {
                     index += 1;
                 }
                 if !run.is_empty() {
-                    segments.push(Segment { nodes: run, span_all: false, break_before: false });
+                    segments.push(Segment { nodes: run, span_all: false, break_before: false, inline: true });
                 }
             }
         }
@@ -978,37 +1253,89 @@ impl<'a> Ctx<'a> {
                 return;
             }
             // Measure each segment at column width (provisional origin).
+            // Inline segments also record their line boxes so they can
+            // split across columns at line granularity.
             let mut heights: Vec<f64> = Vec::new();
+            let mut lines: Vec<Vec<(f64, f64)>> = Vec::new(); // (top, height)
             for segment in group.iter() {
                 let h = ctx.layout_block_children_of(id, &segment.nodes, 0.0, 0.0, col_w, ch);
                 heights.push(h);
+                if segment.inline && h > 0.0 {
+                    let mut tops: Vec<f64> = Vec::new();
+                    let mut all: Vec<NodeId> = segment.nodes.clone();
+                    for node in &segment.nodes {
+                        all.extend(ctx.doc.descendants(*node));
+                    }
+                    for node in all {
+                        if let Some(frags) = ctx.fragments.get(&node) {
+                            for f in frags {
+                                if !tops.iter().any(|t| (t - f.y).abs() < 0.5) {
+                                    tops.push(f.y);
+                                }
+                            }
+                        }
+                    }
+                    tops.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let mut seg_lines: Vec<(f64, f64)> = tops.iter().enumerate().map(|(i, top)| {
+                        let next = tops.get(i + 1).copied().unwrap_or(h);
+                        (*top, (next - top).max(0.0))
+                    }).collect();
+                    if seg_lines.is_empty() {
+                        seg_lines.push((0.0, h));
+                    }
+                    lines.push(seg_lines);
+                } else {
+                    lines.push(Vec::new());
+                }
             }
-            let fill_auto = ctx.style(id, "column-fill") == "auto" && ch.is_some();
-            let target = if fill_auto {
-                ch.unwrap()
-            } else {
-                // Balance: smallest column height that packs into n
-                // columns (greedy, break-before forces a new column).
-                let total: f64 = heights.iter().sum();
-                let mut lo = heights.iter().cloned().fold(0.0, f64::max);
-                let mut hi = total.max(lo);
-                let packs = |limit: f64, group: &[Segment], heights: &[f64]| -> usize {
-                    let mut cols = 1usize;
-                    let mut used = 0.0f64;
-                    for (i, h) in heights.iter().enumerate() {
-                        if (group[i].break_before && used > 0.0)
-                            || (used > 0.0 && used + h > limit + 0.5)
-                        {
+            let orphans: usize = ctx.style(id, "orphans").trim().parse().unwrap_or(2);
+            let widows: usize = ctx.style(id, "widows").trim().parse().unwrap_or(2);
+            // Simulate packing into columns at a height limit; inline
+            // segments split by lines, blocks stay whole.
+            let packs = |limit: f64, group: &[Segment], heights: &[f64],
+                         lines: &[Vec<(f64, f64)>]| -> usize {
+                let mut cols = 1usize;
+                let mut used = 0.0f64;
+                for (i, h) in heights.iter().enumerate() {
+                    if group[i].break_before && used > 0.0 {
+                        cols += 1;
+                        used = 0.0;
+                    }
+                    if group[i].inline && !lines[i].is_empty() {
+                        for (_, lh) in &lines[i] {
+                            if used > 0.0 && used + lh > limit + 0.5 {
+                                cols += 1;
+                                used = 0.0;
+                            }
+                            used += lh;
+                        }
+                    } else {
+                        if used > 0.0 && used + h > limit + 0.5 {
                             cols += 1;
                             used = 0.0;
                         }
                         used += h;
                     }
-                    cols
-                };
+                }
+                cols
+            };
+            let fill_auto = ctx.style(id, "column-fill") == "auto" && ch.is_some();
+            let target = if fill_auto {
+                ch.unwrap()
+            } else {
+                let total: f64 = heights.iter().sum();
+                let mut lo = (total / n as f64).max(0.0);
+                for (i, h) in heights.iter().enumerate() {
+                    if group[i].inline {
+                        for (_, lh) in &lines[i] { lo = lo.max(*lh); }
+                    } else {
+                        lo = lo.max(*h);
+                    }
+                }
+                let mut hi = total.max(lo);
                 for _ in 0..40 {
                     let mid = (lo + hi) / 2.0;
-                    if packs(mid, group, &heights) <= n {
+                    if packs(mid, group, &heights, &lines) <= n {
                         hi = mid;
                     } else {
                         lo = mid;
@@ -1016,24 +1343,123 @@ impl<'a> Ctx<'a> {
                 }
                 hi
             };
+            // Assign every unit (block segment or inline line) to a
+            // column first, so orphans/widows can pull lines back.
+            // assignment[i] = per-unit (column, used_before).
+            let mut assignment: Vec<Vec<(usize, f64)>> = Vec::new();
             let mut col = 0usize;
             let mut col_used = 0.0f64;
             let mut max_used = 0.0f64;
-            for (i, segment) in group.drain(..).enumerate() {
-                let h = heights[i];
-                if (segment.break_before && col_used > 0.0)
-                    || (col_used > 0.0 && col_used + h > target + 0.5)
-                {
+            for (i, segment) in group.iter().enumerate() {
+                if segment.break_before && col_used > 0.0 {
                     col += 1;
                     col_used = 0.0;
                 }
-                let dx = cx + col as f64 * (col_w + gap);
-                let dy = cy + *total_h + col_used;
-                for node in &segment.nodes {
-                    ctx.shift_subtree(*node, dx, dy);
+                let mut units: Vec<(usize, f64)> = Vec::new();
+                if segment.inline && !lines[i].is_empty() {
+                    let total_lines = lines[i].len();
+                    let mut placed_here = 0usize;
+                    for (li, (_, lh)) in lines[i].iter().enumerate() {
+                        if col_used > 0.0 && col_used + lh > target + 0.5 {
+                            // Widows: do not leave fewer than `widows`
+                            // lines for the next column if this column
+                            // can spare lines above the orphans floor.
+                            let remaining = total_lines - li;
+                            if remaining < widows && placed_here > orphans {
+                                let pull = (widows - remaining).min(placed_here - orphans);
+                                for unit in units.iter_mut().rev().take(pull) {
+                                    unit.0 = col + 1;
+                                }
+                                // Recompute used offsets for pulled lines.
+                                let mut offset = 0.0;
+                                for (k, unit) in units.iter_mut().enumerate() {
+                                    if unit.0 == col + 1 {
+                                        unit.1 = offset;
+                                        offset += lines[i][k].1;
+                                    }
+                                }
+                                col += 1;
+                                col_used = offset;
+                                placed_here = pull;
+                                max_used = max_used.max(col_used);
+                                if col_used + lh <= target + 0.5 {
+                                    units.push((col, col_used));
+                                    col_used += lh;
+                                    placed_here += 1;
+                                    max_used = max_used.max(col_used);
+                                    continue;
+                                }
+                            } else {
+                                col += 1;
+                                col_used = 0.0;
+                                placed_here = 0;
+                            }
+                        }
+                        units.push((col, col_used));
+                        col_used += lh;
+                        placed_here += 1;
+                        max_used = max_used.max(col_used);
+                    }
+                } else {
+                    let h = heights[i];
+                    if col_used > 0.0 && col_used + h > target + 0.5 {
+                        col += 1;
+                        col_used = 0.0;
+                    }
+                    units.push((col, col_used));
+                    col_used += h;
+                    max_used = max_used.max(col_used);
                 }
-                col_used += h;
-                max_used = max_used.max(col_used);
+                assignment.push(units);
+            }
+            let cols_used = col + 1;
+            let group_top = *total_h;
+            for (i, segment) in group.drain(..).enumerate() {
+                if segment.inline && !lines[i].is_empty() {
+                    for (li, (top, lh)) in lines[i].iter().enumerate() {
+                        let (unit_col, used_before) = assignment[i][li];
+                        let dx = cx + unit_col as f64 * (col_w + gap);
+                        let dy = cy + group_top + used_before - top;
+                        ctx.shift_region(&segment.nodes, *top, top + lh, dx, dy);
+                    }
+                    ctx.recompute_inline_unions(&segment.nodes);
+                } else {
+                    let (unit_col, used_before) = assignment[i][0];
+                    let dx = cx + unit_col as f64 * (col_w + gap);
+                    let dy = cy + group_top + used_before;
+                    for node in &segment.nodes {
+                        ctx.shift_subtree(*node, dx, dy);
+                    }
+                }
+            }
+            // Column rule geometry between used columns.
+            let rule_style = ctx.style(id, "column-rule-style").trim().to_string();
+            if !matches!(rule_style.as_str(), "" | "none" | "hidden") && cols_used > 1 {
+                let rule_w = match ctx.style(id, "column-rule-width").trim() {
+                    "thin" => 1.0,
+                    "thick" => 5.0,
+                    "medium" | "" => 3.0,
+                    other => ctx.length(other, None, fs).unwrap_or(3.0),
+                };
+                let rule_color = {
+                    let c = ctx.style(id, "column-rule-color").trim().to_string();
+                    if c.is_empty() || c == "currentcolor" {
+                        ctx.style(id, "color").to_string()
+                    } else { c }
+                };
+                let rule_h = if fill_auto { target } else { max_used };
+                let rules = ctx.column_rules.entry(id).or_default();
+                for c in 0..cols_used - 1 {
+                    rules.push(ColumnRule {
+                        x: cx + (c + 1) as f64 * col_w + c as f64 * gap
+                            + gap / 2.0 - rule_w / 2.0,
+                        y: cy + group_top,
+                        width: rule_w,
+                        height: rule_h,
+                        style: rule_style.clone(),
+                        color: rule_color.clone(),
+                    });
+                }
             }
             *total_h += if fill_auto { target } else { max_used };
         };
@@ -1067,7 +1493,45 @@ impl<'a> Ctx<'a> {
             self.layout_block_children(id, 0.0, 0.0, virtual_w, Some(cw))
         };
         let rl = writing.contains("rl");
-        for node in self.doc.descendants(id) {
+        // Mixed orientation: a nested horizontal-tb subtree keeps its
+        // physical orientation. Its root is placed in the column flow
+        // (block offset becomes the column position) and descendants
+        // keep their relative offsets untransposed.
+        let descendants = self.doc.descendants(id);
+        let mut horizontal_roots: Vec<NodeId> = Vec::new();
+        for node in &descendants {
+            if !self.doc.is_element(*node) {
+                continue;
+            }
+            let wm = self.style(*node, "writing-mode");
+            let parent_wm = self.doc.parent(*node)
+                .map(|parent| self.style(parent, "writing-mode").to_string())
+                .unwrap_or_default();
+            let parent_vertical = parent_wm.starts_with("vertical")
+                || parent_wm.starts_with("sideways");
+            if parent_vertical && (wm == "horizontal-tb" || wm.is_empty() && false) {
+                horizontal_roots.push(*node);
+            }
+        }
+        // Virtual box of each horizontal root, captured before moving.
+        let root_virtual: Vec<(NodeId, Geometry)> = horizontal_roots.iter()
+            .filter_map(|root| self.boxes.get(root).map(|g| (*root, *g)))
+            .collect();
+        let horizontal_of = |node: NodeId, doc: &Document| -> Option<NodeId> {
+            let mut current = Some(node);
+            while let Some(n) = current {
+                if horizontal_roots.contains(&n) {
+                    return Some(n);
+                }
+                if n == id {
+                    return None;
+                }
+                current = doc.parent(n);
+            }
+            None
+        };
+        for node in descendants {
+            let hroot = horizontal_of(node, self.doc);
             if let Some(g) = self.boxes.get_mut(&node) {
                 let (vx, vy) = (g.x, g.y);
                 let (vw, vh) = (g.width, g.height);
@@ -1075,24 +1539,41 @@ impl<'a> Ctx<'a> {
                     if g.rect_width > 0.0 { g.rect_width } else { vw },
                     if g.rect_height > 0.0 { g.rect_height } else { vh },
                 );
-                g.x = if rl { cx + cw - (vy + vrh) } else { cx + vy };
-                g.y = cy + vx;
-                g.width = vh;
-                g.height = vw;
-                g.rect_width = vrh;
-                g.rect_height = vrw;
-                std::mem::swap(&mut g.content_width, &mut g.content_height);
-                std::mem::swap(&mut g.client_width, &mut g.client_height);
-                std::mem::swap(&mut g.scroll_width, &mut g.scroll_height);
-                std::mem::swap(&mut g.overflow_x, &mut g.overflow_y);
+                if let Some(root) = hroot {
+                    let rv = root_virtual.iter().find(|(r, _)| *r == root)
+                        .map(|(_, g)| *g).unwrap_or_default();
+                    let root_x = if rl { cx + cw - (rv.y + rv.height) } else { cx + rv.y };
+                    g.x = root_x + (vx - rv.x);
+                    g.y = cy + rv.x + (vy - rv.y);
+                    // Size and orientation preserved.
+                } else {
+                    g.x = if rl { cx + cw - (vy + vrh) } else { cx + vy };
+                    g.y = cy + vx;
+                    g.width = vh;
+                    g.height = vw;
+                    g.rect_width = vrh;
+                    g.rect_height = vrw;
+                    std::mem::swap(&mut g.content_width, &mut g.content_height);
+                    std::mem::swap(&mut g.client_width, &mut g.client_height);
+                    std::mem::swap(&mut g.scroll_width, &mut g.scroll_height);
+                    std::mem::swap(&mut g.overflow_x, &mut g.overflow_y);
+                }
             }
             if let Some(frags) = self.fragments.get_mut(&node) {
                 for f in frags.iter_mut() {
                     let old = *f;
-                    f.x = if rl { cx + cw - (old.y + old.h) } else { cx + old.y };
-                    f.y = cy + old.x;
-                    f.w = old.h;
-                    f.h = old.w;
+                    if let Some(root) = hroot {
+                        let rv = root_virtual.iter().find(|(r, _)| *r == root)
+                            .map(|(_, g)| *g).unwrap_or_default();
+                        let root_x = if rl { cx + cw - (rv.y + rv.height) } else { cx + rv.y };
+                        f.x = root_x + (old.x - rv.x);
+                        f.y = cy + rv.x + (old.y - rv.y);
+                    } else {
+                        f.x = if rl { cx + cw - (old.y + old.h) } else { cx + old.y };
+                        f.y = cy + old.x;
+                        f.w = old.h;
+                        f.h = old.w;
+                    }
                 }
             }
         }
@@ -1223,7 +1704,7 @@ impl<'a> Ctx<'a> {
     /// First in-flow block child, or None when inline content, a float
     /// clearance, or nothing precedes it (margin cannot collapse through).
     fn first_inflow_block(&self, id: NodeId) -> Option<NodeId> {
-        for child in self.doc.children(id) {
+        for child in self.effective_children(id) {
             match &self.doc.get(child).map(|n| &n.kind) {
                 Some(NodeKind::Text(text)) => {
                     if !text.trim().is_empty() {
@@ -1249,7 +1730,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn last_inflow_block(&self, id: NodeId) -> Option<NodeId> {
-        for child in self.doc.children(id).into_iter().rev() {
+        for child in self.effective_children(id).into_iter().rev() {
             match &self.doc.get(child).map(|n| &n.kind) {
                 Some(NodeKind::Text(text)) => {
                     if !text.trim().is_empty() {
@@ -1288,7 +1769,7 @@ impl<'a> Ctx<'a> {
         if pad.vertical() > 0.0 || border.vertical() > 0.0 {
             return false;
         }
-        self.doc.children(id).into_iter().all(|child| match &self.doc.get(child).map(|n| &n.kind) {
+        self.effective_children(id).into_iter().all(|child| match &self.doc.get(child).map(|n| &n.kind) {
             Some(NodeKind::Text(text)) => text.trim().is_empty(),
             Some(NodeKind::Element(_)) => {
                 self.display(child) == "none"
@@ -1364,7 +1845,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn layout_block_children(&mut self, id: NodeId, cx: f64, cy: f64, cw: f64, ch: Option<f64>) -> f64 {
-        let children = self.doc.children(id);
+        let children = self.effective_children(id);
         self.layout_block_children_of(id, &children, cx, cy, cw, ch)
     }
 
@@ -1542,9 +2023,32 @@ impl<'a> Ctx<'a> {
                     let ws = ctx.style(parent, "white-space").to_string();
                     let preserve = matches!(ws.as_str(), "pre" | "pre-wrap" | "break-spaces");
                     let mut word = String::new();
+                    let vertical = {
+                        let wm = ctx.style(parent, "writing-mode");
+                        wm.starts_with("vertical") || wm.starts_with("sideways")
+                    };
+                    let orientation = if ctx.style(parent, "writing-mode").starts_with("sideways") {
+                        "sideways".to_string()
+                    } else {
+                        ctx.style(parent, "text-orientation").trim().to_string()
+                    };
                     let flush = |word: &mut String, items: &mut Vec<Item>| {
                         if !word.is_empty() {
-                            let w = font::measure(word, &tstyle);
+                            // Text orientation in vertical writing:
+                            // upright glyphs advance one em each along
+                            // the column; mixed keeps horizontal scripts
+                            // rotated (measured width) and vertical
+                            // scripts upright (one em).
+                            let w = if vertical && orientation == "upright" {
+                                word.chars().map(|c| if c == ' ' { fs / 2.0 } else { fs }).sum()
+                            } else if vertical && orientation != "sideways" {
+                                word.chars().map(|c| {
+                                    if font::is_full_width(c as u32) { fs }
+                                    else { font::measure(&c.to_string(), &tstyle) }
+                                }).sum()
+                            } else {
+                                font::measure(word, &tstyle)
+                            };
                             items.push(Item::Word { text: std::mem::take(word), w, h: lh, owners: owners.clone() });
                         }
                     };
@@ -1559,6 +2063,14 @@ impl<'a> Ctx<'a> {
                             } else if !matches!(items.last(), Some(Item::Space { .. }) | Some(Item::Break) | None) {
                                 items.push(Item::Space { w: space_w, owners: owners.clone() });
                             }
+                        } else if font::is_full_width(ch as u32)
+                            || (vertical && orientation == "upright")
+                        {
+                            // Ideographs and upright glyphs are their
+                            // own break opportunities.
+                            flush(&mut word, items);
+                            word.push(ch);
+                            flush(&mut word, items);
                         } else {
                             word.push(ch);
                         }
@@ -1578,7 +2090,7 @@ impl<'a> Ctx<'a> {
                     let display = ctx.display(node).to_string();
                     if display == "inline" && !ctx.is_replaced(node) {
                         owners.push(node);
-                        for child in ctx.doc.children(node) {
+                        for child in ctx.effective_children(node) {
                             collect(ctx, child, owners, items, container, width);
                         }
                         owners.pop();
@@ -1644,6 +2156,44 @@ impl<'a> Ctx<'a> {
                     extra_space = (avail_w - line_w) / spaces as f64;
                 }
                 _ => {}
+            }
+            // Bidi visual ordering of the line's items (UAX #9 L2 over
+            // item units; atomic boxes are object replacement chars).
+            {
+                let rtl_base = ctx.style(container, "direction") == "rtl";
+                let mut probe = String::new();
+                let mut spans: Vec<(usize, usize)> = Vec::new();
+                for item in line.iter() {
+                    let start = probe.chars().count();
+                    match item {
+                        Item::Word { text, .. } => probe.push_str(text),
+                        Item::Space { .. } => probe.push(' '),
+                        Item::Atomic { .. } => probe.push('\u{fffc}'),
+                        Item::Break => {}
+                    }
+                    spans.push((start, probe.chars().count()));
+                }
+                if rtl_base || probe.chars().any(|c| ('\u{0590}'..='\u{08ff}').contains(&c)) {
+                    let levels = font::bidi_levels(&probe, rtl_base);
+                    let mut item_levels: Vec<u8> = spans.iter()
+                        .map(|(a, b)| if a < b { levels[*a] } else { if rtl_base { 1 } else { 0 } })
+                        .collect();
+                    let max_level = item_levels.iter().copied().max().unwrap_or(0);
+                    let min_odd = item_levels.iter().copied().filter(|l| l % 2 == 1).min();
+                    if let Some(min_odd) = min_odd {
+                        for level in (min_odd..=max_level).rev() {
+                            let mut i = 0;
+                            while i < line.len() {
+                                if item_levels[i] >= level {
+                                    let start = i;
+                                    while i < line.len() && item_levels[i] >= level { i += 1; }
+                                    line[start..i].reverse();
+                                    item_levels[start..i].reverse();
+                                } else { i += 1; }
+                            }
+                        }
+                    }
+                }
             }
             let mut cx = start_x;
             for item in line.drain(..) {
@@ -1742,7 +2292,7 @@ impl<'a> Ctx<'a> {
                     scroll_width: max_x - min_x, scroll_height: max_y - min_y,
                     overflow_x: false, overflow_y: false,
                     rect_width: 0.0, rect_height: 0.0,
-                    transform: None,
+                    transform: None, transform3d: None, backface_hidden: false,
                 });
             }
         }
@@ -1751,7 +2301,7 @@ impl<'a> Ctx<'a> {
 
     fn flex_items(&mut self, id: NodeId) -> Vec<NodeId> {
         let mut items = Vec::new();
-        for child in self.doc.children(id) {
+        for child in self.effective_children(id) {
             match &self.doc.get(child).map(|n| &n.kind) {
                 Some(NodeKind::Element(_)) => {
                     if self.display(child) == "none" {
@@ -2045,7 +2595,7 @@ impl<'a> Ctx<'a> {
             parse_tracks(self.style(id, "grid-template-columns"))
         };
         let mut row_tracks = if subgrid_rows {
-            inherited.as_ref().map(|(_, rows)| rows.iter().map(|h| Track::Fixed(*h)).collect()).unwrap_or_default()
+            inherited.as_ref().map(|(_, rows)| rows.iter().map(|h| match h { Some(v) => Track::Fixed(*v), None => Track::Auto }).collect()).unwrap_or_default()
         } else {
             parse_tracks(self.style(id, "grid-template-rows"))
         };
@@ -2287,11 +2837,13 @@ impl<'a> Ctx<'a> {
             };
             // Hand this item's spanned tracks to a possible subgrid.
             let spanned_cols: Vec<f64> = col_widths[col..col + spans[j].0.min(cols - col)].to_vec();
-            let spanned_rows: Vec<f64> = (0..spans[j].1)
+            // Auto/fr parent rows hand over None: the subgrid sizes
+            // them from its own items and reports contributions back.
+            let spanned_rows: Vec<Option<f64>> = (0..spans[j].1)
                 .map(|r| match row_tracks.get(row + r) {
-                    Some(Track::Fixed(v)) => *v,
-                    Some(Track::Percent(p)) => ch.unwrap_or(0.0) * p / 100.0,
-                    _ => 0.0,
+                    Some(Track::Fixed(v)) => Some(*v),
+                    Some(Track::Percent(p)) => Some(ch.unwrap_or(0.0) * p / 100.0),
+                    _ => None,
                 })
                 .collect();
             self.pending_subgrid = Some((spanned_cols, spanned_rows));
@@ -2316,9 +2868,18 @@ impl<'a> Ctx<'a> {
                 Some(Track::Fr(f)) => fr_rows += f,
                 _ => {
                     let mut h = 0.0f64;
-                    for (j, _) in items.iter().enumerate() {
+                    for (j, item) in items.iter().enumerate() {
                         if placements[j].0 == r && spans[j].1 == 1 {
                             h = h.max(item_sizes[j].1);
+                        }
+                        // Subgrid spanning this row: its per-track
+                        // contribution sizes the auto parent track.
+                        if placements[j].0 <= r && r < placements[j].0 + spans[j].1 {
+                            if let Some(contrib) = self.subgrid_contributions.get(item) {
+                                if let Some(v) = contrib.get(r - placements[j].0) {
+                                    h = h.max(*v);
+                                }
+                            }
                         }
                     }
                     row_heights[r] = h;
@@ -2356,6 +2917,9 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
+        if subgrid_rows {
+            self.subgrid_contributions.insert(id, row_heights.clone());
+        }
         let row_y: Vec<f64> = {
             let mut ys = Vec::new();
             let mut acc = cy;
@@ -2378,11 +2942,30 @@ impl<'a> Ctx<'a> {
                 (Edges::default(), false, false)
             };
             let align = self.effective_align(*item, &align_items);
-            // Stretch height when auto.
-            if align == "stretch" && self.doc.is_element(*item)
+            // Stretch height when auto. A subgrid also relayouts when
+            // final parent tracks differ from its provisional auto
+            // sizing, so its rows align to the parent tracks.
+            let item_subgrid = self.doc.is_element(*item)
+                && (self.style(*item, "grid-template-rows").contains("subgrid")
+                    || self.style(*item, "grid-template-columns").contains("subgrid"));
+            let subgrid_mismatch = item_subgrid && self.subgrid_contributions.get(item)
+                .map(|contrib| contrib.iter().enumerate().any(|(r, v)| {
+                    row_heights.get(row + r).map(|h| (h - v).abs() > 0.5).unwrap_or(false)
+                }))
+                .unwrap_or(false);
+            if self.doc.is_element(*item)
                 && self.length(self.style(*item, "height"), ch, self.font_size(*item)).is_none()
-                && (item_sizes[j].1 - margin.vertical() - span_h).abs() > 0.5
+                && ((align == "stretch"
+                    && (item_sizes[j].1 - margin.vertical() - span_h).abs() > 0.5)
+                    || subgrid_mismatch)
             {
+                if item_subgrid {
+                    let spanned_cols: Vec<f64> = col_widths[col..col + spans[j].0.min(cols - col)].to_vec();
+                    let spanned_rows: Vec<Option<f64>> = (0..spans[j].1)
+                        .map(|r| row_heights.get(row + r).copied())
+                        .collect();
+                    self.pending_subgrid = Some((spanned_cols, spanned_rows));
+                }
                 let pad = self.edges(*item, "padding", cw);
                 let border = self.borders(*item);
                 let current_w = self.boxes.get(item).map(|g| g.content_width).unwrap_or(0.0);
@@ -2391,6 +2974,7 @@ impl<'a> Ctx<'a> {
                     forced_content_h: Some((span_h - margin.vertical() - pad.vertical() - border.vertical()).max(0.0)),
                     ..Default::default()
                 });
+                self.pending_subgrid = None;
                 item_sizes[j].1 = span_h;
             }
             let justify_self = self.style(*item, "justify-self").to_string();
@@ -2752,15 +3336,27 @@ fn collapse_margins(a: f64, b: f64) -> f64 {
     a.max(b).max(0.0) + a.min(b).min(0.0)
 }
 
-fn mat_mul(m: [f64; 6], n: [f64; 6]) -> [f64; 6] {
-    [
-        m[0] * n[0] + m[2] * n[1],
-        m[1] * n[0] + m[3] * n[1],
-        m[0] * n[2] + m[2] * n[3],
-        m[1] * n[2] + m[3] * n[3],
-        m[0] * n[4] + m[2] * n[5] + m[4],
-        m[1] * n[4] + m[3] * n[5] + m[5],
-    ]
+type Mat4 = [f64; 16];
+const MAT4_IDENTITY: Mat4 = [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0];
+fn mat4_mul(m: Mat4, n: Mat4) -> Mat4 {
+    let mut out = [0.0; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r * 4 + c] = (0..4).map(|k| m[r * 4 + k] * n[k * 4 + c]).sum();
+        }
+    }
+    out
+}
+fn mat4_translate(x: f64, y: f64, z: f64) -> Mat4 {
+    let mut m = MAT4_IDENTITY;
+    m[3] = x; m[7] = y; m[11] = z;
+    m
+}
+fn mat4_project(m: Mat4, x: f64, y: f64, z: f64) -> (f64, f64) {
+    let px = m[0] * x + m[1] * y + m[2] * z + m[3];
+    let py = m[4] * x + m[5] * y + m[6] * z + m[7];
+    let w = m[12] * x + m[13] * y + m[14] * z + m[15];
+    if w.abs() < 1e-9 { (px, py) } else { (px / w, py / w) }
 }
 
 fn is_block_level(display: &str) -> bool {
@@ -3197,6 +3793,116 @@ mod tests {
         assert!(by_id(&doc, &tree, "s").x > 150.0, "{}", by_id(&doc, &tree, "s").x);
         assert_eq!(by_id(&doc, &tree, "a").x, 150.0);
         assert_eq!(by_id(&doc, &tree, "b").x, 100.0);
+    }
+
+    #[test]
+    fn transforms_3d_perspective_and_backface() {
+        // perspective() + rotateX: projected height is foreshortened
+        // asymmetrically (near edge taller), not plain cosine.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #a{width:100px;height:100px;transform:perspective(200px) rotateX(60deg)}</style><div id=a></div>",
+        );
+        let a = by_id(&doc, &tree, "a");
+        assert!(a.transform3d.is_some());
+        assert!(a.rect_height < 60.0 && a.rect_height > 30.0, "{}", a.rect_height);
+        // Parent perspective + translateZ toward viewer scales up.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #p{perspective:200px;width:200px;height:200px}              #c{width:100px;height:100px;transform:translateZ(100px)}</style>             <div id=p><div id=c></div></div>",
+        );
+        let c = by_id(&doc, &tree, "c");
+        assert!(c.rect_width > 150.0, "translateZ scale {}", c.rect_width);
+        // rotateY(180deg) with backface hidden paints nothing.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #b{width:80px;height:40px;backface-visibility:hidden;transform:rotateY(180deg)}</style><div id=b></div>",
+        );
+        let b = by_id(&doc, &tree, "b");
+        assert!(b.backface_hidden);
+        assert_eq!(b.rect_width, 0.0);
+        assert_eq!(b.width, 80.0); // layout size preserved
+        // matrix3d column-major identity-with-translate.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #m{width:10px;height:10px;transform-origin:0 0;transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,30,40,0,1)}</style><div id=m></div>",
+        );
+        let m = by_id(&doc, &tree, "m");
+        assert_eq!((m.x, m.y), (30.0, 40.0));
+    }
+
+    #[test]
+    fn multicol_inline_split_and_column_rules() {
+        // One long inline run splits by lines across two columns;
+        // the span union covers both columns, rules are recorded.
+        let words = "word ".repeat(60);
+        let html = format!(
+            "<style>body{{margin:0}} #m{{column-count:2;column-gap:20px;width:420px;             line-height:20px;font-size:16px;column-rule:2px solid red}}</style>             <div id=m><span id=s>{words}</span></div>"
+        );
+        let (doc, tree) = layout(&html);
+        let m_id = doc.descendants(doc.root()).into_iter()
+            .find(|id| doc.attribute(*id, "id") == Some("m")).unwrap();
+        let rules = tree.column_rules.get(&m_id).cloned().unwrap_or_default();
+        assert_eq!(rules.len(), 1, "{rules:?}");
+        assert_eq!(rules[0].width, 2.0);
+        assert_eq!(rules[0].style, "solid");
+        assert!((rules[0].x - 209.0).abs() < 0.5, "{}", rules[0].x);
+        assert!(rules[0].height > 0.0);
+        let span = by_id(&doc, &tree, "s");
+        // Split: union spans both columns (width near container) and
+        // height is about half the unsplit run.
+        assert!(span.width > 300.0, "span union {}", span.width);
+        let m = by_id(&doc, &tree, "m");
+        assert!(m.height < span.height + 21.0);
+        assert!(m.height > 40.0, "balanced height {}", m.height);
+    }
+
+    #[test]
+    fn subgrid_auto_rows_size_parent_tracks() {
+        // Parent rows are auto; subgrid items size them per track and
+        // align to the parent tracks, sibling in row 2 lines up.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #g{display:grid;width:300px;grid-template-columns:100px 100px 100px}              #sub{display:grid;grid-column:span 2;grid-row:span 2;grid-template-columns:subgrid;grid-template-rows:subgrid} #a{grid-column:1} #b{grid-column:1;grid-row:2}              #a{height:30px} #b{height:50px} #c{height:20px}</style>             <div id=g><div id=sub><div id=a></div><div id=b></div></div><div id=c></div></div>",
+        );
+        let a = by_id(&doc, &tree, "a");
+        let b = by_id(&doc, &tree, "b");
+        let c = by_id(&doc, &tree, "c");
+        assert_eq!(a.y, 0.0);
+        // Row 1 is 30 tall (a), so b starts at y=30 in row 2.
+        assert_eq!(b.y, 30.0, "b y {}", b.y);
+        assert_eq!(c.y, 0.0);
+        assert_eq!(by_id(&doc, &tree, "sub").height, 80.0);
+    }
+
+    #[test]
+    fn writing_mode_mixed_orientation_and_upright() {
+        // Nested horizontal block inside vertical-rl keeps orientation.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #v{writing-mode:vertical-rl;width:200px;height:300px}              #h{writing-mode:horizontal-tb;width:100px;height:20px}</style>             <div id=v><div id=h></div></div>",
+        );
+        let h = by_id(&doc, &tree, "h");
+        assert_eq!((h.width, h.height), (100.0, 20.0));
+        // text-orientation upright: Latin glyphs advance 1em each down
+        // the column, so a 3-letter span is 48 tall at 16px.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #v{writing-mode:vertical-rl;text-orientation:upright;width:200px;height:300px;font-size:16px;line-height:20px}</style>             <div id=v><span id=s>abc</span></div>",
+        );
+        let span = by_id(&doc, &tree, "s");
+        assert!((span.height - 48.0).abs() < 1.0, "upright height {}", span.height);
+        // Mixed: CJK upright (1em), Latin rotated (measured).
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #v{writing-mode:vertical-rl;width:200px;height:300px;font-size:16px;line-height:20px}</style>             <div id=v><span id=s>\u{4e2d}\u{6587}</span></div>",
+        );
+        let span = by_id(&doc, &tree, "s");
+        assert!((span.height - 32.0).abs() < 1.0, "cjk height {}", span.height);
+    }
+
+    #[test]
+    fn bidi_inline_visual_order() {
+        // RTL paragraph: first logical span (Latin) paints right of
+        // the Hebrew span in visual order.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #r{direction:rtl;width:400px;font-size:16px}</style>             <div id=r><span id=a>abc</span> <span id=b>\u{05d0}\u{05d1}</span></div>",
+        );
+        let a = by_id(&doc, &tree, "a");
+        let b = by_id(&doc, &tree, "b");
+        assert!(a.x > b.x, "visual order a {} b {}", a.x, b.x);
     }
 
     #[test]

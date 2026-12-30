@@ -263,3 +263,81 @@ fn guest_initiated_relayout_via_host_entry() {
     assert_eq!(report["mismatches"], json!(0), "{report}");
     assert_eq!(e.eval("document.getElementById('a').getBoundingClientRect().height").unwrap(), json!(55));
 }
+
+#[test]
+fn declarative_shadow_dom_slot_layout_and_encapsulation() {
+    // Outer rule must not reach into shadow; :host and ::slotted do.
+    let html = "<!doctype html><style>body{margin:0} .inner{height:99px} \
+                #host{width:200px}</style>\
+                <div id=host><template shadowrootmode=open>\
+                <style>:host{display:block} .inner{height:30px} ::slotted(.light){height:12px}</style>\
+                <div class=inner id=inner></div><slot></slot></template>\
+                <div class=light id=light></div></div>";
+    let tree = parse_html_transfer(html, true);
+    let mut e = create_engine(no_host(), system_clock()).unwrap();
+    e.eval(&load_transfer_js(&tree)).unwrap();
+    // Template left the light tree; shadow root attached.
+    assert_eq!(e.eval("document.querySelector('template') === null").unwrap(), json!(true));
+    assert_eq!(e.eval("!!document.getElementById('host').shadowRoot").unwrap(), json!(true));
+    assert_eq!(
+        e.eval("document.getElementById('host').shadowRoot.querySelector('.inner').getBoundingClientRect().height").unwrap(),
+        json!(30)
+    );
+    // Slotted light child laid out below shadow content, styled by ::slotted.
+    assert_eq!(e.eval("document.getElementById('light').getBoundingClientRect().y").unwrap(), json!(30));
+    assert_eq!(e.eval("document.getElementById('light').getBoundingClientRect().height").unwrap(), json!(12));
+    assert_eq!(e.eval("document.getElementById('light').assignedSlot.tagName").unwrap(), json!("SLOT"));
+    assert_eq!(e.eval("document.getElementById('host').getBoundingClientRect().height").unwrap(), json!(42));
+}
+
+#[test]
+fn shadow_relayout_and_guest_stylesheet_resolver() {
+    let host = host_table(vec![relayout_host_entry(TransferOptions::default())]);
+    let html = "<!doctype html><link rel=stylesheet href=ext.css>\
+                <style>body{margin:0}</style><div id=host></div>";
+    let tree = parse_html_transfer(html, true);
+    let mut e = create_engine(host, system_clock()).unwrap();
+    e.eval(&load_transfer_js(&tree)).unwrap();
+    // Attach shadow in guest, mutate it, relayout guest-initiated with
+    // a guest-supplied external stylesheet map.
+    e.eval(
+        "const host=document.getElementById('host');\
+         const root=host.attachShadow({mode:'open'});\
+         root.innerHTML='<style>.box{height:25px}</style><div class=box id=box></div>';\
+         globalThis.box=root.querySelector('.box');",
+    ).unwrap();
+    let report = e.eval(
+        "globalThis.__stasisRelayout({stylesheets:{'ext.css':'#host{height:70px}'}})",
+    ).unwrap();
+    assert_eq!(report["mismatches"], json!(0), "{report}");
+    assert_eq!(e.eval("box.getBoundingClientRect().height").unwrap(), json!(25));
+    assert_eq!(e.eval("document.getElementById('host').getBoundingClientRect().height").unwrap(), json!(70));
+    // Mutate shadow content and relayout again: identity preserved.
+    e.eval("box.style.height='45px'").unwrap();
+    let report = e.eval("globalThis.__stasisRelayout()").unwrap();
+    assert_eq!(report["mismatches"], json!(0), "{report}");
+    assert_eq!(e.eval("box.getBoundingClientRect().height").unwrap(), json!(45));
+    assert_eq!(
+        e.eval("box===document.getElementById('host').shadowRoot.querySelector('.box')").unwrap(),
+        json!(true)
+    );
+    // Snapshot/restore keeps shadow geometry.
+    let snap = e.snapshot();
+    let host2 = host_table(vec![relayout_host_entry(TransferOptions::default())]);
+    let mut r = restore_engine(&[&snap], None, host2, system_clock()).unwrap();
+    assert_eq!(r.eval("box.getBoundingClientRect().height").unwrap(), json!(45));
+}
+
+#[test]
+fn guest_declarative_shadow_via_innerhtml() {
+    let mut e = create_engine(no_host(), system_clock()).unwrap();
+    e.eval(
+        "document.body.innerHTML='<div id=h><template shadowrootmode=open><p id=p>hi</p></template><span>light</span></div>';",
+    ).unwrap();
+    assert_eq!(e.eval("!!document.getElementById('h').shadowRoot").unwrap(), json!(true));
+    assert_eq!(
+        e.eval("document.getElementById('h').shadowRoot.querySelector('p').textContent").unwrap(),
+        json!("hi")
+    );
+    assert_eq!(e.eval("document.querySelector('template') === null").unwrap(), json!(true));
+}

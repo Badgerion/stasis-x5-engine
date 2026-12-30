@@ -622,6 +622,8 @@ struct TreeBuilder {
     frameset: Option<NodeId>,
     strip_first_newline: bool,
     seen_doctype: bool,
+    /// Declarative shadow templates: template node -> (host, mode).
+    shadow_templates: std::collections::HashMap<NodeId, (NodeId, String)>,
 }
 
 pub fn parse_document(input: &str) -> Document {
@@ -639,6 +641,7 @@ pub fn parse_document(input: &str) -> Document {
         frameset: None,
         strip_first_newline: false,
         seen_doctype: false,
+        shadow_templates: std::collections::HashMap::new(),
     };
     loop {
         tokenizer.allow_cdata = builder.in_foreign_content();
@@ -1435,10 +1438,26 @@ impl TreeBuilder {
                 tokenizer.mode = TextMode::RawText("noscript".to_string());
             }
             "template" => {
+                // Declarative shadow DOM: <template shadowrootmode>
+                // as a child of an element attaches a shadow root to
+                // that element; the template itself leaves the tree.
+                let shadow_mode = attributes.iter()
+                    .find(|(n, _)| n == "shadowrootmode")
+                    .map(|(_, v)| v.to_ascii_lowercase())
+                    .filter(|v| v == "open" || v == "closed");
+                let host = self.current().filter(|host| {
+                    self.doc.is_element(*host)
+                        && self.doc.element(*host)
+                            .map(|d| d.shadow_contents.is_none())
+                            .unwrap_or(false)
+                });
                 let template = self.insert_element("template", Namespace::Html, attributes, true);
                 let contents = self.doc.create_fragment();
                 if let Some(data) = self.doc.element_mut(template) {
                     data.template_contents = Some(contents);
+                }
+                if let (Some(mode), Some(host)) = (shadow_mode, host) {
+                    self.shadow_templates.insert(template, (host, mode));
                 }
                 self.active.push(Active::Marker);
             }
@@ -1679,8 +1698,24 @@ impl TreeBuilder {
             "template" => {
                 if self.stack.iter().any(|id| self.tag(*id) == "template") {
                     self.generate_implied_end_tags();
+                    let template = self.stack.iter().rev().copied()
+                        .find(|id| self.tag(*id) == "template");
                     self.pop_until_tag("template");
                     self.clear_active_to_marker();
+                    if let Some(template) = template {
+                        if let Some((host, mode)) = self.shadow_templates.remove(&template) {
+                            let contents = self.doc.element(template)
+                                .and_then(|d| d.template_contents);
+                            if let Some(contents) = contents {
+                                self.doc.set_parent(contents, Some(host));
+                                if let Some(data) = self.doc.element_mut(host) {
+                                    data.shadow_contents = Some(contents);
+                                    data.shadow_mode = Some(mode);
+                                }
+                            }
+                            self.doc.detach(template);
+                        }
+                    }
                 }
             }
             "applet" | "marquee" | "object" => {

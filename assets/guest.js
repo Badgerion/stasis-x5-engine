@@ -556,6 +556,7 @@ class StasisNode {
     __stasisSuppressMutations++;
     try { for (const node of nodes) target.appendChild(node); }
     finally { __stasisSuppressMutations--; }
+    processDeclarativeShadow(target);
     queueMutation({ type: 'childList', target: this, addedNodes: nodes, removedNodes: removed, previousSibling: null, nextSibling: null, attributeName: null, oldValue: null });
   }
 }
@@ -579,6 +580,25 @@ class StasisComment extends StasisNode {
 }
 class StasisDocumentFragment extends StasisNode {
   constructor() { super(11); this.nodeName = '#document-fragment'; this.host = null; this.mode = null; }
+}
+// Declarative shadow DOM in guest-parsed markup: a template with
+// shadowrootmode attaches to its parent and leaves the tree.
+function processDeclarativeShadow(root) {
+  for (const el of descendants(root, [])) {
+    if (el.tagName !== 'TEMPLATE') continue;
+    const mode = el._attrs.shadowrootmode;
+    if (mode !== 'open' && mode !== 'closed') continue;
+    const host = el.parentNode;
+    if (!host || host.nodeType !== 1 || host._shadowRoot) continue;
+    const shadow = host.attachShadow({ mode: mode });
+    const kids = el.content ? el.content.childNodes.slice() : el.childNodes.slice();
+    __stasisSuppressMutations++;
+    try { for (const kid of kids) shadow.appendChild(kid); }
+    finally { __stasisSuppressMutations--; }
+    const index = host.childNodes.indexOf(el);
+    if (index >= 0) host.childNodes.splice(index, 1);
+    el.parentNode = null;
+  }
 }
 function cloneNodeImpl(node, deep) {
   let copy;
@@ -859,6 +879,16 @@ class StasisElement extends StasisNode {
   get shadowRoot() {
     return this._shadowRoot && this._shadowRoot.mode === 'open' ? this._shadowRoot : null;
   }
+  get assignedSlot() { return assignedSlotOf(this); }
+  getHTML(options) {
+    const serializable = options && options.serializableShadowRoots;
+    return this.childNodes.map(n => serializeNode(n, serializable)).join('')
+      + (serializable && this._shadowRoot
+        ? '<template shadowrootmode="' + this._shadowRoot.mode + '">'
+          + this._shadowRoot.childNodes.map(n => serializeNode(n, serializable)).join('')
+          + '</template>'
+        : '');
+  }
   focus() {
     const doc = this.ownerDocument;
     if (doc) doc.activeElement = this;
@@ -946,6 +976,52 @@ class StasisHTMLElement extends StasisElement {
   set hidden(v) { if (v) this.setAttribute('hidden', ''); else this.removeAttribute('hidden'); }
   get tabIndex() { const v = parseInt(this._attrs.tabindex, 10); return isNaN(v) ? -1 : v; }
   set tabIndex(v) { this.setAttribute('tabindex', v); }
+  get open() { return this.hasAttribute('open'); }
+  set open(v) {
+    const was = this.hasAttribute('open');
+    if (v) this.setAttribute('open', ''); else this.removeAttribute('open');
+    if (this.tagName === 'DETAILS' && was !== !!v) {
+      this.dispatchEvent(new StasisEvent('toggle', { bubbles: false }));
+    }
+  }
+  get returnValue() { return this._returnValue || ''; }
+  set returnValue(v) { this._returnValue = String(v); }
+  show() {
+    if (this.tagName !== 'DIALOG') throw new Error('InvalidStateError: show on non-dialog');
+    if (this.open) throw new Error('InvalidStateError: dialog already open');
+    this.setAttribute('open', '');
+  }
+  showModal() {
+    if (this.tagName !== 'DIALOG') throw new Error('InvalidStateError: showModal on non-dialog');
+    if (this.open) throw new Error('InvalidStateError: dialog already open');
+    this._modal = true;
+    this.setAttribute('open', '');
+  }
+  close(returnValue) {
+    if (this.tagName !== 'DIALOG' || !this.open) return;
+    if (returnValue !== undefined) this._returnValue = String(returnValue);
+    this._modal = false;
+    this.removeAttribute('open');
+    this.dispatchEvent(new StasisEvent('close', { bubbles: false }));
+  }
+  showPopover() {
+    if (!this.hasAttribute('popover')) throw new Error('InvalidStateError: no popover attribute');
+    if (this._popoverOpen) throw new Error('InvalidStateError: popover already showing');
+    this._popoverOpen = true;
+    this.dispatchEvent(new StasisEvent('beforetoggle', { bubbles: false }));
+    this.dispatchEvent(new StasisEvent('toggle', { bubbles: false }));
+  }
+  hidePopover() {
+    if (!this._popoverOpen) return;
+    this._popoverOpen = false;
+    this.dispatchEvent(new StasisEvent('beforetoggle', { bubbles: false }));
+    this.dispatchEvent(new StasisEvent('toggle', { bubbles: false }));
+  }
+  togglePopover(force) {
+    const next = force !== undefined ? !!force : !this._popoverOpen;
+    if (next) this.showPopover(); else this.hidePopover();
+    return next;
+  }
 }
 function reflectString(el, attr) {
   return el._attrs[attr] || '';
@@ -1201,6 +1277,14 @@ class StasisHTMLSlotElement extends StasisHTMLElement {
     return assigned;
   }
   assignedElements(options) { return this.assignedNodes(options).filter(n => n.nodeType === 1); }
+}
+function assignedSlotOf(node) {
+  const parent = node.parentNode;
+  if (!parent || parent.nodeType !== 1 || !parent._shadowRoot) return null;
+  const name = node.nodeType === 1 ? (node._attrs.slot || '') : '';
+  const slots = descendants(parent._shadowRoot, [])
+    .filter(el => el.tagName === 'SLOT' && (el._attrs.name || '') === name);
+  return slots[0] || null;
 }
 class StasisFormData {
   constructor(form) {
@@ -1642,19 +1726,27 @@ function parseHTML(html, doc, contextTag) {
   }
   return roots;
 }
-function serializeNode(node) {
+function serializeNode(node, serializableShadowRoots) {
   if (node.nodeType === 3) {
     const parentTag = node.parentNode && node.parentNode.tagName;
     if (parentTag && RAW_TEXT_TAGS[parentTag]) return node.data;
     return escapeText(node.data);
   }
   if (node.nodeType === 8) return '<!--' + node.data + '-->';
-  if (node.nodeType === 11 || node.nodeType === 9) return node.childNodes.map(serializeNode).join('');
+  if (node.nodeType === 11 || node.nodeType === 9) {
+    return node.childNodes.map(n => serializeNode(n, serializableShadowRoots)).join('');
+  }
   const tag = node.localName || node.tagName.toLowerCase();
   const attrs = Object.keys(node._attrs).map(k => ' ' + k + '="' + escapeAttr(node._attrs[k]) + '"').join('');
   if (VOID_TAGS[node.tagName]) return '<' + tag + attrs + '>';
   const kids = (node.tagName === 'TEMPLATE' && node.content) ? node.content.childNodes : node.childNodes;
-  return '<' + tag + attrs + '>' + kids.map(serializeNode).join('') + '</' + tag + '>';
+  const shadow = serializableShadowRoots && node._shadowRoot
+    ? '<template shadowrootmode="' + node._shadowRoot.mode + '">'
+      + node._shadowRoot.childNodes.map(n => serializeNode(n, serializableShadowRoots)).join('')
+      + '</template>'
+    : '';
+  return '<' + tag + attrs + '>' + shadow
+    + kids.map(n => serializeNode(n, serializableShadowRoots)).join('') + '</' + tag + '>';
 }
 
 // ---- Computed style: inline plus simple stylesheet cascade, no layout ----
@@ -2167,7 +2259,12 @@ globalThis.__stasisLoadTransfer = function (tree) {
     } finally { __stasisSuppressMutations--; }
     if (node.computed) el._computedStyle = node.computed;
     if (node.geometry) el._geometry = node.geometry;
+    if (node.columnRules) el._columnRules = node.columnRules;
     for (const child of node.children || []) el.appendChild(build(child));
+    if (node.shadow) {
+      const root = el.attachShadow({ mode: node.shadowMode === 'closed' ? 'closed' : 'open' });
+      for (const child of node.shadow.children || []) root.appendChild(build(child));
+    }
     if (node.template) {
       const frag = build(node.template);
       const target = el.content || el;
@@ -2247,7 +2344,8 @@ globalThis.__stasisSerializeForRelayout = function () {
       }
     }
   } finally { __stasisSuppressMutations--; }
-  const html = '<!DOCTYPE html>' + (doc.documentElement ? doc.documentElement.outerHTML : '');
+  const html = '<!DOCTYPE html>' + (doc.documentElement
+    ? serializeNode(doc.documentElement, true) : '');
   return { html: html, viewport: doc._viewport || { width: globalThis.innerWidth || 1024, height: globalThis.innerHeight || 768 },
     dirty: !!globalThis.__stasisLayoutDirty };
 };
@@ -2271,8 +2369,10 @@ globalThis.__stasisApplyGeometry = function (tree) {
       }
       if (t.geometry) { g._geometry = t.geometry; applied++; }
       if (t.computed) g._computedStyle = t.computed;
+      if (t.columnRules) g._columnRules = t.columnRules;
       applyChildren(t.children, g);
       if (t.template && g.content) applyChildren(t.template.children, g.content);
+      if (t.shadow && g._shadowRoot) applyChildren(t.shadow.children, g._shadowRoot);
     }
   }
   applyChildren(tree.children, doc);
@@ -2288,10 +2388,12 @@ globalThis.__stasisApplyGeometry = function (tree) {
 // One-call relayout when the host registered __stasisRelayoutHost
 // (see relayout_host_entry in the Rust host). Without it, returns the
 // serialized document for host-driven relayout instead of guessing.
-globalThis.__stasisRelayout = function () {
+globalThis.__stasisRelayout = function (options) {
   const payload = globalThis.__stasisSerializeForRelayout();
   if (typeof globalThis.__stasisRelayoutHost === 'function') {
-    const tree = globalThis.__stasisRelayoutHost(payload.html, payload.viewport);
+    const extras = {};
+    if (options && options.stylesheets) extras.stylesheets = options.stylesheets;
+    const tree = globalThis.__stasisRelayoutHost(payload.html, payload.viewport, extras);
     return globalThis.__stasisApplyGeometry(tree);
   }
   return { dirty: payload.dirty, html: payload.html, viewport: payload.viewport, needsHost: true };

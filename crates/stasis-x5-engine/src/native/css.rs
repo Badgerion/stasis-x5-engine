@@ -21,6 +21,13 @@ pub struct Rule {
     pub selectors: Vec<ComplexSelector>,
     pub declarations: Vec<Declaration>,
     pub order: usize,
+    /// Shadow host scope: rules from a shadow tree's style elements
+    /// only match inside that tree (plus :host / ::slotted).
+    pub scope: Option<NodeId>,
+    /// Cascade layer index (first-mention order), None unlayered.
+    pub layer: Option<usize>,
+    /// @scope root/limit selectors.
+    pub scope_selector: Option<(Vec<ComplexSelector>, Option<Vec<ComplexSelector>>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +86,13 @@ enum Pseudo {
     AnyLink,
     Lang(String),
     Dir(String),
+    Scope,
+    Defined,
+    PlaceholderShown,
+    NthChildOf(i32, i32, Vec<ComplexSelector>, bool),
+    Host(Option<Vec<ComplexSelector>>),
+    HostContext(Option<Vec<ComplexSelector>>),
+    Slotted(Option<Vec<ComplexSelector>>),
     Never,
 }
 
@@ -123,6 +137,14 @@ fn compound_specificity(compound: &Compound) -> (u32, u32, u32) {
     for pseudo in &compound.pseudos {
         match pseudo {
             Pseudo::Where(_) => {}
+            Pseudo::NthChildOf(_, _, list, _) => {
+                spec.1 += 1;
+                let best = list.iter().map(|sel| sel.specificity()).max()
+                    .unwrap_or((0, 0, 0));
+                spec.0 += best.0;
+                spec.1 += best.1;
+                spec.2 += best.2;
+            }
             Pseudo::Not(list) | Pseudo::Is(list) => {
                 let best = list
                     .iter()
@@ -143,6 +165,18 @@ fn compound_specificity(compound: &Compound) -> (u32, u32, u32) {
                 spec.1 += best.1;
                 spec.2 += best.2;
             }
+            Pseudo::Host(inner) | Pseudo::HostContext(inner) | Pseudo::Slotted(inner)
+                if inner.is_some() =>
+            {
+                spec.1 += 1;
+                if let Some(list) = inner {
+                    let best = list.iter().map(|sel| sel.specificity()).max()
+                        .unwrap_or((0, 0, 0));
+                    spec.0 += best.0;
+                    spec.1 += best.1;
+                    spec.2 += best.2;
+                }
+            }
             _ => spec.1 += 1,
         }
     }
@@ -153,13 +187,27 @@ fn compound_specificity(compound: &Compound) -> (u32, u32, u32) {
 /// matching media query in the subset are entered, others are skipped
 /// as balanced blocks.
 pub fn parse_stylesheet(input: &str, order_start: usize) -> Vec<Rule> {
+    let mut layers = Vec::new();
+    parse_stylesheet_layered(input, order_start, &mut layers)
+}
+
+pub fn parse_stylesheet_layered(
+    input: &str,
+    order_start: usize,
+    layers: &mut Vec<String>,
+) -> Vec<Rule> {
     let cleaned = strip_comments(input);
     let mut parser = CssParser {
         input: cleaned,
         pos: 0,
         order: order_start,
+        layers: std::mem::take(layers),
+        layer: None,
+        scope_selector: None,
     };
-    parser.rules(false)
+    let rules = parser.rules(false);
+    *layers = parser.layers;
+    rules
 }
 
 pub fn parse_declarations(input: &str) -> Vec<Declaration> {
@@ -171,6 +219,9 @@ struct CssParser {
     input: String,
     pos: usize,
     order: usize,
+    layers: Vec<String>,
+    layer: Option<usize>,
+    scope_selector: Option<(Vec<ComplexSelector>, Option<Vec<ComplexSelector>>)>,
 }
 
 impl CssParser {
@@ -221,12 +272,17 @@ impl CssParser {
             let block = self.read_block();
             let selectors = parse_selector_list(&prelude);
             if !selectors.is_empty() {
+                let (declarations, nested) = self.expand_nested(&prelude, &block);
                 rules.push(Rule {
                     selectors,
-                    declarations: parse_declaration_block(&block),
+                    declarations,
                     order: self.order,
+                    scope: None,
+                    layer: self.layer,
+                    scope_selector: self.scope_selector.clone(),
                 });
                 self.order += 1;
+                rules.extend(nested);
             }
         }
         rules
@@ -248,6 +304,11 @@ impl CssParser {
         let prelude = self.input[self.pos..prelude_end].trim().to_string();
         if self.input.as_bytes()[prelude_end] == b';' {
             self.pos = prelude_end + 1;
+            if name == "layer" {
+                for layer_name in prelude.split(',') {
+                    self.register_layer(layer_name.trim());
+                }
+            }
             return Vec::new();
         }
         self.pos = prelude_end + 1;
@@ -270,12 +331,155 @@ impl CssParser {
                     self.rules(true)
                 }
             }
-            "layer" => self.rules(true),
+            "layer" => {
+                let index = if prelude.is_empty() {
+                    // Anonymous layer: unique each time.
+                    let anon = format!("\u{0}anon{}", self.layers.len());
+                    self.register_layer(&anon)
+                } else {
+                    self.register_layer(prelude.split(',').next().unwrap_or("").trim())
+                };
+                let previous = self.layer;
+                self.layer = Some(index);
+                let rules = self.rules(true);
+                self.layer = previous;
+                rules
+            }
+            "scope" => {
+                let parsed = parse_scope_prelude(&prelude);
+                let previous = self.scope_selector.take();
+                self.scope_selector = parsed;
+                let rules = self.rules(true);
+                self.scope_selector = previous;
+                rules
+            }
             _ => {
                 self.read_block();
                 Vec::new()
             }
         }
+    }
+
+    fn register_layer(&mut self, name: &str) -> usize {
+        if let Some(index) = self.layers.iter().position(|l| l == name) {
+            index
+        } else {
+            self.layers.push(name.to_string());
+            self.layers.len() - 1
+        }
+    }
+
+    /// Expand a style rule block: declarations for the parent plus
+    /// nested rules (& substitution, implicit descendant, nested
+    /// @media/@supports/@layer/@scope).
+    fn expand_nested(&mut self, parent: &str, block: &str) -> (Vec<Declaration>, Vec<Rule>) {
+        let mut declarations = Vec::new();
+        let mut rules = Vec::new();
+        for item in split_block_items(block) {
+            match item {
+                BlockItem::Declarations(text) => {
+                    declarations.extend(parse_declaration_block(&text));
+                }
+                BlockItem::Nested { prelude, block } => {
+                    let selector_text = expand_nested_selector(parent, &prelude);
+                    let selectors = parse_selector_list(&selector_text);
+                    if selectors.is_empty() {
+                        continue;
+                    }
+                    let (decls, nested) = self.expand_nested(&selector_text, &block);
+                    self.order += 1;
+                    rules.push(Rule {
+                        selectors,
+                        declarations: decls,
+                        order: self.order,
+                        scope: None,
+                        layer: self.layer,
+                        scope_selector: self.scope_selector.clone(),
+                    });
+                    rules.extend(nested);
+                }
+                BlockItem::At { name, prelude, block } => {
+                    match name.as_str() {
+                        "media" if media_matches(&prelude) => {
+                            let (decls, nested) = self.expand_nested(parent, &block);
+                            if !decls.is_empty() {
+                                self.order += 1;
+                                rules.push(Rule {
+                                    selectors: parse_selector_list(parent),
+                                    declarations: decls,
+                                    order: self.order,
+                                    scope: None,
+                                    layer: self.layer,
+                                    scope_selector: self.scope_selector.clone(),
+                                });
+                            }
+                            rules.extend(nested);
+                        }
+                        "supports" if !prelude.contains("selector(") => {
+                            let (decls, nested) = self.expand_nested(parent, &block);
+                            if !decls.is_empty() {
+                                self.order += 1;
+                                rules.push(Rule {
+                                    selectors: parse_selector_list(parent),
+                                    declarations: decls,
+                                    order: self.order,
+                                    scope: None,
+                                    layer: self.layer,
+                                    scope_selector: self.scope_selector.clone(),
+                                });
+                            }
+                            rules.extend(nested);
+                        }
+                        "layer" => {
+                            let index = if prelude.is_empty() {
+                                let anon = format!("\u{0}anon{}", self.layers.len());
+                                self.register_layer(&anon)
+                            } else {
+                                self.register_layer(prelude.trim())
+                            };
+                            let previous = self.layer;
+                            self.layer = Some(index);
+                            let (decls, nested) = self.expand_nested(parent, &block);
+                            self.layer = previous;
+                            if !decls.is_empty() {
+                                self.order += 1;
+                                rules.push(Rule {
+                                    selectors: parse_selector_list(parent),
+                                    declarations: decls,
+                                    order: self.order,
+                                    scope: None,
+                                    layer: Some(index),
+                                    scope_selector: self.scope_selector.clone(),
+                                });
+                            }
+                            rules.extend(nested);
+                        }
+                        "scope" => {
+                            let previous = self.scope_selector.take();
+                            self.scope_selector = parse_scope_prelude(&prelude)
+                                .or_else(|| Some((parse_selector_list(parent), None)));
+                            let (decls, nested) = self.expand_nested(parent, &block);
+                            let scope_selector = self.scope_selector.clone();
+                            self.scope_selector = previous;
+                            if !decls.is_empty() {
+                                self.order += 1;
+                                rules.push(Rule {
+                                    selectors: parse_selector_list(parent),
+                                    declarations: decls,
+                                    order: self.order,
+                                    scope: None,
+                                    layer: self.layer,
+                                    scope_selector,
+                                });
+                            }
+                            rules.extend(nested);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (declarations, rules)
     }
 
     fn find_top_level(&self, targets: &[char]) -> Option<usize> {
@@ -350,6 +554,199 @@ impl CssParser {
         self.pos = self.input.len();
         self.input[start..].to_string()
     }
+}
+
+enum BlockItem {
+    Declarations(String),
+    Nested { prelude: String, block: String },
+    At { name: String, prelude: String, block: String },
+}
+
+/// Split a declaration block into declaration runs and nested rules.
+fn split_block_items(block: &str) -> Vec<BlockItem> {
+    let bytes = block.as_bytes();
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut depth_paren = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut quote: Option<u8> = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(q) => {
+                if byte == b'\\' {
+                    index += 1;
+                } else if byte == q {
+                    quote = None;
+                }
+            }
+            None => match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'(' => depth_paren += 1,
+                b')' => depth_paren -= 1,
+                b'[' => depth_bracket += 1,
+                b']' => depth_bracket -= 1,
+                b'{' if depth_paren == 0 && depth_bracket == 0 => {
+                    // Declarations before the nested rule end at the
+                    // last top-level semicolon in this segment.
+                    let segment = &block[start..index];
+                    let mut last_semi = None;
+                    {
+                        let mut d_paren = 0i32;
+                        let mut d_bracket = 0i32;
+                        let mut q: Option<u8> = None;
+                        for (offset, b) in segment.bytes().enumerate() {
+                            match q {
+                                Some(quote) => {
+                                    if b == quote { q = None; }
+                                }
+                                None => match b {
+                                    b'"' | b'\'' => q = Some(b),
+                                    b'(' => d_paren += 1,
+                                    b')' => d_paren -= 1,
+                                    b'[' => d_bracket += 1,
+                                    b']' => d_bracket -= 1,
+                                    b';' if d_paren == 0 && d_bracket == 0 => {
+                                        last_semi = Some(offset);
+                                    }
+                                    _ => {}
+                                },
+                            }
+                        }
+                    }
+                    let prelude = match last_semi {
+                        Some(semi) => {
+                            let decls = segment[..semi].trim();
+                            if !decls.is_empty() {
+                                items.push(BlockItem::Declarations(decls.to_string()));
+                            }
+                            segment[semi + 1..].trim().to_string()
+                        }
+                        None => segment.trim().to_string(),
+                    };
+                    // Custom property with a block value is a declaration.
+                    if prelude.starts_with("--") && prelude.contains(':') {
+                        // Consume balanced block, keep scanning.
+                        let mut depth = 1i32;
+                        index += 1;
+                        while index < bytes.len() && depth > 0 {
+                            match bytes[index] {
+                                b'{' => depth += 1,
+                                b'}' => depth -= 1,
+                                _ => {}
+                            }
+                            index += 1;
+                        }
+                        continue;
+                    }
+                    // Balanced nested block.
+                    let block_start = index + 1;
+                    let mut depth = 1i32;
+                    index += 1;
+                    let mut inner_quote: Option<u8> = None;
+                    while index < bytes.len() && depth > 0 {
+                        let b = bytes[index];
+                        match inner_quote {
+                            Some(q) => {
+                                if b == b'\\' { index += 1; }
+                                else if b == q { inner_quote = None; }
+                            }
+                            None => match b {
+                                b'"' | b'\'' => inner_quote = Some(b),
+                                b'{' => depth += 1,
+                                b'}' => depth -= 1,
+                                _ => {}
+                            },
+                        }
+                        index += 1;
+                    }
+                    let inner = block[block_start..index.saturating_sub(1)].to_string();
+                    if let Some(at) = prelude.strip_prefix('@') {
+                        let name_end = at.find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                            .unwrap_or(at.len());
+                        items.push(BlockItem::At {
+                            name: at[..name_end].to_ascii_lowercase(),
+                            prelude: at[name_end..].trim().to_string(),
+                            block: inner,
+                        });
+                    } else if !prelude.is_empty() {
+                        items.push(BlockItem::Nested { prelude, block: inner });
+                    }
+                    start = index;
+                    continue;
+                }
+                _ => {}
+            },
+        }
+        index += 1;
+    }
+    let tail = block[start..].trim();
+    if !tail.is_empty() {
+        items.push(BlockItem::Declarations(tail.to_string()));
+    }
+    items
+}
+
+fn expand_nested_selector(parent: &str, nested: &str) -> String {
+    let mut out = Vec::new();
+    for parent_part in split_top_level(parent, ',') {
+        for nested_part in split_top_level(nested, ',') {
+            let parent_part = parent_part.trim();
+            let nested_part = nested_part.trim();
+            if nested_part.contains('&') {
+                out.push(nested_part.replace('&', &format!(":is({parent_part})")));
+            } else {
+                out.push(format!("{parent_part} {nested_part}"));
+            }
+        }
+    }
+    out.join(", ")
+}
+
+/// @scope prelude: "(root) to (limit)", "(root)", or bare root.
+fn parse_scope_prelude(
+    prelude: &str,
+) -> Option<(Vec<ComplexSelector>, Option<Vec<ComplexSelector>>)> {
+    let prelude = prelude.trim();
+    if prelude.is_empty() {
+        return None;
+    }
+    let strip_parens = |text: &str| -> String {
+        let text = text.trim();
+        if text.starts_with('(') && text.ends_with(')') {
+            text[1..text.len() - 1].trim().to_string()
+        } else {
+            text.to_string()
+        }
+    };
+    // Split on top-level " to ".
+    let mut depth = 0i32;
+    let bytes = prelude.as_bytes();
+    let mut split_at = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ if depth == 0 && prelude[i..].starts_with(" to ") => {
+                split_at = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let (root_text, limit_text) = match split_at {
+        Some(at) => (&prelude[..at], Some(&prelude[at + 4..])),
+        None => (prelude, None),
+    };
+    let roots = parse_selector_list(&strip_parens(root_text));
+    if roots.is_empty() {
+        return None;
+    }
+    let limit = limit_text.map(|text| parse_selector_list(&strip_parens(text)));
+    Some((roots, limit))
 }
 
 fn media_matches(prelude: &str) -> bool {
@@ -812,9 +1209,21 @@ fn parse_compound(chars: &[char], pos: &mut usize) -> Option<Compound> {
                 *pos += 1;
                 if chars.get(*pos) == Some(&':') {
                     *pos += 1;
-                    let _ = read_ident(chars, pos);
-                    // Pseudo-elements do not match real elements here.
-                    compound.pseudos.push(Pseudo::Never);
+                    let name = read_ident(chars, pos)
+                        .map(|n| n.to_ascii_lowercase()).unwrap_or_default();
+                    let argument = if chars.get(*pos) == Some(&'(') {
+                        Some(read_parenthesized(chars, pos))
+                    } else {
+                        None
+                    };
+                    if name == "slotted" {
+                        compound.pseudos.push(Pseudo::Slotted(Some(
+                            parse_selector_list(argument.as_deref().unwrap_or("*")),
+                        )));
+                    } else {
+                        // Other pseudo-elements do not match elements.
+                        compound.pseudos.push(Pseudo::Never);
+                    }
                     any = true;
                     continue;
                 }
@@ -1008,14 +1417,21 @@ fn parse_pseudo(name: &str, argument: Option<&str>) -> Pseudo {
         "first-of-type" => Pseudo::FirstOfType,
         "last-of-type" => Pseudo::LastOfType,
         "only-of-type" => Pseudo::OnlyOfType,
-        "nth-child" => {
-            let (a, b) = parse_nth(argument.unwrap_or(""));
-            Pseudo::NthChild(a, b)
+        "nth-child" | "nth-last-child" => {
+            let arg = argument.unwrap_or("");
+            if let Some(of_at) = arg.to_ascii_lowercase().rfind(" of ") {
+                let (a, b) = parse_nth(arg[..of_at].trim());
+                Pseudo::NthChildOf(a, b, parse_selector_list(arg[of_at + 4..].trim()),
+                    name == "nth-last-child")
+            } else {
+                let (a, b) = parse_nth(arg);
+                if name == "nth-child" { Pseudo::NthChild(a, b) }
+                else { Pseudo::NthLastChild(a, b) }
+            }
         }
-        "nth-last-child" => {
-            let (a, b) = parse_nth(argument.unwrap_or(""));
-            Pseudo::NthLastChild(a, b)
-        }
+        "scope" => Pseudo::Scope,
+        "defined" => Pseudo::Defined,
+        "placeholder-shown" => Pseudo::PlaceholderShown,
         "nth-of-type" => {
             let (a, b) = parse_nth(argument.unwrap_or(""));
             Pseudo::NthOfType(a, b)
@@ -1057,6 +1473,9 @@ fn parse_pseudo(name: &str, argument: Option<&str>) -> Pseudo {
         "any-link" => Pseudo::AnyLink,
         "lang" => Pseudo::Lang(argument.unwrap_or("").trim().trim_matches('"').to_string()),
         "dir" => Pseudo::Dir(argument.unwrap_or("").trim().to_string()),
+        "host" => Pseudo::Host(argument.map(|a| parse_selector_list(a))),
+        "host-context" => Pseudo::HostContext(
+            Some(parse_selector_list(argument.unwrap_or("")))),
         _ => Pseudo::Never,
     }
 }
@@ -1080,7 +1499,7 @@ fn nth_matches(a: i32, b: i32, position: i32) -> bool {
     diff % a == 0 && diff / a >= 0
 }
 
-fn matches_compound(doc: &Document, id: NodeId, compound: &Compound) -> bool {
+fn matches_compound(doc: &Document, id: NodeId, compound: &Compound, scope: Option<NodeId>) -> bool {
     let Some(data) = doc.element(id) else {
         return false;
     };
@@ -1149,10 +1568,10 @@ fn matches_compound(doc: &Document, id: NodeId, compound: &Compound) -> bool {
     compound
         .pseudos
         .iter()
-        .all(|pseudo| matches_pseudo(doc, id, pseudo))
+        .all(|pseudo| matches_pseudo(doc, id, pseudo, scope))
 }
 
-fn matches_pseudo(doc: &Document, id: NodeId, pseudo: &Pseudo) -> bool {
+fn matches_pseudo(doc: &Document, id: NodeId, pseudo: &Pseudo, scope: Option<NodeId>) -> bool {
     let tag = doc.tag_name(id).unwrap_or("");
     match pseudo {
         Pseudo::Root => {
@@ -1221,9 +1640,9 @@ fn matches_pseudo(doc: &Document, id: NodeId, pseudo: &Pseudo) -> bool {
                 .map(|index| nth_matches(*a, *b, index as i32 + 1))
                 .unwrap_or(false)
         }
-        Pseudo::Not(list) => !list.iter().any(|selector| matches_complex(doc, id, selector)),
+        Pseudo::Not(list) => !list.iter().any(|selector| matches_complex_scoped(doc, id, selector, scope)),
         Pseudo::Is(list) | Pseudo::Where(list) => {
-            list.iter().any(|selector| matches_complex(doc, id, selector))
+            list.iter().any(|selector| matches_complex_scoped(doc, id, selector, scope))
         }
         Pseudo::Has(list) => list.iter().any(|(combinator, selector)| {
             let candidates: Vec<NodeId> = match combinator {
@@ -1244,7 +1663,7 @@ fn matches_pseudo(doc: &Document, id: NodeId, pseudo: &Pseudo) -> bool {
             candidates
                 .into_iter()
                 .filter(|candidate| doc.is_element(*candidate))
-                .any(|candidate| matches_complex(doc, candidate, selector))
+                .any(|candidate| matches_complex_scoped(doc, candidate, selector, scope))
         }),
         Pseudo::Checked => {
             doc.attribute(id, "checked").is_some() || doc.attribute(id, "selected").is_some()
@@ -1294,16 +1713,81 @@ fn matches_pseudo(doc: &Document, id: NodeId, pseudo: &Pseudo) -> bool {
             }
             want.eq_ignore_ascii_case("ltr")
         }
+        Pseudo::Host(inner) => {
+            scope == Some(id)
+                && inner.as_ref().map(|list| {
+                    list.iter().any(|sel| matches_complex_scoped(doc, id, sel, scope))
+                }).unwrap_or(true)
+        }
+        Pseudo::HostContext(inner) => {
+            let Some(host) = scope else { return false };
+            if id != host {
+                return false;
+            }
+            let mut current = Some(host);
+            while let Some(node) = current {
+                if doc.is_element(node)
+                    && inner.as_ref().map(|list| {
+                        list.iter().any(|sel| matches_complex(doc, node, sel))
+                    }).unwrap_or(false)
+                {
+                    return true;
+                }
+                current = doc.parent(node);
+            }
+            false
+        }
+        Pseudo::Slotted(inner) => {
+            let Some(host) = scope else { return false };
+            doc.parent(id) == Some(host)
+                && inner.as_ref().map(|list| {
+                    list.iter().any(|sel| matches_complex(doc, id, sel))
+                }).unwrap_or(true)
+        }
+        Pseudo::Scope => {
+            tag.eq_ignore_ascii_case("html") || scope == Some(id)
+        }
+        Pseudo::Defined => true,
+        Pseudo::PlaceholderShown => {
+            matches!(tag, "input" | "textarea")
+                && doc.attribute(id, "placeholder").is_some()
+                && doc.attribute(id, "value").map(|v| v.is_empty()).unwrap_or(true)
+        }
+        Pseudo::NthChildOf(a, b, list, from_end) => {
+            let matching: Vec<NodeId> = element_siblings(doc, id)
+                .into_iter()
+                .filter(|sibling| list.iter()
+                    .any(|sel| matches_complex_scoped(doc, *sibling, sel, scope)))
+                .collect();
+            if !matching.contains(&id) {
+                return false;
+            }
+            let position = if *from_end {
+                matching.iter().rev().position(|sibling| *sibling == id)
+            } else {
+                matching.iter().position(|sibling| *sibling == id)
+            };
+            position.map(|index| nth_matches(*a, *b, index as i32 + 1)).unwrap_or(false)
+        }
         Pseudo::Never => false,
     }
 }
 
 fn matches_complex(doc: &Document, id: NodeId, selector: &ComplexSelector) -> bool {
-    matches_from(doc, id, selector, selector.compounds.len() - 1)
+    matches_complex_scoped(doc, id, selector, None)
 }
 
-fn matches_from(doc: &Document, id: NodeId, selector: &ComplexSelector, index: usize) -> bool {
-    if !matches_compound(doc, id, &selector.compounds[index]) {
+fn matches_complex_scoped(
+    doc: &Document,
+    id: NodeId,
+    selector: &ComplexSelector,
+    scope: Option<NodeId>,
+) -> bool {
+    matches_from(doc, id, selector, selector.compounds.len() - 1, scope)
+}
+
+fn matches_from(doc: &Document, id: NodeId, selector: &ComplexSelector, index: usize, scope: Option<NodeId>) -> bool {
+    if !matches_compound(doc, id, &selector.compounds[index], scope) {
         return false;
     }
     if index == 0 {
@@ -1313,12 +1797,12 @@ fn matches_from(doc: &Document, id: NodeId, selector: &ComplexSelector, index: u
         Combinator::Child => doc
             .parent(id)
             .filter(|parent| doc.is_element(*parent))
-            .map(|parent| matches_from(doc, parent, selector, index - 1))
+            .map(|parent| matches_from(doc, parent, selector, index - 1, scope))
             .unwrap_or(false),
         Combinator::Descendant => {
             let mut current = doc.parent(id);
             while let Some(parent) = current {
-                if doc.is_element(parent) && matches_from(doc, parent, selector, index - 1) {
+                if doc.is_element(parent) && matches_from(doc, parent, selector, index - 1, scope) {
                     return true;
                 }
                 current = doc.parent(parent);
@@ -1329,12 +1813,12 @@ fn matches_from(doc: &Document, id: NodeId, selector: &ComplexSelector, index: u
             .into_iter()
             .take_while(|sibling| *sibling != id)
             .last()
-            .map(|sibling| matches_from(doc, sibling, selector, index - 1))
+            .map(|sibling| matches_from(doc, sibling, selector, index - 1, scope))
             .unwrap_or(false),
         Combinator::GeneralSibling => element_siblings(doc, id)
             .into_iter()
             .take_while(|sibling| *sibling != id)
-            .any(|sibling| matches_from(doc, sibling, selector, index - 1)),
+            .any(|sibling| matches_from(doc, sibling, selector, index - 1, scope)),
     }
 }
 
@@ -1350,17 +1834,20 @@ const INHERITED: &[&str] = &[
     "widows", "tab-size", "hyphens", "overflow-wrap", "word-break",
     "text-shadow", "caret-color", "accent-color", "color-scheme",
     "writing-mode", "text-orientation", "line-break", "ruby-position",
+    "font-kerning", "font-variant-ligatures", "font-feature-settings",
 ];
 
 fn ua_display(tag: &str) -> &'static str {
     match tag {
-        "base" | "basefont" | "datalist" | "head" | "link" | "meta" | "noembed" | "noframes"
-        | "param" | "rp" | "script" | "style" | "template" | "title" => "none",
+        "area" | "base" | "basefont" | "datalist" | "head" | "link" | "meta" | "noembed"
+        | "noframes" | "param" | "rp" | "script" | "style" | "template" | "title" => "none",
+        "slot" | "selectedcontent" => "contents",
         "address" | "article" | "aside" | "blockquote" | "body" | "center" | "dd" | "details"
         | "dialog" | "dir" | "div" | "dl" | "dt" | "fieldset" | "figcaption" | "figure"
         | "footer" | "form" | "frameset" | "frame" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup"
         | "hr" | "html" | "legend" | "listing" | "main" | "menu" | "nav" | "ol" | "p" | "pre"
-        | "search" | "section" | "summary" | "ul" => "block",
+        | "search" | "section" | "ul" => "block",
+        "summary" => "list-item",
         "li" => "list-item",
         "table" => "table",
         "caption" => "table-caption",
@@ -1409,6 +1896,9 @@ pub const CORE_PROPERTIES: &[&str] = &[
     "transform-origin", "transition-property", "animation-name",
     "pointer-events", "user-select", "object-fit", "aspect-ratio",
     "content", "box-shadow", "text-shadow", "outline-width",
+    "font-kerning", "font-variant-ligatures", "font-feature-settings",
+    "unicode-bidi", "perspective", "perspective-origin",
+    "transform-style", "backface-visibility",
     "outline-style", "outline-color",
 ];
 
@@ -1504,6 +1994,14 @@ pub(crate) fn initial_value(property: &str, tag: &str) -> Option<String> {
             "writing-mode" => "horizontal-tb",
             "text-orientation" => "mixed",
             "ruby-position" => "alternate",
+            "font-kerning" => "auto",
+            "font-variant-ligatures" => "normal",
+            "font-feature-settings" => "normal",
+            "unicode-bidi" => "normal",
+            "perspective" => "none",
+            "perspective-origin" => "50% 50%",
+            "transform-style" => "flat",
+            "backface-visibility" => "visible",
             _ => return None,
         }
         .to_string(),
@@ -1513,7 +2011,48 @@ pub(crate) fn initial_value(property: &str, tag: &str) -> Option<String> {
 #[derive(Clone)]
 struct CascadeValue {
     value: String,
-    rank: (u8, u32, u32, u32, usize),
+    rank: (u8, i64, u32, u32, u32, usize),
+}
+
+struct PropertyRegistration {
+    inherits: bool,
+    initial: Option<String>,
+}
+
+/// @property registrations from all sheets (later wins).
+fn parse_property_registrations(
+    sheets: &[(Option<NodeId>, String)],
+) -> BTreeMap<String, PropertyRegistration> {
+    let mut out = BTreeMap::new();
+    for (_, css) in sheets {
+        let cleaned = strip_comments(css);
+        let mut rest = cleaned.as_str();
+        while let Some(at) = rest.find("@property") {
+            rest = &rest[at + "@property".len()..];
+            let Some(open) = rest.find('{') else { break };
+            let name = rest[..open].trim().to_string();
+            let Some(close) = rest[open..].find('}') else { break };
+            let block = &rest[open + 1..open + close];
+            rest = &rest[open + close + 1..];
+            if !name.starts_with("--") {
+                continue;
+            }
+            let mut registration = PropertyRegistration { inherits: true, initial: None };
+            for declaration in parse_declaration_block(block) {
+                match declaration.property.as_str() {
+                    "inherits" => {
+                        registration.inherits = declaration.value.trim() != "false";
+                    }
+                    "initial-value" => {
+                        registration.initial = Some(declaration.value.trim().to_string());
+                    }
+                    _ => {}
+                }
+            }
+            out.insert(name, registration);
+        }
+    }
+    out
 }
 
 /// Compute styles for every element: UA defaults, author rules from
@@ -1530,22 +2069,41 @@ pub fn compute_document_styles_with(
     doc: &Document,
     sheets: Option<&[String]>,
 ) -> ComputedStyleMap {
-    let mut rules: Vec<Rule> = Vec::new();
     match sheets {
-        Some(sheets) => {
-            for css in sheets {
-                rules.extend(parse_stylesheet(css, rules.len()));
-            }
-        }
+        Some(sheets) => compute_document_styles_scoped(
+            doc,
+            sheets.iter().map(|css| (None, css.clone())).collect(),
+        ),
         None => {
+            let mut scoped: Vec<(Option<NodeId>, String)> = Vec::new();
             for id in doc.descendants(doc.root()) {
                 if doc.tag_name(id) == Some("style") {
-                    let css = doc.text_content(id);
-                    rules.extend(parse_stylesheet(&css, rules.len()));
+                    scoped.push((doc.shadow_host(id), doc.text_content(id)));
                 }
             }
+            compute_document_styles_scoped(doc, scoped)
         }
     }
+}
+
+/// Sheets carry their shadow scope: None for document sheets,
+/// Some(host) for style elements inside that host's shadow tree.
+/// Document rules never match inside a shadow tree; shadow rules
+/// match inside it plus :host and ::slotted targets.
+pub fn compute_document_styles_scoped(
+    doc: &Document,
+    sheets: Vec<(Option<NodeId>, String)>,
+) -> ComputedStyleMap {
+    let mut rules: Vec<Rule> = Vec::new();
+    let mut layers: Vec<String> = Vec::new();
+    for (scope, css) in &sheets {
+        let mut parsed = parse_stylesheet_layered(css, rules.len(), &mut layers);
+        for rule in parsed.iter_mut() {
+            rule.scope = *scope;
+        }
+        rules.extend(parsed);
+    }
+    let registered = parse_property_registrations(&sheets);
     let mut computed: ComputedStyleMap = HashMap::new();
     // Descendants are in document order, parents before children, which
     // is what inheritance needs.
@@ -1555,7 +2113,7 @@ pub fn compute_document_styles_with(
         }
         let tag = doc.tag_name(id).unwrap_or("").to_ascii_lowercase();
         let mut winners: HashMap<String, CascadeValue> = HashMap::new();
-        let mut consider = |declaration: &Declaration, rank: (u8, u32, u32, u32, usize)| {
+        let mut consider = |declaration: &Declaration, rank: (u8, i64, u32, u32, u32, usize)| {
             let entry = winners.entry(declaration.property.clone());
             match entry {
                 std::collections::hash_map::Entry::Vacant(slot) => {
@@ -1574,32 +2132,140 @@ pub fn compute_document_styles_with(
                 }
             }
         };
-        // Presentational hint: hidden attribute maps to display none at
-        // the lowest author rank.
+        // UA / presentational hints at the lowest rank: hidden,
+        // closed details/dialog/popover, input type=hidden, dir.
+        let mut hints: Vec<(&str, &str)> = Vec::new();
         if doc.attribute(id, "hidden").is_some() {
+            hints.push(("display", "none"));
+        }
+        if tag == "dialog" && doc.attribute(id, "open").is_none() {
+            hints.push(("display", "none"));
+        }
+        if doc.attribute(id, "popover").is_some() {
+            hints.push(("display", "none"));
+        }
+        if tag == "input"
+            && doc.attribute(id, "type").map(|t| t.eq_ignore_ascii_case("hidden")).unwrap_or(false)
+        {
+            hints.push(("display", "none"));
+        }
+        if let Some(parent) = doc.parent(id) {
+            if doc.tag_name(parent) == Some("details")
+                && doc.attribute(parent, "open").is_none()
+                && tag != "summary"
+            {
+                hints.push(("display", "none"));
+            }
+        }
+        match doc.attribute(id, "dir").map(|d| d.to_ascii_lowercase()).as_deref() {
+            Some("rtl") => {
+                hints.push(("direction", "rtl"));
+                hints.push(("unicode-bidi", "isolate"));
+            }
+            Some("ltr") => {
+                hints.push(("direction", "ltr"));
+                hints.push(("unicode-bidi", "isolate"));
+            }
+            Some("auto") => hints.push(("unicode-bidi", "isolate")),
+            _ => {}
+        }
+        if tag == "bdi" {
+            hints.push(("unicode-bidi", "isolate"));
+        }
+        if tag == "bdo" {
+            hints.push(("unicode-bidi", "isolate-override"));
+        }
+        for (property, value) in hints {
             consider(
                 &Declaration {
-                    property: "display".to_string(),
-                    value: "none".to_string(),
+                    property: property.to_string(),
+                    value: value.to_string(),
                     important: false,
                 },
-                (0, 0, 0, 0, 0),
+                (0, 0, 0, 0, 0, 0),
             );
         }
         for rule in &rules {
+            let applicable = match rule.scope {
+                None => doc.shadow_host(id).is_none(),
+                Some(host) => {
+                    id == host
+                        || doc.shadow_host(id) == Some(host)
+                        || doc.parent(id) == Some(host)
+                }
+            };
+            if !applicable {
+                continue;
+            }
+            if let Some((roots, limit)) = &rule.scope_selector {
+                let mut current = Some(id);
+                let mut in_scope = false;
+                while let Some(node) = current {
+                    if node != id {
+                        if let Some(limit) = limit {
+                            if doc.is_element(node)
+                                && limit.iter().any(|sel| matches_complex(doc, node, sel))
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    if doc.is_element(node)
+                        && roots.iter().any(|sel| matches_complex(doc, node, sel))
+                    {
+                        in_scope = true;
+                        break;
+                    }
+                    current = doc.parent(node);
+                }
+                if !in_scope {
+                    continue;
+                }
+            }
             let best = rule
                 .selectors
                 .iter()
-                .filter(|selector| matches_complex(doc, id, selector))
+                .filter(|selector| {
+                    // Host itself only via :host in the last compound;
+                    // light children only via ::slotted there.
+                    if let Some(host) = rule.scope {
+                        let last = selector.compounds.last();
+                        let has_host = last.map(|c| c.pseudos.iter()
+                            .any(|p| matches!(p, Pseudo::Host(_) | Pseudo::HostContext(_))))
+                            .unwrap_or(false);
+                        let has_slotted = last.map(|c| c.pseudos.iter()
+                            .any(|p| matches!(p, Pseudo::Slotted(_))))
+                            .unwrap_or(false);
+                        if id == host && !has_host {
+                            return false;
+                        }
+                        if doc.parent(id) == Some(host)
+                            && doc.shadow_host(id).is_none() && !has_slotted
+                        {
+                            return false;
+                        }
+                    }
+                    matches_complex_scoped(doc, id, selector, rule.scope)
+                })
                 .map(|selector| selector.specificity())
                 .max();
             if let Some(specificity) = best {
                 for declaration in &rule.declarations {
                     let origin = if declaration.important { 3 } else { 1 };
+                    // Layer order: normal declarations, unlayered
+                    // wins, later layer beats earlier. Important
+                    // reverses: earlier layer wins, unlayered last.
+                    let layer_score: i64 = match (declaration.important, rule.layer) {
+                        (false, None) => 10_000,
+                        (false, Some(index)) => index as i64,
+                        (true, None) => -10_000,
+                        (true, Some(index)) => -(index as i64),
+                    };
                     consider(
                         declaration,
                         (
                             origin,
+                            layer_score,
                             specificity.0,
                             specificity.1,
                             specificity.2,
@@ -1612,20 +2278,36 @@ pub fn compute_document_styles_with(
         if let Some(inline) = doc.attribute(id, "style") {
             for (index, declaration) in parse_declarations(inline).iter().enumerate() {
                 let origin = if declaration.important { 4 } else { 2 };
-                consider(declaration, (origin, 0, 0, 0, index));
+                consider(declaration, (origin, 0, 0, 0, 0, index));
             }
         }
 
-        let parent_style = doc
-            .parent(id)
-            .and_then(|parent| computed.get(&parent))
-            .cloned();
+        let parent_style = {
+            let mut current = doc.parent(id);
+            let mut found = None;
+            while let Some(parent) = current {
+                if let Some(style) = computed.get(&parent) {
+                    found = Some(style.clone());
+                    break;
+                }
+                current = doc.parent(parent);
+            }
+            found
+        };
 
-        // Custom properties first: inherited, then own winners.
+        // Custom properties first: registered initial values,
+        // inherited (unless @property inherits: false), own winners.
         let mut custom: BTreeMap<String, String> = BTreeMap::new();
+        for (property, registration) in &registered {
+            if let Some(initial) = &registration.initial {
+                custom.insert(property.clone(), initial.clone());
+            }
+        }
         if let Some(parent) = &parent_style {
             for (property, value) in parent {
-                if property.starts_with("--") {
+                if property.starts_with("--")
+                    && registered.get(property).map(|r| r.inherits).unwrap_or(true)
+                {
                     custom.insert(property.clone(), value.clone());
                 }
             }
@@ -1918,5 +2600,73 @@ mod tests {
             assert!(style.contains_key(*prop), "missing {prop}");
         }
         assert!(CORE_PROPERTIES.len() >= 90);
+    }
+
+    #[test]
+    fn nesting_scope_layer_property_and_hints() {
+        // Nesting: & and implicit descendant, declarations around nested.
+        let style = style_for(
+            "<style>.card { color: red; & > .title { font-weight: bold; } \
+             .body { visibility: hidden; } }</style>\
+             <div class=card><span class=title id=a>t</span><span class=body id=b>b</span></div>",
+            "a",
+        );
+        assert_eq!(style["font-weight"], "700");
+        assert_eq!(style["color"], "rgb(255, 0, 0)");
+        let style = style_for(
+            "<style>.card { .body { visibility: hidden; } }</style>\
+             <div class=card><span class=body id=b>b</span></div>",
+            "b",
+        );
+        assert_eq!(style["visibility"], "hidden");
+        // @layer: unlayered wins over layered; later layer beats earlier;
+        // important reverses layer order.
+        let style = style_for(
+            "<style>@layer base, theme; @layer theme { #a { color: blue; } } \
+             @layer base { #a { color: green; } } #a { visibility: hidden; } \
+             @layer base { #a { visibility: visible; } }</style><div id=a>t</div>",
+            "a",
+        );
+        assert_eq!(style["color"], "rgb(0, 0, 255)");
+        assert_eq!(style["visibility"], "hidden");
+        let style = style_for(
+            "<style>@layer base, theme; \
+             @layer theme { #a { color: blue !important; } } \
+             @layer base { #a { color: green !important; } }</style><div id=a>t</div>",
+            "a",
+        );
+        assert_eq!(style["color"], "rgb(0, 128, 0)");
+        // @scope with limit.
+        let html = "<style>@scope (.card) to (.inner) { .x { color: red; } }</style>\
+            <div class=card><span class=x id=a>a</span>\
+            <div class=inner><span class=x id=b>b</span></div></div>";
+        assert_eq!(style_for(html, "a")["color"], "rgb(255, 0, 0)");
+        assert_ne!(style_for(html, "b")["color"], "rgb(255, 0, 0)");
+        // @property initial value and inherits:false.
+        let style = style_for(
+            "<style>@property --pad { syntax: '<length>'; inherits: false; initial-value: 7px; } \
+             #a { width: var(--pad); }</style><div id=a>t</div>",
+            "a",
+        );
+        assert_eq!(style["width"], "7px");
+        // nth-child of selector list.
+        let style = style_for(
+            "<style>li:nth-child(2 of .pick) { color: red; }</style>\
+             <ul><li class=pick>1</li><li>skip</li><li class=pick id=a>2</li></ul>",
+            "a",
+        );
+        assert_eq!(style["color"], "rgb(255, 0, 0)");
+        // UA hints: closed details hides non-summary, dialog closed,
+        // input hidden, dir=rtl direction.
+        assert_eq!(style_for(
+            "<details><summary id=a>s</summary><div id=b>x</div></details>", "b")["display"],
+            "none");
+        assert_eq!(style_for(
+            "<details open><summary>s</summary><div id=b>x</div></details>", "b")["display"],
+            "block");
+        assert_eq!(style_for("<dialog id=a>x</dialog>", "a")["display"], "none");
+        assert_eq!(style_for("<dialog open id=a>x</dialog>", "a")["display"], "block");
+        assert_eq!(style_for("<input type=hidden id=a>", "a")["display"], "none");
+        assert_eq!(style_for("<div dir=rtl id=a>x</div>", "a")["direction"], "rtl");
     }
 }
