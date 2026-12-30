@@ -350,6 +350,64 @@ impl<'a> Tokenizer<'a> {
         }
         let close = format!("</{tag}");
         let lower = self.rest().to_ascii_lowercase();
+        if tag == "script" {
+            // Script data escaped states: <!-- enters escaped, a nested
+            // <script> enters double-escaped where </script> only exits
+            // back to escaped, and --> leaves escaped. Only a </script>
+            // outside double-escaped closes the element.
+            #[derive(PartialEq)]
+            enum Esc { Normal, Escaped, Double }
+            let mut state = Esc::Normal;
+            let mut at = 0usize;
+            let boundary = |pos: usize, len: usize| {
+                lower[pos + len..]
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_whitespace() || c == '/' || c == '>')
+                    .unwrap_or(true)
+            };
+            let close_at = loop {
+                let candidates: [(&str, u8); 4] = [
+                    ("<!--", 0), ("<script", 1), ("</script", 2), ("-->", 3),
+                ];
+                let mut next: Option<(usize, u8)> = None;
+                for (needle, kind) in candidates {
+                    if let Some(found) = lower[at..].find(needle) {
+                        let pos = at + found;
+                        if (kind == 1 || kind == 2) && !boundary(pos, needle.len()) {
+                            continue;
+                        }
+                        if next.map(|(best, _)| pos < best).unwrap_or(true) {
+                            next = Some((pos, kind));
+                        }
+                    }
+                }
+                match next {
+                    None => break None,
+                    Some((pos, 0)) => {
+                        if state == Esc::Normal { state = Esc::Escaped; }
+                        at = pos + 4;
+                    }
+                    Some((pos, 1)) => {
+                        if state == Esc::Escaped { state = Esc::Double; }
+                        at = pos + 7;
+                    }
+                    Some((pos, 2)) => {
+                        if state == Esc::Double {
+                            state = Esc::Escaped;
+                            at = pos + 8;
+                        } else {
+                            break Some(pos);
+                        }
+                    }
+                    Some((pos, _)) => {
+                        if state == Esc::Escaped { state = Esc::Normal; }
+                        at = pos + 3;
+                    }
+                }
+            };
+            return self.raw_close(tag, decode, close_at);
+        }
         let mut search_from = 0usize;
         let close_at = loop {
             match lower[search_from..].find(&close) {
@@ -367,6 +425,10 @@ impl<'a> Tokenizer<'a> {
                 None => break None,
             }
         };
+        self.raw_close(tag, decode, close_at)
+    }
+
+    fn raw_close(&mut self, _tag: &str, decode: bool, close_at: Option<usize>) -> Token {
         match close_at {
             Some(0) => {
                 self.mode = TextMode::Data;
@@ -535,7 +597,7 @@ const HEAD_ELEMENTS: &[&str] = &[
 const P_CLOSERS: &[&str] = &[
     "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div",
     "dl", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5",
-    "h6", "header", "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "section",
+    "h6", "header", "hgroup", "hr", "listing", "main", "menu", "nav", "ol", "p", "pre", "search", "section",
     "summary", "table", "ul",
 ];
 const IMPLIED_END: &[&str] = &[
@@ -1118,6 +1180,42 @@ impl TreeBuilder {
                 self.insert_element("plaintext", Namespace::Html, attributes, true);
                 tokenizer.mode = TextMode::PlainText;
             }
+            "isindex" => {
+                // Obsolete isindex expands to a form with a labelled
+                // search input between two rules.
+                if self.form.is_none() {
+                    if self.has_in_scope(&["p"], Scope::Button) {
+                        self.close_p();
+                    }
+                    let prompt = attributes
+                        .iter()
+                        .find(|(n, _)| n == "prompt")
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_else(|| "This is a searchable index. Enter search keywords: ".to_string());
+                    let action = attributes
+                        .iter()
+                        .find(|(n, _)| n == "action")
+                        .map(|(_, v)| v.clone());
+                    let input_attrs: Vec<(String, String)> = attributes
+                        .into_iter()
+                        .filter(|(n, _)| !matches!(n.as_str(), "name" | "action" | "prompt"))
+                        .chain([("name".to_string(), "isindex".to_string())])
+                        .collect();
+                    let form_attrs = action
+                        .map(|a| vec![("action".to_string(), a)])
+                        .unwrap_or_default();
+                    let form = self.insert_element("form", Namespace::Html, form_attrs, true);
+                    self.form = Some(form);
+                    self.insert_element("hr", Namespace::Html, Vec::new(), false);
+                    self.insert_element("label", Namespace::Html, Vec::new(), true);
+                    self.insert_text(&prompt);
+                    self.insert_element("input", Namespace::Html, input_attrs, false);
+                    self.pop_until_tag("label");
+                    self.insert_element("hr", Namespace::Html, Vec::new(), false);
+                    self.pop_until_tag("form");
+                    self.form = None;
+                }
+            }
             "textarea" => {
                 self.reconstruct_formatting();
                 self.insert_element("textarea", Namespace::Html, attributes, true);
@@ -1157,8 +1255,24 @@ impl TreeBuilder {
                 if self.current_tag() == "select" {
                     self.pop_until_tag("select");
                 }
-                self.reconstruct_formatting();
-                self.insert_element(&name, Namespace::Html, attributes, false);
+                let in_table_context = matches!(
+                    self.current_tag(),
+                    "table" | "tbody" | "thead" | "tfoot" | "tr"
+                );
+                let hidden = attributes.iter().any(|(n, v)| {
+                    n == "type" && v.eq_ignore_ascii_case("hidden")
+                });
+                if in_table_context && !hidden {
+                    // Foster parented before the table; hidden inputs
+                    // stay inside it.
+                    let was_foster = self.foster;
+                    self.foster = true;
+                    self.insert_element(&name, Namespace::Html, attributes, false);
+                    self.foster = was_foster;
+                } else {
+                    self.reconstruct_formatting();
+                    self.insert_element(&name, Namespace::Html, attributes, false);
+                }
             }
             "hr" => {
                 if self.in_select() {
@@ -1439,6 +1553,9 @@ impl TreeBuilder {
             }
             "br" => {
                 // An end tag for br is treated as a br start tag.
+                if self.body.is_none() {
+                    self.ensure_body();
+                }
                 self.reconstruct_formatting();
                 self.insert_element("br", Namespace::Html, Vec::new(), false);
             }
@@ -1451,6 +1568,9 @@ impl TreeBuilder {
                 }
             }
             "p" => {
+                if self.body.is_none() {
+                    self.ensure_body();
+                }
                 if !self.has_in_scope(&["p"], Scope::Button) {
                     // Stray paragraph end creates then closes an empty p.
                     self.insert_element("p", Namespace::Html, Vec::new(), true);
@@ -2288,5 +2408,53 @@ mod tests {
         let doc2 = parse_document("<select><option>a<select><p>x</p>");
         assert_eq!(doc2.descendants(doc2.root()).into_iter().filter(|id| doc2.tag_name(*id) == Some("select")).count(), 1);
         assert!(doc2.text_content(doc2.root()).contains("x"));
+    }
+
+    #[test]
+    fn spec_edge_hardening() {
+        // Adoption agency: misnested formatting around a block.
+        let doc = parse_document("<b><p>text</b>more");
+        assert_eq!(body_children(&doc), vec!["b", "p"]);
+        let p = doc.descendants(doc.root()).into_iter().find(|id| doc.tag_name(*id) == Some("p")).unwrap();
+        assert_eq!(doc.children(p).iter().filter_map(|id| doc.tag_name(*id)).collect::<Vec<_>>(), vec!["b"]);
+        let doc = parse_document("<a href=x><div>link</a>after");
+        assert_eq!(body_children(&doc), vec!["a", "div"]);
+        // Formatting reconstruction across paragraphs, Noah's Ark cap.
+        let doc = parse_document("<p><b id=1><b id=1><b id=1><b id=1>one<p>two");
+        let ps: Vec<_> = doc.descendants(doc.root()).into_iter().filter(|id| doc.tag_name(*id) == Some("p")).collect();
+        let second_b = doc.descendants(ps[1]).into_iter().filter(|id| doc.tag_name(*id) == Some("b")).count();
+        assert_eq!(second_b, 3);
+        // Stray end tags land in body.
+        let doc = parse_document("</p>hello</br>world");
+        assert_eq!(body_children(&doc), vec!["p", "text:hello", "br", "text:world"]);
+        // Table form/input: input foster parented, hidden stays.
+        let doc = parse_document("<table><form><input id=i><input type=hidden id=h><tr><td>x</td></tr></table>");
+        assert_eq!(body_children(&doc)[0], "input");
+        let table = doc.descendants(doc.root()).into_iter().find(|id| doc.tag_name(*id) == Some("table")).unwrap();
+        assert!(doc.descendants(table).into_iter().any(|id| doc.attribute(id, "id") == Some("h")));
+        // Listing strips first newline like pre.
+        let doc = parse_document("<listing>\nworld</listing>");
+        assert!(doc.text_content(doc.root()).contains("world"));
+        assert!(!doc.text_content(doc.root()).contains("\nworld"));
+        // Script double-escape.
+        let doc = parse_document("<script><!--<script>nested</script>-->after</script><p>x");
+        assert!(doc.text_content(doc.root()).contains("<!--<script>nested</script>-->after"));
+        // isindex expansion.
+        let doc = parse_document("<isindex prompt=Search>");
+        let tags: Vec<_> = doc.descendants(doc.root()).into_iter().filter_map(|id| doc.tag_name(id).map(str::to_string)).collect();
+        assert!(tags.contains(&"form".to_string()) && tags.contains(&"label".to_string()) && tags.contains(&"input".to_string()));
+        assert!(!tags.contains(&"isindex".to_string()));
+        // Button scope, heading siblings, orphan cell, nested anchor.
+        let doc = parse_document("<button><p>one<button>two");
+        assert_eq!(body_children(&doc), vec!["button", "button"]);
+        let doc = parse_document("<h1>a<h2>b");
+        assert_eq!(body_children(&doc), vec!["h1", "h2"]);
+        let doc = parse_document("<td>orphan</td><p>after");
+        assert_eq!(body_children(&doc), vec!["text:orphan", "p"]);
+        let doc = parse_document("<a id=1>one<a id=2>two");
+        assert_eq!(body_children(&doc), vec!["a", "a"]);
+        // Foreign breakout and integration point.
+        let doc = parse_document("<svg><p>breakout</p></svg><p>after");
+        assert_eq!(body_children(&doc), vec!["svg", "p", "p"]);
     }
 }

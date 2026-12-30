@@ -886,12 +886,50 @@ class StasisElement extends StasisNode {
   }
   get innerText() { return this.textContent; }
   set innerText(value) { this.textContent = value; }
-  // No layout in Stasis. Geometry is honestly zero rather than fabricated.
-  getBoundingClientRect() { return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
-  get offsetWidth() { return 0; }
-  get offsetHeight() { return 0; }
-  get clientWidth() { return 0; }
-  get clientHeight() { return 0; }
+  // Geometry comes from the native host layout transferred with the
+  // tree (this._geometry). Elements created or mutated in the guest
+  // after transfer keep their last transferred geometry; a fresh host
+  // parse and transfer recomputes it. No geometry means zero, honestly.
+  getBoundingClientRect() {
+    const g = this._geometry;
+    if (!g) return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0,
+      toJSON() { return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; } };
+    const rect = { x: g.x, y: g.y, top: g.y, left: g.x,
+      right: g.x + g.width, bottom: g.y + g.height, width: g.width, height: g.height };
+    rect.toJSON = function () { return { x: rect.x, y: rect.y, top: rect.top, left: rect.left,
+      right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height }; };
+    return rect;
+  }
+  getClientRects() {
+    const g = this._geometry;
+    return g && (g.width > 0 || g.height > 0) ? [this.getBoundingClientRect()] : [];
+  }
+  get offsetWidth() { return this._geometry ? Math.round(this._geometry.width) : 0; }
+  get offsetHeight() { return this._geometry ? Math.round(this._geometry.height) : 0; }
+  get clientWidth() { return this._geometry ? Math.round(this._geometry.clientWidth) : 0; }
+  get clientHeight() { return this._geometry ? Math.round(this._geometry.clientHeight) : 0; }
+  get scrollWidth() { return this._geometry ? Math.round(this._geometry.scrollWidth) : 0; }
+  get scrollHeight() { return this._geometry ? Math.round(this._geometry.scrollHeight) : 0; }
+  get offsetParent() {
+    let node = this.parentNode;
+    while (node && node.nodeType === 1) {
+      const pos = node._computedStyle && node._computedStyle.position;
+      if (pos && pos !== 'static') return node;
+      if (node.tagName === 'BODY') return node;
+      node = node.parentNode;
+    }
+    return null;
+  }
+  get offsetLeft() {
+    if (!this._geometry) return 0;
+    const parent = this.offsetParent;
+    return Math.round(this._geometry.x - (parent && parent._geometry ? parent._geometry.x : 0));
+  }
+  get offsetTop() {
+    if (!this._geometry) return 0;
+    const parent = this.offsetParent;
+    return Math.round(this._geometry.y - (parent && parent._geometry ? parent._geometry.y : 0));
+  }
   scrollIntoView() {}
 }
 class StasisHTMLElement extends StasisElement {
@@ -2114,6 +2152,7 @@ globalThis.__stasisLoadTransfer = function (tree) {
       for (const pair of node.attributes || []) el.setAttribute(pair[0], pair[1]);
     } finally { __stasisSuppressMutations--; }
     if (node.computed) el._computedStyle = node.computed;
+    if (node.geometry) el._geometry = node.geometry;
     for (const child of node.children || []) el.appendChild(build(child));
     if (node.template) {
       const frag = build(node.template);
@@ -2139,7 +2178,44 @@ globalThis.__stasisLoadTransfer = function (tree) {
   }
   doc.activeElement = doc.body;
   doc.compatMode = tree.quirks === 'quirks' ? 'BackCompat' : 'CSS1Compat';
+  if (tree.viewport) {
+    doc._viewport = tree.viewport;
+    globalThis.innerWidth = tree.viewport.width;
+    globalThis.innerHeight = tree.viewport.height;
+    globalThis.devicePixelRatio = 1;
+  }
+  if (tree.documentHeight !== undefined) doc._documentHeight = tree.documentHeight;
   return top;
+};
+
+// Execute scripts collected by the host in deterministic order:
+// classic in document order, then defer/module, then async. Each runs
+// in global scope with document.currentScript set; an error in one
+// script never stops the rest. Results land on
+// globalThis.__stasisScriptResults and are returned.
+globalThis.__stasisRunScripts = function (entries) {
+  const doc = globalThis.document;
+  const scriptEls = doc.scripts || [];
+  const results = [];
+  for (const entry of entries) {
+    if (entry.kind === 'skipped' || entry.code === undefined || entry.code === null) {
+      results.push({ index: entry.index, kind: entry.kind, src: entry.src || null,
+        status: 'skipped', reason: entry.reason || null });
+      continue;
+    }
+    doc.currentScript = scriptEls[entry.index] || null;
+    try {
+      (0, eval)(entry.code);
+      results.push({ index: entry.index, kind: entry.kind, src: entry.src || null, status: 'ok' });
+    } catch (error) {
+      results.push({ index: entry.index, kind: entry.kind, src: entry.src || null,
+        status: 'error', error: String(error && error.message ? error.message : error) });
+    } finally {
+      doc.currentScript = null;
+    }
+  }
+  globalThis.__stasisScriptResults = results;
+  return results;
 };
 
 globalThis.__stasisDomVersion = '1';

@@ -134,3 +134,81 @@ fn template_content_and_frameset_transfer() {
     assert_eq!(e.eval("document.body.tagName").unwrap(), json!("FRAMESET"));
     assert_eq!(e.eval("document.querySelectorAll('frame').length").unwrap(), json!(2));
 }
+
+#[test]
+fn geometry_transfers_to_guest() {
+    use stasis_x5_engine::native::layout::Viewport;
+    use stasis_x5_engine::parse::{parse_html_transfer_options, TransferOptions};
+    let html = "<!doctype html><style>body{margin:0} #row{display:flex;gap:10px} \
+                #a{width:100px;height:40px} #b{flex:1;height:40px} \
+                #box{width:50px;height:20px;overflow:auto} #inner{width:200px;height:90px}</style>\
+                <div id=row><div id=a></div><div id=b></div></div>\
+                <div id=box><div id=inner></div></div>";
+    let tree = parse_html_transfer_options(html, TransferOptions {
+        with_styles: true,
+        viewport: Viewport { width: 800.0, height: 600.0 },
+        layout: true,
+    }, None);
+    assert!(tree.document_height >= 60.0);
+    let mut e = create_engine(no_host(), system_clock()).unwrap();
+    e.eval(&load_transfer_js(&tree)).unwrap();
+    assert_eq!(e.eval("innerWidth").unwrap(), json!(800));
+    assert_eq!(
+        e.eval("const r=document.getElementById('b').getBoundingClientRect(); [r.x, r.width, r.height]")
+            .unwrap(),
+        json!([110, 690, 40])
+    );
+    assert_eq!(e.eval("document.getElementById('a').offsetWidth").unwrap(), json!(100));
+    assert_eq!(e.eval("document.getElementById('box').scrollWidth").unwrap(), json!(200));
+    assert_eq!(e.eval("document.getElementById('box').scrollHeight").unwrap(), json!(90));
+    assert_eq!(e.eval("document.getElementById('box').clientWidth").unwrap(), json!(50));
+    // Geometry survives snapshot/restore: it lives in guest heap.
+    let snap = e.snapshot();
+    let mut r = restore_engine(&[&snap], None, no_host(), system_clock()).unwrap();
+    assert_eq!(r.eval("document.getElementById('b').offsetWidth").unwrap(), json!(690));
+}
+
+#[test]
+fn scripts_run_in_order_with_error_isolation() {
+    use stasis_x5_engine::parse::{collect_scripts, load_and_run_js};
+    let html = "<!doctype html><body><div id=x>hi</div>\
+        <script>globalThis.order=['classic1']; document.getElementById('x').textContent='ran';</script>\
+        <script defer>order.push('defer')</script>\
+        <script>order.push('classic2'); throw new Error('boom')</script>\
+        <script async>order.push('async')</script>\
+        <script type='application/json'>{\"not\":\"executed\"}</script>\
+        <script src='ext.js'></script>\
+        <script type=module>order.push('module')</script>\
+        <script src='missing.js'></script></body>";
+    let tree = parse_html_transfer(html, false);
+    let mut resolver = |src: &str| -> Option<String> {
+        match src {
+            "ext.js" => Some("order.push('external')".to_string()),
+            _ => None,
+        }
+    };
+    let entries = collect_scripts(&tree, Some(&mut resolver));
+    let kinds: Vec<&str> = entries.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, vec!["classic", "classic", "skipped", "classic", "skipped", "defer", "module", "async"]);
+    let mut e = create_engine(no_host(), system_clock()).unwrap();
+    let mut resolver = |src: &str| -> Option<String> {
+        match src {
+            "ext.js" => Some("order.push('external')".to_string()),
+            _ => None,
+        }
+    };
+    e.eval(&load_and_run_js(&tree, Some(&mut resolver))).unwrap();
+    assert_eq!(
+        e.eval("order").unwrap(),
+        json!(["classic1", "classic2", "external", "defer", "module", "async"])
+    );
+    assert_eq!(e.eval("document.getElementById('x').textContent").unwrap(), json!("ran"));
+    assert_eq!(
+        e.eval("__stasisScriptResults.map(r=>r.status)").unwrap(),
+        json!(["ok", "error", "skipped", "ok", "skipped", "ok", "ok", "ok"])
+    );
+    // Script effects survive snapshot/restore.
+    let snap = e.snapshot();
+    let mut r = restore_engine(&[&snap], None, no_host(), system_clock()).unwrap();
+    assert_eq!(r.eval("order.length").unwrap(), json!(6));
+}

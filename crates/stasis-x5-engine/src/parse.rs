@@ -8,6 +8,7 @@
 use crate::native::css::{compute_document_styles_with, ComputedStyleMap, CORE_PROPERTIES};
 use crate::native::dom::{Document, Namespace, NodeId, NodeKind, QuirksMode};
 use crate::native::html::parse_document;
+use crate::native::layout::{layout_document, Geometry, LayoutTree, Viewport};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -29,6 +30,8 @@ pub struct TransferNode {
     pub children: Vec<TransferNode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<Box<TransferNode>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<Geometry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,6 +42,21 @@ pub struct TransferTree {
     /// External stylesheet hrefs the host resolver supplied, in order.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub stylesheets: Vec<String>,
+    pub viewport: Viewport,
+    pub document_height: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TransferOptions {
+    pub with_styles: bool,
+    pub viewport: Viewport,
+    pub layout: bool,
+}
+
+impl Default for TransferOptions {
+    fn default() -> Self {
+        Self { with_styles: true, viewport: Viewport::default(), layout: true }
+    }
 }
 
 fn namespace_name(ns: Namespace) -> Option<&'static str> {
@@ -50,13 +68,14 @@ fn convert(
     doc: &Document,
     id: NodeId,
     styles: Option<&ComputedStyleMap>,
+    layout: Option<&LayoutTree>,
     count: &mut usize,
 ) -> Option<TransferNode> {
     *count += 1;
     let node = doc.get(id)?;
     let children: Vec<TransferNode> = doc
         .children(id).into_iter()
-        .filter_map(|child| convert(doc, child, styles, count))
+        .filter_map(|child| convert(doc, child, styles, layout, count))
         .collect();
     let base = TransferNode {
         kind: "element",
@@ -67,6 +86,7 @@ fn convert(
         computed: None,
         children,
         template: None,
+        geometry: layout.and_then(|tree| tree.get(id).copied()),
     };
     Some(match &node.kind {
         NodeKind::Document => TransferNode { kind: "document", ..base },
@@ -102,7 +122,7 @@ fn convert(
             });
             let template = data
                 .template_contents
-                .and_then(|contents| convert(doc, contents, styles, count))
+                .and_then(|contents| convert(doc, contents, styles, layout, count))
                 .map(Box::new);
             TransferNode {
                 kind: "element",
@@ -199,9 +219,25 @@ pub fn parse_html_transfer_with(
     with_styles: bool,
     resolver: Option<&mut StylesheetResolver>,
 ) -> TransferTree {
+    parse_html_transfer_options(
+        html,
+        TransferOptions { with_styles, ..Default::default() },
+        resolver,
+    )
+}
+
+/// Full form: viewport size for layout and percentage/vw/vh resolution,
+/// layout on or off. Geometry is computed natively on the host and
+/// transferred with the tree; the guest exposes it through
+/// getBoundingClientRect, offset*, client*, and scroll*.
+pub fn parse_html_transfer_options(
+    html: &str,
+    options: TransferOptions,
+    resolver: Option<&mut StylesheetResolver>,
+) -> TransferTree {
     let doc = parse_document(html);
     let mut loaded: Vec<String> = Vec::new();
-    let styles = if with_styles {
+    let styles = if options.with_styles || options.layout {
         let sheets = resolver.map(|resolver| {
             let mut sheets: Vec<String> = Vec::new();
             for id in doc.descendants(doc.root()) {
@@ -234,11 +270,18 @@ pub fn parse_html_transfer_with(
     } else {
         None
     };
+    let layout = if options.layout {
+        styles.as_ref().map(|styles| layout_document(&doc, styles, options.viewport))
+    } else {
+        None
+    };
+    let document_height = layout.as_ref().map(|tree| tree.document_height).unwrap_or(0.0);
+    let transfer_styles = if options.with_styles { styles.as_ref() } else { None };
     let mut count = 0usize;
     let children: Vec<TransferNode> = doc
         .children(doc.root())
         .into_iter()
-        .filter_map(|child| convert(&doc, child, styles.as_ref(), &mut count))
+        .filter_map(|child| convert(&doc, child, transfer_styles, layout.as_ref(), &mut count))
         .collect();
     TransferTree {
         quirks: match doc.quirks_mode() {
@@ -249,6 +292,8 @@ pub fn parse_html_transfer_with(
         node_count: count,
         children,
         stylesheets: loaded,
+        viewport: options.viewport,
+        document_height,
     }
 }
 
@@ -266,5 +311,135 @@ pub fn transfer_stats(tree: &TransferTree) -> Value {
         "nodeCount": tree.node_count,
         "transferBytes": serde_json::to_string(tree).map(|s| s.len()).unwrap_or(0),
         "stylesheets": tree.stylesheets,
+        "viewport": {"width": tree.viewport.width, "height": tree.viewport.height},
+        "documentHeight": tree.document_height,
     })
+}
+
+/// One script collected from a transfer tree, in execution order.
+#[derive(Debug, Clone, Serialize)]
+pub struct ScriptEntry {
+    /// Document-order index among script elements.
+    pub index: usize,
+    /// classic | defer | module | async | skipped
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub src: Option<String>,
+    /// Source to execute; None when skipped (non-JS type, or external
+    /// script with no host resolver supplying it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+}
+
+/// Host callback supplying external script text by src. Like stylesheets,
+/// the core never fetches; the host shell owns network and policy.
+pub type ScriptResolver<'a> = dyn FnMut(&str) -> Option<String> + 'a;
+
+fn collect_script_nodes<'a>(nodes: &'a [TransferNode], out: &mut Vec<&'a TransferNode>) {
+    for node in nodes {
+        if node.kind == "element" && node.name.as_deref() == Some("script") {
+            out.push(node);
+        }
+        // Template contents are inert: scripts inside do not execute.
+        collect_script_nodes(&node.children, out);
+    }
+}
+
+/// Collect scripts in deterministic execution order: classic scripts in
+/// document order first, then defer and module scripts in document
+/// order, then async scripts in document order. A real browser may run
+/// an async script earlier if it arrives first; Stasis chooses a
+/// reproducible order and documents it. Non-JavaScript types
+/// (application/json, importmap, text/plain, ...) are reported skipped.
+pub fn collect_scripts(
+    tree: &TransferTree,
+    resolver: Option<&mut ScriptResolver>,
+) -> Vec<ScriptEntry> {
+    let mut nodes = Vec::new();
+    collect_script_nodes(&tree.children, &mut nodes);
+    let mut resolver = resolver;
+    let mut classic = Vec::new();
+    let mut deferred = Vec::new();
+    let mut asynchronous = Vec::new();
+    for (index, node) in nodes.into_iter().enumerate() {
+        let attr = |name: &str| {
+            node.attributes
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
+        let has = |name: &str| node.attributes.iter().any(|(n, _)| n == name);
+        let script_type = attr("type").unwrap_or_default().trim().to_ascii_lowercase();
+        let is_module = script_type == "module";
+        let is_js = script_type.is_empty()
+            || matches!(
+                script_type.as_str(),
+                "text/javascript" | "application/javascript" | "text/ecmascript"
+                    | "application/ecmascript" | "module"
+            );
+        let src = attr("src").filter(|s| !s.trim().is_empty());
+        if !is_js {
+            classic.push(ScriptEntry {
+                index, kind: "skipped", src, code: None,
+                reason: Some("non-javascript-type"),
+            });
+            continue;
+        }
+        let code = match &src {
+            Some(src) => match resolver.as_deref_mut().and_then(|resolve| resolve(src)) {
+                Some(code) => Some(code),
+                None => {
+                    classic.push(ScriptEntry {
+                        index, kind: "skipped", src: Some(src.clone()), code: None,
+                        reason: Some("no-resolver-supplied-source"),
+                    });
+                    continue;
+                }
+            },
+            None => Some(node.children.iter().filter_map(|c| c.text.clone()).collect()),
+        };
+        let entry = ScriptEntry {
+            index,
+            kind: if is_module {
+                "module"
+            } else if has("async") {
+                "async"
+            } else if has("defer") {
+                "defer"
+            } else {
+                "classic"
+            },
+            src,
+            code,
+            reason: None,
+        };
+        match entry.kind {
+            "defer" | "module" => deferred.push(entry),
+            "async" => asynchronous.push(entry),
+            _ => classic.push(entry),
+        }
+    }
+    classic.extend(deferred);
+    classic.extend(asynchronous);
+    classic
+}
+
+/// Guest code executing collected scripts with per-script error
+/// isolation. Returns a JS expression evaluating to the results array,
+/// also stored on globalThis.__stasisScriptResults. Each script runs in
+/// global scope with document.currentScript set, like a parser-inserted
+/// script, except the full DOM is already present because transfer
+/// happens after parsing.
+pub fn run_scripts_js(tree: &TransferTree, resolver: Option<&mut ScriptResolver>) -> String {
+    let entries = collect_scripts(tree, resolver);
+    let payload = serde_json::to_string(&entries).expect("script entries serialize");
+    format!("globalThis.__stasisRunScripts({payload})")
+}
+
+/// Integrated load: transfer the tree, then execute its scripts in
+/// order. This is the one-call host entry for a parsed page.
+pub fn load_and_run_js(tree: &TransferTree, resolver: Option<&mut ScriptResolver>) -> String {
+    format!("{}; {}", load_transfer_js(tree), run_scripts_js(tree, resolver))
 }
