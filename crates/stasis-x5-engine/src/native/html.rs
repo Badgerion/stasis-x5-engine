@@ -1,0 +1,2264 @@
+//! Native HTML parser for Stasis, written from the WHATWG HTML syntax and
+//! tree-construction rules. This is a progressing subset, not a claim of
+//! full conformance: tokenizer states for data, RCDATA, raw text, script
+//! data, comments, doctypes and CDATA in foreign content; tree building
+//! with implied html/head/body, optional end tags, active formatting
+//! reconstruction, adoption-agency handling for misnested formatting,
+//! table foster parenting, templates, and SVG/MathML foreign content.
+
+use super::dom::{Document, Doctype, Namespace, NodeId, NodeKind, QuirksMode};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    Doctype(Doctype),
+    Start {
+        name: String,
+        attributes: Vec<(String, String)>,
+        self_closing: bool,
+    },
+    End {
+        name: String,
+    },
+    Text(String),
+    Comment(String),
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TextMode {
+    Data,
+    RcData(String),
+    RawText(String),
+    ScriptData,
+    PlainText,
+}
+
+struct Tokenizer<'a> {
+    input: &'a str,
+    pos: usize,
+    mode: TextMode,
+    allow_cdata: bool,
+    pending: Option<Token>,
+}
+
+impl<'a> Tokenizer<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            pos: 0,
+            mode: TextMode::Data,
+            allow_cdata: false,
+            pending: None,
+        }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.input[self.pos..]
+    }
+
+    fn starts_with(&self, text: &str) -> bool {
+        self.rest().starts_with(text)
+    }
+
+    fn starts_with_ci(&self, text: &str) -> bool {
+        self.rest()
+            .get(..text.len())
+            .map(|head| head.eq_ignore_ascii_case(text))
+            .unwrap_or(false)
+    }
+
+    fn bump(&mut self, count: usize) {
+        self.pos = (self.pos + count).min(self.input.len());
+    }
+
+    fn next_token(&mut self) -> Token {
+        if let Some(token) = self.pending.take() {
+            return token;
+        }
+        match self.mode.clone() {
+            TextMode::Data => self.data_token(),
+            TextMode::RcData(tag) => self.raw_token(&tag, true),
+            TextMode::RawText(tag) => self.raw_token(&tag, false),
+            TextMode::ScriptData => self.raw_token("script", false),
+            TextMode::PlainText => {
+                if self.pos >= self.input.len() {
+                    Token::Eof
+                } else {
+                    let text = self.rest().to_string();
+                    self.pos = self.input.len();
+                    Token::Text(text)
+                }
+            }
+        }
+    }
+
+    fn data_token(&mut self) -> Token {
+        if self.pos >= self.input.len() {
+            return Token::Eof;
+        }
+        if self.starts_with("<!--") {
+            return self.comment_token();
+        }
+        if self.allow_cdata && self.starts_with("<![CDATA[") {
+            self.bump(9);
+            let end = self.rest().find("]]>").unwrap_or(self.rest().len());
+            let text = self.rest()[..end].to_string();
+            self.bump(end + if end < self.rest().len() { 3 } else { 0 });
+            return if text.is_empty() {
+                self.data_token()
+            } else {
+                Token::Text(text)
+            };
+        }
+        if self.starts_with_ci("<!doctype") {
+            return self.doctype_token();
+        }
+        if self.starts_with("<!") || self.starts_with("<?") {
+            return self.bogus_comment_token();
+        }
+        if self.starts_with("</") {
+            let after = &self.rest()[2..];
+            if after.starts_with('>') {
+                self.bump(3);
+                return self.data_token();
+            }
+            if after.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false) {
+                return self.tag_token(true);
+            }
+            return self.bogus_comment_token();
+        }
+        if self.starts_with("<")
+            && self
+                .rest()[1..]
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphabetic())
+                .unwrap_or(false)
+        {
+            return self.tag_token(false);
+        }
+        self.text_token()
+    }
+
+    fn text_token(&mut self) -> Token {
+        let start = self.pos;
+        let bytes = self.input.as_bytes();
+        let mut index = self.pos;
+        while index < bytes.len() {
+            if bytes[index] == b'<' {
+                let tail = &self.input[index..];
+                let next = tail[1..].chars().next();
+                if tail.starts_with("<!--")
+                    || tail.starts_with("<!")
+                    || tail.starts_with("<?")
+                    || tail.starts_with("</")
+                    || next.map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+                {
+                    break;
+                }
+            }
+            index += 1;
+        }
+        if index == start {
+            index += 1;
+        }
+        self.pos = index;
+        Token::Text(decode_entities(&self.input[start..index], false))
+    }
+
+    fn comment_token(&mut self) -> Token {
+        self.bump(4);
+        if self.starts_with(">") {
+            self.bump(1);
+            return Token::Comment(String::new());
+        }
+        if self.starts_with("->") {
+            self.bump(2);
+            return Token::Comment(String::new());
+        }
+        let end = self.rest().find("-->").unwrap_or(self.rest().len());
+        let text = self.rest()[..end].to_string();
+        self.bump(end);
+        if self.starts_with("-->") {
+            self.bump(3);
+        } else {
+            self.pos = self.input.len();
+        }
+        Token::Comment(text)
+    }
+
+    fn bogus_comment_token(&mut self) -> Token {
+        self.bump(2);
+        let end = self.rest().find('>').unwrap_or(self.rest().len());
+        let text = self.rest()[..end].to_string();
+        self.bump(end);
+        if self.starts_with(">") {
+            self.bump(1);
+        }
+        Token::Comment(text)
+    }
+
+    fn doctype_token(&mut self) -> Token {
+        self.bump(9);
+        self.skip_spaces();
+        let name = self.read_word().map(|word| word.to_ascii_lowercase());
+        self.skip_spaces();
+        let mut public_id = None;
+        let mut system_id = None;
+        if self.starts_with_ci("public") {
+            self.bump(6);
+            self.skip_spaces();
+            public_id = self.read_quoted();
+            self.skip_spaces();
+            system_id = self.read_quoted();
+        } else if self.starts_with_ci("system") {
+            self.bump(6);
+            self.skip_spaces();
+            system_id = self.read_quoted();
+        }
+        if let Some(end) = self.rest().find('>') {
+            self.bump(end + 1);
+        } else {
+            self.pos = self.input.len();
+        }
+        Token::Doctype(Doctype {
+            name,
+            public_id,
+            system_id,
+        })
+    }
+
+    fn skip_spaces(&mut self) {
+        while self
+            .rest()
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_whitespace())
+            .unwrap_or(false)
+        {
+            self.bump(1);
+        }
+    }
+
+    fn read_word(&mut self) -> Option<String> {
+        let end = self
+            .rest()
+            .find(|c: char| c.is_ascii_whitespace() || c == '>')
+            .unwrap_or(self.rest().len());
+        if end == 0 {
+            return None;
+        }
+        let word = self.rest()[..end].to_string();
+        self.bump(end);
+        Some(word)
+    }
+
+    fn read_quoted(&mut self) -> Option<String> {
+        let quote = self.rest().chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return self.read_word();
+        }
+        self.bump(1);
+        let end = self.rest().find(quote).unwrap_or(self.rest().len());
+        let value = self.rest()[..end].to_string();
+        self.bump(end);
+        if self.starts_with(&quote.to_string()) {
+            self.bump(1);
+        }
+        Some(value)
+    }
+
+    fn tag_token(&mut self, end_tag: bool) -> Token {
+        self.bump(if end_tag { 2 } else { 1 });
+        let name_end = self
+            .rest()
+            .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .unwrap_or(self.rest().len());
+        let name = self.rest()[..name_end].to_ascii_lowercase();
+        self.bump(name_end);
+        let mut attributes: Vec<(String, String)> = Vec::new();
+        let mut self_closing = false;
+        loop {
+            self.skip_spaces();
+            if self.pos >= self.input.len() {
+                break;
+            }
+            if self.starts_with("/>") {
+                self_closing = true;
+                self.bump(2);
+                break;
+            }
+            if self.starts_with(">") {
+                self.bump(1);
+                break;
+            }
+            if self.starts_with("/") {
+                self.bump(1);
+                continue;
+            }
+            let attr_end = self
+                .rest()
+                .find(|c: char| c.is_ascii_whitespace() || c == '=' || c == '/' || c == '>')
+                .unwrap_or(self.rest().len());
+            if attr_end == 0 {
+                self.bump(1);
+                continue;
+            }
+            let attr_name = self.rest()[..attr_end].to_ascii_lowercase();
+            self.bump(attr_end);
+            self.skip_spaces();
+            let mut value = String::new();
+            if self.starts_with("=") {
+                self.bump(1);
+                self.skip_spaces();
+                if let Some(quote) = self.rest().chars().next().filter(|c| *c == '"' || *c == '\'') {
+                    self.bump(1);
+                    let end = self.rest().find(quote).unwrap_or(self.rest().len());
+                    value = decode_entities(&self.rest()[..end], true);
+                    self.bump(end);
+                    if self.starts_with(&quote.to_string()) {
+                        self.bump(1);
+                    }
+                } else {
+                    let end = self
+                        .rest()
+                        .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                        .unwrap_or(self.rest().len());
+                    value = decode_entities(&self.rest()[..end], true);
+                    self.bump(end);
+                }
+            }
+            if !end_tag && !attributes.iter().any(|(existing, _)| existing == &attr_name) {
+                attributes.push((attr_name, value));
+            }
+        }
+        if end_tag {
+            Token::End { name }
+        } else {
+            Token::Start {
+                name,
+                attributes,
+                self_closing,
+            }
+        }
+    }
+
+    fn raw_token(&mut self, tag: &str, decode: bool) -> Token {
+        if self.pos >= self.input.len() {
+            self.mode = TextMode::Data;
+            return Token::Eof;
+        }
+        let close = format!("</{tag}");
+        let lower = self.rest().to_ascii_lowercase();
+        let mut search_from = 0usize;
+        let close_at = loop {
+            match lower[search_from..].find(&close) {
+                Some(found) => {
+                    let at = search_from + found;
+                    let after = lower[at + close.len()..].chars().next();
+                    if after
+                        .map(|c| c.is_ascii_whitespace() || c == '/' || c == '>')
+                        .unwrap_or(true)
+                    {
+                        break Some(at);
+                    }
+                    search_from = at + close.len();
+                }
+                None => break None,
+            }
+        };
+        match close_at {
+            Some(0) => {
+                self.mode = TextMode::Data;
+                self.tag_token(true)
+            }
+            Some(at) => {
+                let raw = &self.rest()[..at];
+                let text = if decode {
+                    decode_entities(raw, false)
+                } else {
+                    raw.to_string()
+                };
+                self.bump(at);
+                Token::Text(text)
+            }
+            None => {
+                let raw = self.rest().to_string();
+                self.pos = self.input.len();
+                self.mode = TextMode::Data;
+                Token::Text(if decode {
+                    decode_entities(&raw, false)
+                } else {
+                    raw
+                })
+            }
+        }
+    }
+}
+
+fn named_entity(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" => "\u{00a0}",
+        "copy" => "\u{00a9}",
+        "reg" => "\u{00ae}",
+        "trade" => "\u{2122}",
+        "hellip" => "\u{2026}",
+        "mdash" => "\u{2014}",
+        "ndash" => "\u{2013}",
+        "lsquo" => "\u{2018}",
+        "rsquo" => "\u{2019}",
+        "ldquo" => "\u{201c}",
+        "rdquo" => "\u{201d}",
+        "laquo" => "\u{00ab}",
+        "raquo" => "\u{00bb}",
+        "times" => "\u{00d7}",
+        "divide" => "\u{00f7}",
+        "plusmn" => "\u{00b1}",
+        "deg" => "\u{00b0}",
+        "micro" => "\u{00b5}",
+        "para" => "\u{00b6}",
+        "middot" => "\u{00b7}",
+        "bull" => "\u{2022}",
+        "dagger" => "\u{2020}",
+        "Dagger" => "\u{2021}",
+        "permil" => "\u{2030}",
+        "prime" => "\u{2032}",
+        "Prime" => "\u{2033}",
+        "euro" => "\u{20ac}",
+        "pound" => "\u{00a3}",
+        "yen" => "\u{00a5}",
+        "cent" => "\u{00a2}",
+        "curren" => "\u{00a4}",
+        "sect" => "\u{00a7}",
+        "uml" => "\u{00a8}",
+        "ordf" => "\u{00aa}",
+        "ordm" => "\u{00ba}",
+        "iexcl" => "\u{00a1}",
+        "iquest" => "\u{00bf}",
+        "szlig" => "\u{00df}",
+        "agrave" => "\u{00e0}",
+        "aacute" => "\u{00e1}",
+        "acirc" => "\u{00e2}",
+        "atilde" => "\u{00e3}",
+        "auml" => "\u{00e4}",
+        "aring" => "\u{00e5}",
+        "aelig" => "\u{00e6}",
+        "ccedil" => "\u{00e7}",
+        "egrave" => "\u{00e8}",
+        "eacute" => "\u{00e9}",
+        "ecirc" => "\u{00ea}",
+        "euml" => "\u{00eb}",
+        "igrave" => "\u{00ec}",
+        "iacute" => "\u{00ed}",
+        "icirc" => "\u{00ee}",
+        "iuml" => "\u{00ef}",
+        "ntilde" => "\u{00f1}",
+        "ograve" => "\u{00f2}",
+        "oacute" => "\u{00f3}",
+        "ocirc" => "\u{00f4}",
+        "otilde" => "\u{00f5}",
+        "ouml" => "\u{00f6}",
+        "oslash" => "\u{00f8}",
+        "ugrave" => "\u{00f9}",
+        "uacute" => "\u{00fa}",
+        "ucirc" => "\u{00fb}",
+        "uuml" => "\u{00fc}",
+        "yacute" => "\u{00fd}",
+        "yuml" => "\u{00ff}",
+        "Agrave" => "\u{00c0}",
+        "Aacute" => "\u{00c1}",
+        "Acirc" => "\u{00c2}",
+        "Atilde" => "\u{00c3}",
+        "Auml" => "\u{00c4}",
+        "Aring" => "\u{00c5}",
+        "AElig" => "\u{00c6}",
+        "Ccedil" => "\u{00c7}",
+        "Egrave" => "\u{00c8}",
+        "Eacute" => "\u{00c9}",
+        "Ecirc" => "\u{00ca}",
+        "Euml" => "\u{00cb}",
+        "Ntilde" => "\u{00d1}",
+        "Ouml" => "\u{00d6}",
+        "Uuml" => "\u{00dc}",
+        "alpha" => "\u{03b1}",
+        "beta" => "\u{03b2}",
+        "gamma" => "\u{03b3}",
+        "delta" => "\u{03b4}",
+        "epsilon" => "\u{03b5}",
+        "theta" => "\u{03b8}",
+        "lambda" => "\u{03bb}",
+        "mu" => "\u{03bc}",
+        "pi" => "\u{03c0}",
+        "sigma" => "\u{03c3}",
+        "tau" => "\u{03c4}",
+        "phi" => "\u{03c6}",
+        "omega" => "\u{03c9}",
+        "Alpha" => "\u{0391}",
+        "Beta" => "\u{0392}",
+        "Gamma" => "\u{0393}",
+        "Delta" => "\u{0394}",
+        "Theta" => "\u{0398}",
+        "Lambda" => "\u{039b}",
+        "Pi" => "\u{03a0}",
+        "Sigma" => "\u{03a3}",
+        "Phi" => "\u{03a6}",
+        "Omega" => "\u{03a9}",
+        "infin" => "\u{221e}",
+        "ne" => "\u{2260}",
+        "le" => "\u{2264}",
+        "ge" => "\u{2265}",
+        "minus" => "\u{2212}",
+        "lowast" => "\u{2217}",
+        "radic" => "\u{221a}",
+        "prop" => "\u{221d}",
+        "part" => "\u{2202}",
+        "int" => "\u{222b}",
+        "asymp" => "\u{2248}",
+        "equiv" => "\u{2261}",
+        "isin" => "\u{2208}",
+        "notin" => "\u{2209}",
+        "ni" => "\u{220b}",
+        "prod" => "\u{220f}",
+        "sum" => "\u{2211}",
+        "larr" => "\u{2190}",
+        "uarr" => "\u{2191}",
+        "rarr" => "\u{2192}",
+        "darr" => "\u{2193}",
+        "harr" => "\u{2194}",
+        "spades" => "\u{2660}",
+        "clubs" => "\u{2663}",
+        "hearts" => "\u{2665}",
+        "diams" => "\u{2666}",
+        "check" => "\u{2713}",
+        "cross" => "\u{2717}",
+        "star" => "\u{2605}",
+        "Tab" => "\t",
+        "NewLine" => "\n",
+        _ => return None,
+    })
+}
+
+fn decode_entities(input: &str, in_attribute: bool) -> String {
+    if !input.contains('&') {
+        return input.replace('\0', "\u{fffd}");
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        if let Some(stripped) = tail.strip_prefix('#') {
+            let hex_prefix = stripped.starts_with('x') || stripped.starts_with('X');
+            let (digits, radix) = if let Some(hex) = stripped
+                .strip_prefix('x')
+                .or_else(|| stripped.strip_prefix('X'))
+            {
+                (
+                    hex.chars()
+                        .take_while(|c| c.is_ascii_hexdigit())
+                        .collect::<String>(),
+                    16,
+                )
+            } else {
+                (
+                    stripped
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect::<String>(),
+                    10,
+                )
+            };
+            if digits.is_empty() {
+                out.push('&');
+                rest = tail;
+                continue;
+            }
+            let consumed = tail.len() - stripped.len() + digits.len() + usize::from(hex_prefix);
+            let mut after = &tail[consumed..];
+            if after.starts_with(';') {
+                after = &after[1..];
+            }
+            let value = u32::from_str_radix(&digits, radix).unwrap_or(0xfffd);
+            let ch = match value {
+                0 => '\u{fffd}',
+                0x80..=0x9f => windows_1252(value),
+                _ => char::from_u32(value).unwrap_or('\u{fffd}'),
+            };
+            out.push(ch);
+            rest = after;
+            continue;
+        }
+        let name_len = tail
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+        let name = &tail[..name_len];
+        let after_name = &tail[name_len..];
+        if let Some(value) = named_entity(name) {
+            if after_name.starts_with(';') {
+                out.push_str(value);
+                rest = &after_name[1..];
+                continue;
+            }
+            // A small legacy set may omit the semicolon in text. In an
+            // attribute, a following alphanumeric or equals sign means the
+            // reference is literal text.
+            let legacy = matches!(name, "amp" | "lt" | "gt" | "quot" | "copy" | "nbsp" | "reg");
+            let blocked = in_attribute
+                && after_name
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphanumeric() || c == '=')
+                    .unwrap_or(false);
+            if legacy && !blocked {
+                out.push_str(value);
+                rest = after_name;
+                continue;
+            }
+        }
+        out.push('&');
+        rest = tail;
+    }
+    out.push_str(rest);
+    out.replace('\0', "\u{fffd}")
+}
+
+fn windows_1252(value: u32) -> char {
+    match value {
+        0x80 => '\u{20ac}',
+        0x82 => '\u{201a}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201e}',
+        0x85 => '\u{2026}',
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02c6}',
+        0x89 => '\u{2030}',
+        0x8a => '\u{0160}',
+        0x8b => '\u{2039}',
+        0x8c => '\u{0152}',
+        0x8e => '\u{017d}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201c}',
+        0x94 => '\u{201d}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x98 => '\u{02dc}',
+        0x99 => '\u{2122}',
+        0x9a => '\u{0161}',
+        0x9b => '\u{203a}',
+        0x9c => '\u{0153}',
+        0x9e => '\u{017e}',
+        0x9f => '\u{0178}',
+        _ => char::from_u32(value).unwrap_or('\u{fffd}'),
+    }
+}
+
+const VOID: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+    "source", "track", "wbr",
+];
+const FORMATTING: &[&str] = &[
+    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt",
+    "u",
+];
+const SPECIAL: &[&str] = &[
+    "address", "applet", "area", "article", "aside", "base", "basefont", "bgsound",
+    "blockquote", "body", "br", "button", "caption", "center", "col", "colgroup", "dd",
+    "details", "dir", "div", "dl", "dt", "embed", "fieldset", "figcaption", "figure", "footer",
+    "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup",
+    "hr", "html", "iframe", "img", "input", "isindex", "li", "link", "listing", "main",
+    "marquee", "menu", "meta", "nav", "noembed", "noframes", "noscript", "object", "ol", "p",
+    "param", "plaintext", "pre", "script", "search", "section", "select", "source", "style",
+    "summary", "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "title",
+    "tr", "track", "ul", "wbr", "xmp",
+];
+const HEAD_ELEMENTS: &[&str] = &[
+    "base", "basefont", "bgsound", "link", "meta", "noframes", "noscript", "script", "style",
+    "template", "title",
+];
+const P_CLOSERS: &[&str] = &[
+    "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div",
+    "dl", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5",
+    "h6", "header", "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "section",
+    "summary", "table", "ul",
+];
+const IMPLIED_END: &[&str] = &[
+    "dd", "dt", "li", "optgroup", "option", "p", "rb", "rp", "rt", "rtc",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Active {
+    Marker,
+    Element(NodeId),
+}
+
+struct TreeBuilder {
+    doc: Document,
+    stack: Vec<NodeId>,
+    active: Vec<Active>,
+    html: Option<NodeId>,
+    head: Option<NodeId>,
+    body: Option<NodeId>,
+    form: Option<NodeId>,
+    foster: bool,
+    strip_first_newline: bool,
+    seen_doctype: bool,
+}
+
+pub fn parse_document(input: &str) -> Document {
+    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    let mut tokenizer = Tokenizer::new(&normalized);
+    let mut builder = TreeBuilder {
+        doc: Document::new(),
+        stack: Vec::new(),
+        active: Vec::new(),
+        html: None,
+        head: None,
+        body: None,
+        form: None,
+        foster: false,
+        strip_first_newline: false,
+        seen_doctype: false,
+    };
+    loop {
+        tokenizer.allow_cdata = builder.in_foreign_content();
+        let token = tokenizer.next_token();
+        if token == Token::Eof {
+            break;
+        }
+        builder.process(token, &mut tokenizer);
+    }
+    builder.ensure_html();
+    builder.ensure_head();
+    builder.ensure_body();
+    builder.doc
+}
+
+impl TreeBuilder {
+    fn tag(&self, id: NodeId) -> &str {
+        self.doc.tag_name(id).unwrap_or("")
+    }
+
+    fn current(&self) -> Option<NodeId> {
+        self.stack.last().copied()
+    }
+
+    fn current_tag(&self) -> &str {
+        self.current().map(|id| self.tag(id)).unwrap_or("")
+    }
+
+    fn namespace_of(&self, id: NodeId) -> Namespace {
+        self.doc
+            .element(id)
+            .map(|data| data.namespace)
+            .unwrap_or(Namespace::None)
+    }
+
+    fn ensure_html(&mut self) -> NodeId {
+        if let Some(html) = self.html {
+            return html;
+        }
+        let html = self.doc.create_element("html", Namespace::Html, Vec::new());
+        let root = self.doc.root();
+        self.doc.append_child(root, html);
+        self.html = Some(html);
+        self.stack.push(html);
+        html
+    }
+
+    fn ensure_head(&mut self) -> NodeId {
+        let html = self.ensure_html();
+        if let Some(head) = self.head {
+            return head;
+        }
+        let head = self.doc.create_element("head", Namespace::Html, Vec::new());
+        match self.body {
+            Some(body) => self.doc.insert_before(html, head, Some(body)),
+            None => self.doc.append_child(html, head),
+        }
+        self.head = Some(head);
+        head
+    }
+
+    fn ensure_body(&mut self) -> NodeId {
+        let html = self.ensure_html();
+        self.ensure_head();
+        if let Some(body) = self.body {
+            return body;
+        }
+        // Close anything still open above html before the body starts.
+        while self.stack.len() > 1 {
+            self.stack.pop();
+        }
+        if self.stack.is_empty() {
+            self.stack.push(html);
+        }
+        let body = self.doc.create_element("body", Namespace::Html, Vec::new());
+        self.doc.append_child(html, body);
+        self.body = Some(body);
+        self.stack.push(body);
+        body
+    }
+
+    fn merge_attributes(&mut self, id: NodeId, attributes: &[(String, String)]) {
+        for (name, value) in attributes {
+            if self.doc.attribute(id, name).is_none() {
+                self.doc.set_attribute(id, name, value);
+            }
+        }
+    }
+
+    fn insertion_parent(&self) -> NodeId {
+        match self.current() {
+            Some(current) => {
+                if self.tag(current) == "template" {
+                    if let Some(contents) =
+                        self.doc.element(current).and_then(|data| data.template_contents)
+                    {
+                        return contents;
+                    }
+                }
+                current
+            }
+            None => self.body.or(self.html).unwrap_or_else(|| self.doc.root()),
+        }
+    }
+
+    fn appropriate_place(&self) -> (NodeId, Option<NodeId>) {
+        let parent = self.insertion_parent();
+        if self.foster {
+            if let Some(table) = self.nearest_table() {
+                if let Some(table_parent) = self.doc.parent(table) {
+                    return (table_parent, Some(table));
+                }
+                // Table has no parent in the tree (inside a template
+                // fragment edge): append into the element below it in the
+                // stack, matching the foster parenting fallback.
+                if let Some(position) = self.stack.iter().position(|id| *id == table) {
+                    if position > 0 {
+                        return (self.stack[position - 1], None);
+                    }
+                }
+            }
+        }
+        (parent, None)
+    }
+
+    fn nearest_table(&self) -> Option<NodeId> {
+        self.stack
+            .iter()
+            .rev()
+            .copied()
+            .find(|id| self.tag(*id) == "table")
+    }
+
+    fn insert_node(&mut self, node: NodeId) {
+        let (parent, reference) = self.appropriate_place();
+        self.doc.insert_before(parent, node, reference);
+    }
+
+    fn insert_element(
+        &mut self,
+        name: &str,
+        namespace: Namespace,
+        attributes: Vec<(String, String)>,
+        push: bool,
+    ) -> NodeId {
+        let element = self.doc.create_element(name, namespace, attributes);
+        self.insert_node(element);
+        if push {
+            self.stack.push(element);
+        }
+        element
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let (parent, reference) = self.appropriate_place();
+        // Merge with an adjacent text sibling at the insertion point.
+        let adjacent = match reference {
+            Some(reference) => self
+                .doc
+                .get(reference)
+                .and_then(|node| node.prev_sibling),
+            None => self.doc.get(parent).and_then(|node| node.last_child),
+        };
+        if let Some(adjacent) = adjacent {
+            if let Some(node) = self.doc.get_mut(adjacent) {
+                if let NodeKind::Text(existing) = &mut node.kind {
+                    existing.push_str(text);
+                    return;
+                }
+            }
+        }
+        let node = self.doc.create_text(text);
+        self.doc.insert_before(parent, node, reference);
+    }
+
+    fn insert_comment(&mut self, text: String) {
+        let node = self.doc.create_comment(text);
+        if self.html.is_none() {
+            let root = self.doc.root();
+            self.doc.append_child(root, node);
+        } else {
+            self.insert_node(node);
+        }
+    }
+
+    fn process(&mut self, token: Token, tokenizer: &mut Tokenizer) {
+        match token {
+            Token::Doctype(doctype) => {
+                if self.html.is_none() && !self.seen_doctype {
+                    self.seen_doctype = true;
+                    self.doc.set_quirks_mode(quirks_for(&doctype));
+                    let node = self.doc.create_doctype(doctype);
+                    let root = self.doc.root();
+                    self.doc.append_child(root, node);
+                }
+            }
+            Token::Comment(text) => self.insert_comment(text),
+            Token::Text(text) => self.text(text),
+            Token::Start {
+                name,
+                attributes,
+                self_closing,
+            } => self.start_tag(name, attributes, self_closing, tokenizer),
+            Token::End { name } => self.end_tag(&name),
+            Token::Eof => {}
+        }
+    }
+
+    fn text(&mut self, mut text: String) {
+        if self.strip_first_newline {
+            self.strip_first_newline = false;
+            if text.starts_with('\n') {
+                text.remove(0);
+            }
+            if text.is_empty() {
+                return;
+            }
+        }
+        if self.body.is_none() {
+            if text.trim().is_empty() {
+                // Whitespace before the body is dropped, except inside
+                // head elements such as title/style/script where the
+                // current node collects it.
+                if matches!(self.current_tag(), "title" | "style" | "script" | "noscript" | "textarea") {
+                    self.insert_text(&text);
+                }
+                return;
+            }
+            if !matches!(self.current_tag(), "title" | "style" | "script" | "noscript" | "textarea" | "template") {
+                self.ensure_body();
+            }
+        }
+        let in_table_context = matches!(
+            self.current_tag(),
+            "table" | "tbody" | "thead" | "tfoot" | "tr"
+        );
+        if in_table_context {
+            if text.trim().is_empty() {
+                self.insert_text(&text);
+            } else {
+                let was_foster = self.foster;
+                self.foster = true;
+                self.reconstruct_formatting();
+                self.insert_text(&text);
+                self.foster = was_foster;
+            }
+            return;
+        }
+        if !matches!(self.current_tag(), "style" | "script" | "title" | "textarea") {
+            self.reconstruct_formatting();
+        }
+        self.insert_text(&text);
+    }
+
+    fn start_tag(
+        &mut self,
+        name: String,
+        attributes: Vec<(String, String)>,
+        self_closing: bool,
+        tokenizer: &mut Tokenizer,
+    ) {
+        // In a table context, content that does not belong in the table
+        // is foster parented before the table.
+        const TABLE_ALLOWED: &[&str] = &[
+            "caption", "colgroup", "col", "tbody", "thead", "tfoot", "tr", "td", "th",
+            "table", "style", "script", "template", "form", "input", "html", "head", "body",
+        ];
+        let in_table_context = matches!(
+            self.current_tag(),
+            "table" | "tbody" | "thead" | "tfoot" | "tr"
+        );
+        if in_table_context && !TABLE_ALLOWED.contains(&name.as_str()) {
+            let was_foster = self.foster;
+            self.foster = true;
+            self.start_tag_inner(name, attributes, self_closing, tokenizer);
+            self.foster = was_foster;
+            return;
+        }
+        self.start_tag_inner(name, attributes, self_closing, tokenizer);
+    }
+
+    fn start_tag_inner(
+        &mut self,
+        name: String,
+        attributes: Vec<(String, String)>,
+        self_closing: bool,
+        tokenizer: &mut Tokenizer,
+    ) {
+        let name = if name == "image" { "img".to_string() } else { name };
+        match name.as_str() {
+            "html" => {
+                let html = self.ensure_html();
+                self.merge_attributes(html, &attributes);
+                return;
+            }
+            "head" => {
+                if self.body.is_none() {
+                    let head = self.ensure_head();
+                    self.merge_attributes(head, &attributes);
+                    if !self.stack.contains(&head) {
+                        self.stack.push(head);
+                    }
+                }
+                return;
+            }
+            "body" => {
+                if self.body.is_none() {
+                    self.ensure_head();
+                    let body = self.ensure_body();
+                    self.merge_attributes(body, &attributes);
+                } else if let Some(body) = self.body {
+                    self.merge_attributes(body, &attributes);
+                }
+                return;
+            }
+            "frameset" => {
+                // Frameset documents are outside the subset; treat as body
+                // content container so frame children still land somewhere.
+                self.ensure_body();
+            }
+            _ => {}
+        }
+
+        if self.body.is_none() && HEAD_ELEMENTS.contains(&name.as_str()) {
+            let head = self.ensure_head();
+            if !self.stack.contains(&head) {
+                self.stack.push(head);
+            }
+            self.head_element(&name, attributes, self_closing, tokenizer);
+            return;
+        }
+        if self.body.is_none() {
+            self.ensure_body();
+        }
+
+        // Foreign content: SVG/MathML subtrees keep their namespace and
+        // honor self-closing syntax until an integration point.
+        if self.in_foreign_content() && !self.at_integration_point() {
+            self.foreign_start(&name, attributes, self_closing, tokenizer);
+            return;
+        }
+
+        match name.as_str() {
+            "base" | "basefont" | "bgsound" | "link" | "meta" | "title" | "noscript"
+            | "noframes" | "script" | "style" | "template" => {
+                self.head_element(&name, attributes, self_closing, tokenizer);
+            }
+            "svg" | "math" => {
+                self.reconstruct_formatting();
+                let namespace = if name == "svg" {
+                    Namespace::Svg
+                } else {
+                    Namespace::MathMl
+                };
+                let attributes = adjust_foreign_attributes(attributes);
+                self.insert_element(
+                    &adjust_foreign_tag(&name),
+                    namespace,
+                    attributes,
+                    !self_closing,
+                );
+            }
+            "table" => {
+                if self.has_in_scope(&["p"], Scope::Button) {
+                    self.close_p();
+                }
+                // A table start inside a table (outside a cell) closes the
+                // earlier table first.
+                if self.nearest_table().is_some()
+                    && !matches!(self.current_tag(), "td" | "th" | "caption")
+                    && self.in_table_scope_context()
+                {
+                    self.pop_until_tag("table");
+                    self.clear_active_to_marker();
+                    self.start_tag(name, attributes, self_closing, tokenizer);
+                    return;
+                }
+                self.insert_element("table", Namespace::Html, attributes, true);
+                self.foster = false;
+            }
+            "caption" | "colgroup" | "tbody" | "thead" | "tfoot" => {
+                if self.nearest_table().is_some() {
+                    self.clear_stack_to(&["table", "template", "html"]);
+                    self.active.push(Active::Marker);
+                    self.insert_element(&name, Namespace::Html, attributes, true);
+                }
+            }
+            "col" => {
+                if self.current_tag() == "colgroup" {
+                    self.insert_element("col", Namespace::Html, attributes, false);
+                }
+            }
+            "tr" => {
+                if self.nearest_table().is_some() {
+                    self.clear_stack_to(&["tbody", "thead", "tfoot", "table", "template", "html"]);
+                    if self.current_tag() == "table" {
+                        self.insert_element("tbody", Namespace::Html, Vec::new(), true);
+                    }
+                    self.active.push(Active::Marker);
+                    self.insert_element("tr", Namespace::Html, attributes, true);
+                }
+            }
+            "td" | "th" => {
+                if self.nearest_table().is_some() {
+                    self.clear_stack_to(&["tr", "table", "template", "html"]);
+                    if self.current_tag() == "table" {
+                        self.insert_element("tbody", Namespace::Html, Vec::new(), true);
+                        self.insert_element("tr", Namespace::Html, Vec::new(), true);
+                    }
+                    self.active.push(Active::Marker);
+                    self.insert_element(&name, Namespace::Html, attributes, true);
+                }
+            }
+            "form" => {
+                if self.form.is_some() && !self.stack.iter().any(|id| self.tag(*id) == "template") {
+                    return;
+                }
+                if self.has_in_scope(&["p"], Scope::Button) {
+                    self.close_p();
+                }
+                let in_table = matches!(
+                    self.current_tag(),
+                    "table" | "tbody" | "thead" | "tfoot" | "tr"
+                );
+                let form = self.insert_element("form", Namespace::Html, attributes, !in_table);
+                self.form = Some(form);
+            }
+            "plaintext" => {
+                if self.has_in_scope(&["p"], Scope::Button) {
+                    self.close_p();
+                }
+                self.insert_element("plaintext", Namespace::Html, attributes, true);
+                tokenizer.mode = TextMode::PlainText;
+            }
+            "textarea" => {
+                self.reconstruct_formatting();
+                self.insert_element("textarea", Namespace::Html, attributes, true);
+                self.strip_first_newline = true;
+                tokenizer.mode = TextMode::RcData("textarea".to_string());
+            }
+            "xmp" | "iframe" | "noembed" => {
+                if self.has_in_scope(&["p"], Scope::Button) {
+                    self.close_p();
+                }
+                self.reconstruct_formatting();
+                self.insert_element(&name, Namespace::Html, attributes, true);
+                tokenizer.mode = TextMode::RawText(name.clone());
+            }
+            "select" => {
+                self.reconstruct_formatting();
+                self.insert_element("select", Namespace::Html, attributes, true);
+            }
+            "option" => {
+                if self.current_tag() == "option" {
+                    self.stack.pop();
+                }
+                self.reconstruct_formatting();
+                self.insert_element("option", Namespace::Html, attributes, true);
+            }
+            "optgroup" => {
+                if self.current_tag() == "option" {
+                    self.stack.pop();
+                }
+                if self.current_tag() == "optgroup" {
+                    self.stack.pop();
+                }
+                self.reconstruct_formatting();
+                self.insert_element("optgroup", Namespace::Html, attributes, true);
+            }
+            "input" | "keygen" => {
+                if self.current_tag() == "select" {
+                    self.pop_until_tag("select");
+                }
+                self.reconstruct_formatting();
+                self.insert_element(&name, Namespace::Html, attributes, false);
+            }
+            "hr" => {
+                if self.has_in_scope(&["p"], Scope::Button) {
+                    self.close_p();
+                }
+                self.insert_element("hr", Namespace::Html, attributes, false);
+            }
+            "br" | "area" | "embed" | "img" | "param" | "source" | "track" | "wbr" => {
+                self.reconstruct_formatting();
+                self.insert_element(&name, Namespace::Html, attributes, false);
+            }
+            "li" => {
+                self.close_list_item(&["li"]);
+                if self.has_in_scope(&["p"], Scope::Button) {
+                    self.close_p();
+                }
+                self.insert_element("li", Namespace::Html, attributes, true);
+            }
+            "dd" | "dt" => {
+                self.close_list_item(&["dd", "dt"]);
+                if self.has_in_scope(&["p"], Scope::Button) {
+                    self.close_p();
+                }
+                self.insert_element(&name, Namespace::Html, attributes, true);
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                if self.has_in_scope(&["p"], Scope::Button) {
+                    self.close_p();
+                }
+                if matches!(self.current_tag(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+                    self.stack.pop();
+                }
+                self.insert_element(&name, Namespace::Html, attributes, true);
+            }
+            "a" => {
+                if self.active_formatting_contains("a") {
+                    self.adoption_agency("a");
+                    self.remove_active_tag("a");
+                    self.remove_from_stack_tag("a");
+                }
+                self.reconstruct_formatting();
+                let element = self.insert_element("a", Namespace::Html, attributes, true);
+                self.push_active(element);
+            }
+            "nobr" => {
+                self.reconstruct_formatting();
+                if self.has_in_scope(&["nobr"], Scope::Button) {
+                    self.adoption_agency("nobr");
+                    self.reconstruct_formatting();
+                }
+                let element = self.insert_element("nobr", Namespace::Html, attributes, true);
+                self.push_active(element);
+            }
+            "button" => {
+                if self.has_in_scope(&["button"], Scope::Default) {
+                    self.generate_implied_end_tags();
+                    self.pop_until_tag("button");
+                }
+                self.reconstruct_formatting();
+                self.insert_element("button", Namespace::Html, attributes, true);
+            }
+            "applet" | "marquee" | "object" => {
+                self.reconstruct_formatting();
+                self.insert_element(&name, Namespace::Html, attributes, true);
+                self.active.push(Active::Marker);
+            }
+            _ if FORMATTING.contains(&name.as_str()) => {
+                self.reconstruct_formatting();
+                let element = self.insert_element(&name, Namespace::Html, attributes, true);
+                self.push_active(element);
+            }
+            _ if P_CLOSERS.contains(&name.as_str()) => {
+                if self.has_in_scope(&["p"], Scope::Button) {
+                    self.close_p();
+                }
+                self.insert_element(&name, Namespace::Html, attributes, true);
+                if matches!(name.as_str(), "pre" | "listing") {
+                    self.strip_first_newline = true;
+                }
+            }
+            _ => {
+                // Anything else, including unknown and custom elements.
+                // Inside a table context, stray content is foster parented.
+                let in_table_context = matches!(
+                    self.current_tag(),
+                    "table" | "tbody" | "thead" | "tfoot" | "tr"
+                );
+                if in_table_context {
+                    let was_foster = self.foster;
+                    self.foster = true;
+                    self.reconstruct_formatting();
+                    self.insert_element(&name, Namespace::Html, attributes, !VOID.contains(&name.as_str()));
+                    self.foster = was_foster;
+                } else {
+                    self.reconstruct_formatting();
+                    self.insert_element(&name, Namespace::Html, attributes, !VOID.contains(&name.as_str()));
+                }
+            }
+        }
+    }
+
+    fn head_element(
+        &mut self,
+        name: &str,
+        attributes: Vec<(String, String)>,
+        _self_closing: bool,
+        tokenizer: &mut Tokenizer,
+    ) {
+        match name {
+            "base" | "basefont" | "bgsound" | "link" | "meta" => {
+                self.insert_element(name, Namespace::Html, attributes, false);
+            }
+            "title" => {
+                self.insert_element("title", Namespace::Html, attributes, true);
+                tokenizer.mode = TextMode::RcData("title".to_string());
+            }
+            "style" | "noframes" => {
+                self.insert_element(name, Namespace::Html, attributes, true);
+                tokenizer.mode = TextMode::RawText(name.to_string());
+            }
+            "script" => {
+                self.insert_element("script", Namespace::Html, attributes, true);
+                tokenizer.mode = TextMode::ScriptData;
+            }
+            "noscript" => {
+                // Scripting is enabled in Stasis: head noscript is raw
+                // text, body noscript content is parsed but inert in the
+                // guest. Raw text keeps both simple and honest.
+                self.insert_element("noscript", Namespace::Html, attributes, true);
+                tokenizer.mode = TextMode::RawText("noscript".to_string());
+            }
+            "template" => {
+                let template = self.insert_element("template", Namespace::Html, attributes, true);
+                let contents = self.doc.create_fragment();
+                if let Some(data) = self.doc.element_mut(template) {
+                    data.template_contents = Some(contents);
+                }
+                self.active.push(Active::Marker);
+            }
+            _ => {}
+        }
+    }
+
+    fn foreign_start(
+        &mut self,
+        name: &str,
+        attributes: Vec<(String, String)>,
+        self_closing: bool,
+        tokenizer: &mut Tokenizer,
+    ) {
+        // Breakout elements close foreign content and reprocess as HTML.
+        const BREAKOUT: &[&str] = &[
+            "b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt",
+            "em", "embed", "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li",
+            "listing", "menu", "meta", "nobr", "ol", "p", "pre", "ruby", "s", "small", "span",
+            "strong", "strike", "sub", "sup", "table", "tt", "u", "ul", "var",
+        ];
+        if BREAKOUT.contains(&name)
+            || (name == "font"
+                && attributes
+                    .iter()
+                    .any(|(attr, _)| matches!(attr.as_str(), "color" | "face" | "size")))
+        {
+            while let Some(current) = self.current() {
+                if self.namespace_of(current) == Namespace::Html {
+                    break;
+                }
+                self.stack.pop();
+            }
+            self.start_tag(name.to_string(), attributes, self_closing, tokenizer);
+            return;
+        }
+        let namespace = self
+            .current()
+            .map(|id| self.namespace_of(id))
+            .unwrap_or(Namespace::Html);
+        let tag = adjust_foreign_tag(name);
+        let attributes = adjust_foreign_attributes(attributes);
+        self.insert_element(&tag, namespace, attributes, !self_closing);
+    }
+
+    fn in_foreign_content(&self) -> bool {
+        match self.current() {
+            Some(current) => {
+                let namespace = self.namespace_of(current);
+                namespace != Namespace::Html && namespace != Namespace::None
+            }
+            None => false,
+        }
+    }
+
+    fn at_integration_point(&self) -> bool {
+        let Some(current) = self.current() else {
+            return false;
+        };
+        let tag = self.tag(current);
+        match self.namespace_of(current) {
+            Namespace::Svg => matches!(tag, "foreignObject" | "desc" | "title"),
+            Namespace::MathMl => {
+                matches!(tag, "mi" | "mo" | "mn" | "ms" | "mtext" | "mglyph" | "malignmark")
+                    || (tag == "annotation-xml"
+                        && self
+                            .doc
+                            .attribute(current, "encoding")
+                            .map(|value| {
+                                value.eq_ignore_ascii_case("text/html")
+                                    || value.eq_ignore_ascii_case("application/xhtml+xml")
+                            })
+                            .unwrap_or(false))
+            }
+            _ => false,
+        }
+    }
+
+    fn in_table_scope_context(&self) -> bool {
+        // True when the nearest table is not inside a cell or caption.
+        for id in self.stack.iter().rev() {
+            match self.tag(*id) {
+                "td" | "th" | "caption" => return false,
+                "table" => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn end_tag(&mut self, name: &str) {
+        match name {
+            "body" | "html" => {
+                // Content after body end still lands in the body in the
+                // subset; only the stack unwinds.
+                if self.body.is_some() && self.has_in_scope(&["body"], Scope::Default) {
+                    // Leave the stack for trailing content handling.
+                }
+            }
+            "head" => {
+                if let Some(head) = self.head {
+                    if self.stack.contains(&head) {
+                        self.pop_until(head);
+                    }
+                }
+            }
+            "br" => {
+                // An end tag for br is treated as a br start tag.
+                self.reconstruct_formatting();
+                self.insert_element("br", Namespace::Html, Vec::new(), false);
+            }
+            "form" => {
+                if let Some(form) = self.form.take() {
+                    if self.stack.contains(&form) {
+                        self.generate_implied_end_tags();
+                        self.remove_from_stack(form);
+                    }
+                }
+            }
+            "p" => {
+                if !self.has_in_scope(&["p"], Scope::Button) {
+                    // Stray paragraph end creates then closes an empty p.
+                    self.insert_element("p", Namespace::Html, Vec::new(), true);
+                }
+                self.close_p();
+            }
+            "li" => {
+                if self.has_in_scope(&["li"], Scope::ListItem) {
+                    self.generate_implied_end_tags_except("li");
+                    self.pop_until_tag("li");
+                }
+            }
+            "dd" | "dt" => {
+                if self.has_in_scope(&[name], Scope::Default) {
+                    self.generate_implied_end_tags_except(name);
+                    self.pop_until_tag(name);
+                }
+            }
+            "option" => {
+                if self.current_tag() == "option" {
+                    self.stack.pop();
+                }
+            }
+            "optgroup" => {
+                if self.current_tag() == "option"
+                    && self
+                        .stack
+                        .get(self.stack.len().saturating_sub(2))
+                        .map(|id| self.tag(*id))
+                        == Some("optgroup")
+                {
+                    self.stack.pop();
+                }
+                if self.current_tag() == "optgroup" {
+                    self.stack.pop();
+                }
+            }
+            "select" => {
+                if self.stack.iter().any(|id| self.tag(*id) == "select") {
+                    self.pop_until_tag("select");
+                }
+            }
+            "table" => {
+                if self.nearest_table().is_some() {
+                    self.pop_until_tag("table");
+                    self.clear_active_to_marker();
+                }
+            }
+            "tbody" | "thead" | "tfoot" => {
+                if self.has_in_scope(&[name], Scope::Table) {
+                    self.clear_stack_to(&["tbody", "thead", "tfoot", "table", "html"]);
+                    self.stack.pop();
+                    self.clear_active_to_marker();
+                }
+            }
+            "tr" => {
+                if self.has_in_scope(&["tr"], Scope::Table) {
+                    self.clear_stack_to(&["tr", "table", "html"]);
+                    self.stack.pop();
+                    self.clear_active_to_marker();
+                }
+            }
+            "td" | "th" => {
+                if self.has_in_scope(&[name], Scope::Table) {
+                    self.generate_implied_end_tags();
+                    self.pop_until_tag(name);
+                    self.clear_active_to_marker();
+                }
+            }
+            "caption" => {
+                if self.has_in_scope(&["caption"], Scope::Table) {
+                    self.generate_implied_end_tags();
+                    self.pop_until_tag("caption");
+                    self.clear_active_to_marker();
+                }
+            }
+            "colgroup" => {
+                if self.current_tag() == "colgroup" {
+                    self.stack.pop();
+                }
+            }
+            "template" => {
+                if self.stack.iter().any(|id| self.tag(*id) == "template") {
+                    self.generate_implied_end_tags();
+                    self.pop_until_tag("template");
+                    self.clear_active_to_marker();
+                }
+            }
+            "applet" | "marquee" | "object" => {
+                if self.has_in_scope(&[name], Scope::Default) {
+                    self.generate_implied_end_tags();
+                    self.pop_until_tag(name);
+                    self.clear_active_to_marker();
+                }
+            }
+            "address" | "article" | "aside" | "blockquote" | "center" | "details"
+            | "dialog" | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure"
+            | "footer" | "header" | "hgroup" | "listing" | "main" | "menu" | "nav" | "ol"
+            | "pre" | "section" | "summary" | "ul" => {
+                if self.has_in_scope(&[name], Scope::Default) {
+                    self.generate_implied_end_tags();
+                    self.pop_until_tag(name);
+                }
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                if self.has_in_scope(&["h1", "h2", "h3", "h4", "h5", "h6"], Scope::Default) {
+                    self.generate_implied_end_tags();
+                    while let Some(id) = self.stack.pop() {
+                        if matches!(self.tag(id), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+                            break;
+                        }
+                    }
+                }
+            }
+            "sarcasm" => self.generic_end_tag(name),
+            _ if FORMATTING.contains(&name) => self.adoption_agency(name),
+            _ => self.generic_end_tag(name),
+        }
+    }
+
+    fn generic_end_tag(&mut self, name: &str) {
+        // Walk down the stack: a match closes through implied end tags,
+        // a special element with a different name stops the search.
+        let mut index = self.stack.len();
+        while index > 0 {
+            index -= 1;
+            let id = self.stack[index];
+            let tag = self.tag(id).to_string();
+            if tag.eq_ignore_ascii_case(name) {
+                self.generate_implied_end_tags_except(&tag);
+                self.pop_until(id);
+                return;
+            }
+            if SPECIAL.contains(&tag.as_str()) {
+                return;
+            }
+        }
+    }
+
+    fn close_list_item(&mut self, names: &[&str]) {
+        let mut index = self.stack.len();
+        while index > 0 {
+            index -= 1;
+            let id = self.stack[index];
+            let tag = self.tag(id).to_string();
+            if names.contains(&tag.as_str()) {
+                self.generate_implied_end_tags_except(&tag);
+                self.pop_until(id);
+                return;
+            }
+            if SPECIAL.contains(&tag.as_str())
+                && !matches!(tag.as_str(), "address" | "div" | "p")
+            {
+                return;
+            }
+        }
+    }
+
+    fn close_p(&mut self) {
+        self.generate_implied_end_tags_except("p");
+        self.pop_until_tag("p");
+    }
+
+    fn generate_implied_end_tags(&mut self) {
+        while IMPLIED_END.contains(&self.current_tag()) {
+            self.stack.pop();
+        }
+    }
+
+    fn generate_implied_end_tags_except(&mut self, except: &str) {
+        while IMPLIED_END.contains(&self.current_tag()) && self.current_tag() != except {
+            self.stack.pop();
+        }
+    }
+
+    fn pop_until(&mut self, target: NodeId) {
+        while let Some(id) = self.stack.pop() {
+            if id == target {
+                break;
+            }
+        }
+    }
+
+    fn pop_until_tag(&mut self, name: &str) {
+        while let Some(id) = self.stack.pop() {
+            if self.tag(id) == name {
+                break;
+            }
+        }
+    }
+
+    fn remove_from_stack(&mut self, target: NodeId) {
+        self.stack.retain(|id| *id != target);
+    }
+
+    fn remove_from_stack_tag(&mut self, name: &str) {
+        if let Some(position) = self
+            .stack
+            .iter()
+            .rposition(|id| self.tag(*id) == name)
+        {
+            self.stack.remove(position);
+        }
+    }
+
+    fn clear_stack_to(&mut self, names: &[&str]) {
+        while let Some(current) = self.current() {
+            if names.contains(&self.tag(current)) {
+                break;
+            }
+            self.stack.pop();
+        }
+    }
+
+    fn has_in_scope(&self, names: &[&str], scope: Scope) -> bool {
+        for id in self.stack.iter().rev() {
+            let tag = self.tag(*id);
+            if names.contains(&tag) {
+                return true;
+            }
+            if scope_boundary(tag, scope) {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn active_formatting_contains(&self, name: &str) -> bool {
+        for entry in self.active.iter().rev() {
+            match entry {
+                Active::Marker => return false,
+                Active::Element(id) => {
+                    if self.tag(*id) == name {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn push_active(&mut self, element: NodeId) {
+        // Noah's Ark: at most three identical formatting entries after
+        // the last marker; the earliest is dropped.
+        let name = self.tag(element).to_string();
+        let attributes = self
+            .doc
+            .element(element)
+            .map(|data| {
+                data.attributes
+                    .iter()
+                    .map(|attr| (self.doc.resolve(attr.name).to_string(), attr.value.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut identical = Vec::new();
+        for (index, entry) in self.active.iter().enumerate().rev() {
+            match entry {
+                Active::Marker => break,
+                Active::Element(id) => {
+                    if self.tag(*id) == name {
+                        let other = self
+                            .doc
+                            .element(*id)
+                            .map(|data| {
+                                data.attributes
+                                    .iter()
+                                    .map(|attr| {
+                                        (
+                                            self.doc.resolve(attr.name).to_string(),
+                                            attr.value.clone(),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        if other == attributes {
+                            identical.push(index);
+                        }
+                    }
+                }
+            }
+        }
+        if identical.len() >= 3 {
+            let earliest = *identical.last().unwrap();
+            self.active.remove(earliest);
+        }
+        self.active.push(Active::Element(element));
+    }
+
+    fn remove_active_tag(&mut self, name: &str) {
+        for index in (0..self.active.len()).rev() {
+            match self.active[index] {
+                Active::Marker => return,
+                Active::Element(id) => {
+                    if self.tag(id) == name {
+                        self.active.remove(index);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn clear_active_to_marker(&mut self) {
+        while let Some(entry) = self.active.pop() {
+            if entry == Active::Marker {
+                break;
+            }
+        }
+    }
+
+    fn reconstruct_formatting(&mut self) {
+        if self.active.is_empty() {
+            return;
+        }
+        let mut index = self.active.len() - 1;
+        match self.active[index] {
+            Active::Marker => return,
+            Active::Element(id) => {
+                if self.stack.contains(&id) {
+                    return;
+                }
+            }
+        }
+        while index > 0 {
+            index -= 1;
+            match self.active[index] {
+                Active::Marker => {
+                    index += 1;
+                    break;
+                }
+                Active::Element(id) => {
+                    if self.stack.contains(&id) {
+                        index += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        while index < self.active.len() {
+            if let Active::Element(id) = self.active[index] {
+                let clone = self.doc.clone_shallow(id);
+                self.insert_node(clone);
+                self.stack.push(clone);
+                self.active[index] = Active::Element(clone);
+            }
+            index += 1;
+        }
+    }
+
+    /// Adoption agency, the algorithm that repairs misnested formatting
+    /// elements such as `<b><i></b></i>` and `<a><div></a>`. Implemented
+    /// from the tree-construction rules: find the formatting element,
+    /// find the furthest block below it, clone the formatting chain
+    /// around that block, and move nodes so formatting wraps the block
+    /// contents instead of crossing it.
+    fn adoption_agency(&mut self, name: &str) {
+        for _outer in 0..8 {
+            // Current node is the named element and not in active list:
+            // simple pop.
+            if let Some(current) = self.current() {
+                if self.tag(current) == name
+                    && !self
+                        .active
+                        .iter()
+                        .any(|entry| *entry == Active::Element(current))
+                {
+                    self.stack.pop();
+                    return;
+                }
+            }
+            // Formatting element: last matching active entry after marker.
+            let mut formatting_index = None;
+            for index in (0..self.active.len()).rev() {
+                match self.active[index] {
+                    Active::Marker => break,
+                    Active::Element(id) => {
+                        if self.tag(id) == name {
+                            formatting_index = Some(index);
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(formatting_index) = formatting_index else {
+                self.generic_end_tag(name);
+                return;
+            };
+            let formatting = match self.active[formatting_index] {
+                Active::Element(id) => id,
+                Active::Marker => return,
+            };
+            let Some(formatting_stack_pos) =
+                self.stack.iter().position(|id| *id == formatting)
+            else {
+                self.active.remove(formatting_index);
+                return;
+            };
+            if !self.has_in_scope(&[name], Scope::Default) {
+                return;
+            }
+            // Furthest block: first special element below formatting.
+            let furthest_pos = (formatting_stack_pos + 1..self.stack.len()).find(|pos| {
+                SPECIAL.contains(&self.tag(self.stack[*pos]))
+            });
+            let Some(furthest_pos) = furthest_pos else {
+                // No block in the way: pop up to and including formatting.
+                while self.stack.len() > formatting_stack_pos {
+                    self.stack.pop();
+                }
+                self.active.remove(formatting_index);
+                return;
+            };
+            let furthest_block = self.stack[furthest_pos];
+            let common_ancestor = self.stack[formatting_stack_pos - 1];
+            let mut bookmark = formatting_index;
+            let mut node_pos = furthest_pos;
+            let mut last = furthest_block;
+            for _inner in 0..3 {
+                if node_pos == 0 {
+                    break;
+                }
+                node_pos -= 1;
+                let node = self.stack[node_pos];
+                if node == formatting {
+                    break;
+                }
+                let active_pos = self
+                    .active
+                    .iter()
+                    .position(|entry| *entry == Active::Element(node));
+                let Some(active_pos) = active_pos else {
+                    self.stack.remove(node_pos);
+                    continue;
+                };
+                let clone = self.doc.clone_shallow(node);
+                self.active[active_pos] = Active::Element(clone);
+                self.stack[node_pos] = clone;
+                if last == furthest_block {
+                    bookmark = active_pos + 1;
+                }
+                self.doc.append_child(clone, last);
+                last = clone;
+            }
+            // Move the rebuilt chain under the common ancestor, foster
+            // parenting when the ancestor is a table context.
+            if matches!(
+                self.tag(common_ancestor),
+                "table" | "tbody" | "thead" | "tfoot" | "tr"
+            ) {
+                if let Some(table) = self.nearest_table() {
+                    if let Some(parent) = self.doc.parent(table) {
+                        self.doc.insert_before(parent, last, Some(table));
+                    } else {
+                        self.doc.append_child(common_ancestor, last);
+                    }
+                } else {
+                    self.doc.append_child(common_ancestor, last);
+                }
+            } else {
+                self.doc.append_child(common_ancestor, last);
+            }
+            // Clone formatting, move furthest block children into it.
+            let clone = self.doc.clone_shallow(formatting);
+            for child in self.doc.children(furthest_block) {
+                self.doc.append_child(clone, child);
+            }
+            self.doc.append_child(furthest_block, clone);
+            self.active.remove(formatting_index);
+            let insert_at = bookmark.min(self.active.len());
+            self.active.insert(insert_at, Active::Element(clone));
+            self.remove_from_stack(formatting);
+            let furthest_now = self
+                .stack
+                .iter()
+                .position(|id| *id == furthest_block)
+                .unwrap_or(self.stack.len());
+            self.stack.insert(furthest_now + 1, clone);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Default,
+    ListItem,
+    Button,
+    Table,
+}
+
+fn scope_boundary(tag: &str, scope: Scope) -> bool {
+    const BASE: &[&str] = &[
+        "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template",
+    ];
+    match scope {
+        Scope::Default => BASE.contains(&tag),
+        Scope::ListItem => BASE.contains(&tag) || matches!(tag, "ol" | "ul"),
+        Scope::Button => BASE.contains(&tag) || tag == "button",
+        Scope::Table => matches!(tag, "html" | "table" | "template"),
+    }
+}
+
+fn quirks_for(doctype: &Doctype) -> QuirksMode {
+    let name = doctype.name.as_deref().unwrap_or("");
+    if name != "html" {
+        return QuirksMode::Quirks;
+    }
+    let public = doctype
+        .public_id
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let system = doctype.system_id.as_deref();
+    const QUIRKS_PUBLIC_EXACT: &[&str] = &[
+        "-//w3o//dtd w3 html strict 3.0//en//",
+        "-/w3c/dtd html 4.0 transitional/en",
+        "html",
+    ];
+    const QUIRKS_PUBLIC_PREFIX: &[&str] = &[
+        "+//silmaril//dtd html pro v0r11 19970101//",
+        "-//advasoft ltd//dtd html 3.0 aswedit + extensions//",
+        "-//as//dtd html 3.0 aswedit + extensions//",
+        "-//ietf//dtd html 2.0 level 1//",
+        "-//ietf//dtd html 2.0 level 2//",
+        "-//ietf//dtd html 2.0 strict level 1//",
+        "-//ietf//dtd html 2.0 strict level 2//",
+        "-//ietf//dtd html 2.0 strict//",
+        "-//ietf//dtd html 2.0//",
+        "-//ietf//dtd html 2.1e//",
+        "-//ietf//dtd html 3.0//",
+        "-//ietf//dtd html 3.2 final//",
+        "-//ietf//dtd html 3.2//",
+        "-//ietf//dtd html 3//",
+        "-//ietf//dtd html level 0//",
+        "-//ietf//dtd html level 1//",
+        "-//ietf//dtd html level 2//",
+        "-//ietf//dtd html level 3//",
+        "-//ietf//dtd html strict level 0//",
+        "-//ietf//dtd html strict level 1//",
+        "-//ietf//dtd html strict level 2//",
+        "-//ietf//dtd html strict level 3//",
+        "-//ietf//dtd html strict//",
+        "-//ietf//dtd html//",
+        "-//metrius//dtd metrius presentational//",
+        "-//microsoft//dtd internet explorer 2.0 html strict//",
+        "-//microsoft//dtd internet explorer 2.0 html//",
+        "-//microsoft//dtd internet explorer 2.0 tables//",
+        "-//microsoft//dtd internet explorer 3.0 html strict//",
+        "-//microsoft//dtd internet explorer 3.0 html//",
+        "-//microsoft//dtd internet explorer 3.0 tables//",
+        "-//netscape comm. corp.//dtd html//",
+        "-//netscape comm. corp.//dtd strict html//",
+        "-//o'reilly and associates//dtd html 2.0//",
+        "-//o'reilly and associates//dtd html extended 1.0//",
+        "-//o'reilly and associates//dtd html extended relaxed 1.0//",
+        "-//sq//dtd html 2.0 hotmetal + extensions//",
+        "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//",
+        "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//",
+        "-//spyglass//dtd html 2.0 extended//",
+        "-//sun microsystems corp.//dtd hotjava html//",
+        "-//sun microsystems corp.//dtd hotjava strict html//",
+        "-//w3c//dtd html 3 1995-03-24//",
+        "-//w3c//dtd html 3.2 draft//",
+        "-//w3c//dtd html 3.2 final//",
+        "-//w3c//dtd html 3.2//",
+        "-//w3c//dtd html 3.2s draft//",
+        "-//w3c//dtd html 4.0 frameset//",
+        "-//w3c//dtd html 4.0 transitional//",
+        "-//w3c//dtd html experimental 19960712//",
+        "-//w3c//dtd html experimental 970421//",
+        "-//w3c//dtd w3 html//",
+        "-//w3o//dtd w3 html 3.0//",
+        "-//webtechs//dtd mozilla html 2.0//",
+        "-//webtechs//dtd mozilla html//",
+    ];
+    if QUIRKS_PUBLIC_EXACT.contains(&public.as_str())
+        || QUIRKS_PUBLIC_PREFIX
+            .iter()
+            .any(|prefix| public.starts_with(prefix))
+        || (system.is_none()
+            && (public.starts_with("-//w3c//dtd html 4.01 frameset//")
+                || public.starts_with("-//w3c//dtd html 4.01 transitional//")))
+        || system
+            .map(|value| value.eq_ignore_ascii_case("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd"))
+            .unwrap_or(false)
+    {
+        return QuirksMode::Quirks;
+    }
+    if public.starts_with("-//w3c//dtd xhtml 1.0 frameset//")
+        || public.starts_with("-//w3c//dtd xhtml 1.0 transitional//")
+        || (system.is_some()
+            && (public.starts_with("-//w3c//dtd html 4.01 frameset//")
+                || public.starts_with("-//w3c//dtd html 4.01 transitional//")))
+    {
+        return QuirksMode::LimitedQuirks;
+    }
+    QuirksMode::NoQuirks
+}
+
+fn adjust_foreign_tag(name: &str) -> String {
+    match name {
+        "altglyph" => "altGlyph",
+        "altglyphdef" => "altGlyphDef",
+        "altglyphitem" => "altGlyphItem",
+        "animatecolor" => "animateColor",
+        "animatemotion" => "animateMotion",
+        "animatetransform" => "animateTransform",
+        "clippath" => "clipPath",
+        "feblend" => "feBlend",
+        "fecolormatrix" => "feColorMatrix",
+        "fecomponenttransfer" => "feComponentTransfer",
+        "fecomposite" => "feComposite",
+        "feconvolvematrix" => "feConvolveMatrix",
+        "fediffuselighting" => "feDiffuseLighting",
+        "fedisplacementmap" => "feDisplacementMap",
+        "fedistantlight" => "feDistantLight",
+        "fedropshadow" => "feDropShadow",
+        "feflood" => "feFlood",
+        "fefunca" => "feFuncA",
+        "fefuncb" => "feFuncB",
+        "fefuncg" => "feFuncG",
+        "fefuncr" => "feFuncR",
+        "fegaussianblur" => "feGaussianBlur",
+        "feimage" => "feImage",
+        "femerge" => "feMerge",
+        "femergenode" => "feMergeNode",
+        "femorphology" => "feMorphology",
+        "feoffset" => "feOffset",
+        "fepointlight" => "fePointLight",
+        "fespecularlighting" => "feSpecularLighting",
+        "fespotlight" => "feSpotLight",
+        "fetile" => "feTile",
+        "feturbulence" => "feTurbulence",
+        "foreignobject" => "foreignObject",
+        "glyphref" => "glyphRef",
+        "lineargradient" => "linearGradient",
+        "radialgradient" => "radialGradient",
+        "textpath" => "textPath",
+        other => other,
+    }
+    .to_string()
+}
+
+fn adjust_foreign_attributes(
+    attributes: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    attributes
+        .into_iter()
+        .map(|(name, value)| {
+            let adjusted = match name.as_str() {
+                "attributename" => "attributeName",
+                "attributetype" => "attributeType",
+                "basefrequency" => "baseFrequency",
+                "baseprofile" => "baseProfile",
+                "calcmode" => "calcMode",
+                "clippathunits" => "clipPathUnits",
+                "diffuseconstant" => "diffuseConstant",
+                "edgemode" => "edgeMode",
+                "filterunits" => "filterUnits",
+                "glyphref" => "glyphRef",
+                "gradienttransform" => "gradientTransform",
+                "gradientunits" => "gradientUnits",
+                "kernelmatrix" => "kernelMatrix",
+                "kernelunitlength" => "kernelUnitLength",
+                "keypoints" => "keyPoints",
+                "keysplines" => "keySplines",
+                "keytimes" => "keyTimes",
+                "lengthadjust" => "lengthAdjust",
+                "limitingconeangle" => "limitingConeAngle",
+                "markerheight" => "markerHeight",
+                "markerunits" => "markerUnits",
+                "markerwidth" => "markerWidth",
+                "maskcontentunits" => "maskContentUnits",
+                "maskunits" => "maskUnits",
+                "numoctaves" => "numOctaves",
+                "pathlength" => "pathLength",
+                "patterncontentunits" => "patternContentUnits",
+                "patterntransform" => "patternTransform",
+                "patternunits" => "patternUnits",
+                "pointsatx" => "pointsAtX",
+                "pointsaty" => "pointsAtY",
+                "pointsatz" => "pointsAtZ",
+                "preservealpha" => "preserveAlpha",
+                "preserveaspectratio" => "preserveAspectRatio",
+                "primitiveunits" => "primitiveUnits",
+                "refx" => "refX",
+                "refy" => "refY",
+                "repeatcount" => "repeatCount",
+                "repeatdur" => "repeatDur",
+                "requiredextensions" => "requiredExtensions",
+                "requiredfeatures" => "requiredFeatures",
+                "specularconstant" => "specularConstant",
+                "specularexponent" => "specularExponent",
+                "spreadmethod" => "spreadMethod",
+                "startoffset" => "startOffset",
+                "stddeviation" => "stdDeviation",
+                "stitchtiles" => "stitchTiles",
+                "surfacescale" => "surfaceScale",
+                "systemlanguage" => "systemLanguage",
+                "tablevalues" => "tableValues",
+                "targetx" => "targetX",
+                "targety" => "targetY",
+                "textlength" => "textLength",
+                "viewbox" => "viewBox",
+                "viewtarget" => "viewTarget",
+                "xchannelselector" => "xChannelSelector",
+                "ychannelselector" => "yChannelSelector",
+                "zoomandpan" => "zoomAndPan",
+                other => other,
+            };
+            (adjusted.to_string(), value)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body_children(doc: &Document) -> Vec<String> {
+        let html = doc
+            .children(doc.root())
+            .into_iter()
+            .find(|id| doc.tag_name(*id) == Some("html"))
+            .unwrap();
+        let body = doc
+            .children(html)
+            .into_iter()
+            .find(|id| doc.tag_name(*id) == Some("body"))
+            .unwrap();
+        doc.children(body)
+            .iter()
+            .map(|id| match &doc.get(*id).unwrap().kind {
+                NodeKind::Element(_) => doc.tag_name(*id).unwrap().to_string(),
+                NodeKind::Text(text) => format!("text:{text}"),
+                NodeKind::Comment(text) => format!("comment:{text}"),
+                _ => "other".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn entities_rawtext_rcdata() {
+        let doc = parse_document(
+            "<!doctype html><title>a &amp; b</title><script>if (a<b) { x = '</p>'; }</script>\
+             <p>&copy; &#65; &#x42; &unknown;</p><textarea>\nhello &lt;tag&gt;</textarea>",
+        );
+        assert_eq!(doc.quirks_mode(), QuirksMode::NoQuirks);
+        let text = doc.text_content(doc.root());
+        assert!(text.contains("a & b"));
+        assert!(text.contains("if (a<b)"));
+        assert!(text.contains("\u{00a9} A B &unknown;"), "text={text:?}");
+        assert!(text.contains("hello <tag>"));
+    }
+
+    #[test]
+    fn optional_end_tags_and_void() {
+        let doc = parse_document("<ul><li>one<li>two</ul><p>first<p>second<br>line");
+        assert_eq!(body_children(&doc), vec!["ul", "p", "p"]);
+        let text = doc.text_content(doc.root());
+        assert!(text.contains("onetwo"));
+        assert!(text.contains("firstsecondline"));
+    }
+
+    #[test]
+    fn foster_parenting() {
+        let doc = parse_document(
+            "<table><p>fostered</p>stray<tr><td>cell</td></tr></table>",
+        );
+        let children = body_children(&doc);
+        assert!(children.iter().any(|child| child == "p"), "children={children:?} text={:?}", doc.text_content(doc.root()));
+        assert!(children.iter().any(|child| child == "table"));
+        assert!(doc.text_content(doc.root()).contains("stray"));
+    }
+
+    #[test]
+    fn adoption_agency_misnested() {
+        let doc = parse_document("<p>one <b>bold <i>both</b> italic</i></p>");
+        assert_eq!(doc.text_content(doc.root()), "one bold both italic");
+        let children = body_children(&doc);
+        assert_eq!(children, vec!["p"]);
+    }
+
+    #[test]
+    fn foreign_content_and_template() {
+        let doc = parse_document(
+            "<svg viewbox='0 0 1 1'><foreignobject><div>html</div></foreignobject><circle/></svg>\
+             <template><tr><td>in</td></tr></template>",
+        );
+        let svg = doc
+            .descendants(doc.root())
+            .into_iter()
+            .find(|id| doc.tag_name(*id) == Some("svg"))
+            .unwrap();
+        assert_eq!(doc.attribute(svg, "viewBox"), Some("0 0 1 1"));
+        assert!(doc.text_content(doc.root()).contains("html"));
+        assert!(doc.text_content(doc.root()).contains("in"));
+    }
+}

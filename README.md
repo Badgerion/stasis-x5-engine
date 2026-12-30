@@ -198,21 +198,37 @@ Timers: `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` on a
 guest queue. The host injects the clock and calls `engine.tick()` to fire
 due timers. Pending timers and promises survive snapshot and restore.
 
-## Host parse transfer (prototype)
+## Host parse transfer (native)
 
-The Rust host can parse HTML with a vendored WHATWG parser and CSS engine
-(see vendor/NOTICE.md for attribution and license), serialize the tree
-once, and build guest DOM nodes from it via `__stasisLoadTransfer`. The
-guest stays authoritative for mutation, listeners, and snapshots, so the
-snapshot format is unchanged. `parse_html_transfer(html, with_styles)`
-returns the transfer tree, `load_transfer_js` gives the guest bootstrap
-call. Computed styles for a core property set transfer with each element
-and surface through `getComputedStyle`. Feature `host-parse`, on by
-default; the vendored CSS crate builds serially, its parallel feature is
-off. Scripts are not executed during host parse; the guest runs them
-after transfer if the caller asks. Template contents transfer as
-children (no guest template content fragment yet).
+The Rust host parses HTML with Stasis's own native engine
+(`crates/stasis-x5-engine/src/native/`): an arena-backed DOM with
+`NodeId` intrusive links and interned names, an HTML parser progressing
+toward the WHATWG rules (tokenizer with data, RCDATA, raw text, script
+data, comments, doctypes, CDATA in foreign content; tree building with
+implied html/head/body, optional end tags, active formatting
+reconstruction, adoption-agency repair, table foster parenting,
+templates, SVG/MathML foreign content), and a CSS engine subset
+(stylesheet parsing, selectors with combinators, attribute operators
+and structural/logical pseudo-classes, cascade with specificity and
+importance, inheritance, custom properties with `var()`).
 
+The parsed tree serializes once and guest DOM nodes are built from it
+via `__stasisLoadTransfer`. The guest stays authoritative for
+mutation, listeners, and snapshots, so the snapshot format is
+unchanged. `parse_html_transfer(html, with_styles)` returns the
+transfer tree, `load_transfer_js` gives the guest bootstrap call.
+Computed styles for a core property set transfer with each element and
+surface through `getComputedStyle`. Feature `host-parse`, on by
+default, no third-party parser dependency.
+
+Native gaps, exact: HTML is a progressing subset, not full WHATWG
+conformance (frameset documents, select insertion mode details,
+script execution during parse, and the full named-entity table are
+not complete; scripts run in the guest after transfer if the caller
+asks). CSS covers the core cascade; external stylesheets are not
+fetched, layout is not computed, and property coverage beyond the
+core set is pass-through. Template contents transfer as children (no
+guest template content fragment yet).
 
 ## Measured
 

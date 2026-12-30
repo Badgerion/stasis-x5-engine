@@ -4,6 +4,8 @@
 //! dirty-page diffs, instance pooling with tenant-isolated checkout.
 pub mod engine;
 #[cfg(feature = "host-parse")]
+pub mod native;
+#[cfg(feature = "host-parse")]
 pub mod parse;
 pub mod format;
 pub use engine::*;

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/stasis-x5-engine", "vendor/apricus-dom", "vendor/apricus-html", "vendor/apricus-css"]
+members = ["crates/stasis-x5-engine"]
 resolver = "2"
 
 [profile.release]

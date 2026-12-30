@@ -1,13 +1,13 @@
 //! Host-side HTML parse and one-shot tree transfer into the guest DOM.
 //!
-//! Architecture B from the borrow evaluation: the vendored parser runs on
-//! the host, the resulting tree is serialized once, and the guest JS DOM
-//! builds its own nodes from it. The guest stays authoritative for
-//! mutation, listeners, and snapshots, so the snapshot format and
-//! dirty-page diff are unchanged. Attribution for the vendored crates is
-//! in vendor/NOTICE.md.
+//! The native Stasis parser runs on the host, the resulting tree is
+//! serialized once, and the guest JS DOM builds its own nodes from it.
+//! The guest stays authoritative for mutation, listeners, and snapshots,
+//! so the snapshot format and dirty-page diff are unchanged.
 
-use apricus_dom::{Document, Namespace, NodeId, NodeKind, QuirksMode};
+use crate::native::css::{compute_document_styles, ComputedStyleMap};
+use crate::native::dom::{Document, Namespace, NodeId, NodeKind, QuirksMode};
+use crate::native::html::parse_document;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -39,14 +39,7 @@ pub struct TransferTree {
 }
 
 fn namespace_name(ns: Namespace) -> Option<&'static str> {
-    match ns {
-        Namespace::None | Namespace::Html => None,
-        Namespace::Svg => Some("http://www.w3.org/2000/svg"),
-        Namespace::MathMl => Some("http://www.w3.org/1998/Math/MathML"),
-        Namespace::XLink => Some("http://www.w3.org/1999/xlink"),
-        Namespace::Xml => Some("http://www.w3.org/XML/1998/namespace"),
-        Namespace::Xmlns => Some("http://www.w3.org/2000/xmlns/"),
-    }
+    ns.uri()
 }
 
 const COMPUTED_PROPS: &[&str] = &[
@@ -58,13 +51,13 @@ const COMPUTED_PROPS: &[&str] = &[
 fn convert(
     doc: &Document,
     id: NodeId,
-    styles: Option<&apricus_css::style::ComputedStyleMap>,
+    styles: Option<&ComputedStyleMap>,
     count: &mut usize,
 ) -> Option<TransferNode> {
     *count += 1;
     let node = doc.get(id)?;
     let children: Vec<TransferNode> = doc
-        .children(id)
+        .children(id).into_iter()
         .filter_map(|child| convert(doc, child, styles, count))
         .collect();
     let base = TransferNode {
@@ -92,24 +85,21 @@ fn convert(
             children: Vec::new(),
             ..base
         },
-        NodeKind::DocumentType(doctype) => TransferNode {
+        NodeKind::Doctype(doctype) => TransferNode {
             kind: "doctype",
             name: doctype.name.clone(),
             children: Vec::new(),
             ..base
         },
-        NodeKind::ProcessingInstruction { target, data } => TransferNode {
-            kind: "comment",
-            text: Some(format!("?{target} {data}?")),
-            children: Vec::new(),
-            ..base
-        },
         NodeKind::Element(data) => {
-            let computed = styles.and_then(|map| map.get(id)).map(|style| {
+            let computed = styles.and_then(|map| map.get(&id)).map(|style| {
                 COMPUTED_PROPS
                     .iter()
-                    .map(|prop| (prop.to_string(), style.get_property(prop)))
-                    .filter(|(_, value)| !value.is_empty())
+                    .filter_map(|prop| {
+                        style
+                            .get(*prop)
+                            .map(|value| (prop.to_string(), value.clone()))
+                    })
                     .collect::<BTreeMap<_, _>>()
             });
             let template = data
@@ -139,15 +129,15 @@ fn convert(
 /// here. The guest executes them after transfer, in document order, if
 /// the caller asks it to.
 pub fn parse_html_transfer(html: &str, with_styles: bool) -> TransferTree {
-    let doc = apricus_html::parse_document(html, true);
+    let doc = parse_document(html);
     let styles = if with_styles {
-        Some(apricus_css::style::compute_document_styles(&doc))
+        Some(compute_document_styles(&doc))
     } else {
         None
     };
     let mut count = 0usize;
     let children: Vec<TransferNode> = doc
-        .children(doc.root())
+        .children(doc.root()).into_iter()
         .filter_map(|child| convert(&doc, child, styles.as_ref(), &mut count))
         .collect();
     TransferTree {
