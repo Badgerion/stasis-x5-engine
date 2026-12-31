@@ -1,6 +1,12 @@
 export interface StasisEngine {
   eval(code: string): unknown;
   tick(): unknown;
+  registerModules(sources: Record<string, string>, base?: string): unknown;
+  runScripts(entries: ScriptEntry[], documentUrl?: string): unknown;
+  configureNetwork(policy: NetworkPolicy): void;
+  drainNetwork(policy: NetworkPolicy): { requests: NetworkRequest[]; cancellations: {sequence:number;operationId:string}[] };
+  pendingNetwork(): {sequence:number;state:'queued'|'leased'}[];
+  completeNetwork(policy: NetworkPolicy, sequence: number, response: NetworkResponse | NetworkFailure): boolean;
   snapshot(options?: { full?: boolean; rebase?: boolean }): Buffer;
   snapshotFull(options?: { kind?: string; rebasedFrom?: string }): Buffer;
   snapshotIncremental(base: Buffer | Buffer[]): Buffer;
@@ -48,3 +54,28 @@ export declare const MAX_CHAIN_DEPTH: number;
 export declare const PAGE_SIZE: number;
 export declare const REBASE_DIRTY_FRACTION: number;
 export declare const REBASE_PAYLOAD_FRACTION: number;
+
+export interface NetworkRequest {
+  sequence: number; operationId: string; url: string; method: string;
+  headers: [string,string][]; body: Uint8Array | null;
+  credentials: string; mode: string; redirect: string; origin: string; crossOrigin: boolean;
+}
+export interface NetworkResponse {
+  status: number; statusText: string; headers: [string,string][];
+  body: Uint8Array | number[]; url: string; redirected: boolean;
+}
+export type NetworkFailure = 'denied' | 'transport-error' | 'interrupted' | 'timeout' | 'invalid-response';
+export declare class NetworkPolicy {
+  constructor(documentUrl: string, durableTabScope: string);
+  readonly documentUrl: string;
+  readonly scope: string;
+  allowMutations(allowed?: boolean): this;
+  allowCorsOrigin(origin: string): this;
+  operationId(sequence: number): string;
+  authorizeRedirect(currentUrl: string, location: string): string;
+}
+export interface ScriptEntry {
+  index: number; kind: 'module' | 'classic' | 'skipped'; src?: string | null;
+  code?: string | null; reason?: string;
+}
+export declare function moduleResolverHostEntry(resolver: (url: string) => string | null | undefined): Record<string, (...args: any[]) => unknown>;

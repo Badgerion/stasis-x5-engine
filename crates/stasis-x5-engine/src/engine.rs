@@ -29,7 +29,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::{Caller, Engine as WasmEngine, Linker, Memory, Module, Store, TypedFunc};
 
 pub const HOST_TABLE_VERSION: u32 = 2;
-pub const BASE_VERSION: u32 = 1;
+pub const BASE_VERSION: u32 = 2;
 pub const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 
 const GUEST_WASM: &[u8] = include_bytes!("../../../assets/guest.wasm");
@@ -165,6 +165,18 @@ fn make_instance(host: HostTable, clock: Clock) -> Result<Instance> {
     linker.func_wrap("wasi_snapshot_preview1", "fd_seek", |_: Caller<'_, HostState>, _: i32, _: i64, _: i32, _: i32| -> i32 { 0 }).map_err(wrap_err)?;
     linker.func_wrap("wasi_snapshot_preview1", "clock_time_get", |_: Caller<'_, HostState>, _: i32, _: i64, _: i32| -> i32 { 0 }).map_err(wrap_err)?;
 
+    linker.func_wrap("wasi_snapshot_preview1", "environ_get", |_: Caller<'_, HostState>, _: i32, _: i32| -> i32 { 0 }).map_err(wrap_err)?;
+    linker.func_wrap("wasi_snapshot_preview1", "environ_sizes_get", |mut c: Caller<'_, HostState>, count: i32, size: i32| -> i32 {
+        let Some(memory) = c.get_export("memory").and_then(|e| e.into_memory()) else { return 21; };
+        if memory.write(&mut c, count as usize, &0i32.to_le_bytes()).is_err() ||
+           memory.write(&mut c, size as usize, &0i32.to_le_bytes()).is_err() { return 21; }
+        0
+    }).map_err(wrap_err)?;
+    linker.func_wrap("wasi_snapshot_preview1", "poll_oneoff", |_: Caller<'_, HostState>, _: i32, _: i32, _: i32, _: i32| -> i32 { 52 }).map_err(wrap_err)?;
+    linker.func_wrap("wasi_snapshot_preview1", "proc_exit", |_: Caller<'_, HostState>, code: i32| -> wasmtime::Result<()> {
+        Err(wasmtime::Error::msg(format!("guest requested process exit {code}")))
+    }).map_err(wrap_err)?;
+
     let mut store = Store::new(engine, HostState { host, clock, cache: None });
     let instance = linker.instantiate(&mut store, guest_module()).map_err(wrap_err)?;
     if let Ok(init) = instance.get_typed_func::<(), ()>(&mut store, "_initialize") {
@@ -202,10 +214,33 @@ fn register_host(inst: &mut Instance) -> Result<()> {
 fn bootstrap_code() -> String {
     GUEST_BOOTSTRAP
         .lines()
+        .chain(include_str!("../../../assets/network.js").lines())
         .filter(|line| !line.trim_start().starts_with("//"))
         .map(|line| line.trim_start())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Raw guest memory contains compiled function and native table references.
+/// Pin both the exact WASM and the effective JS bootstrap for this build.
+pub(crate) fn guest_image_fingerprint() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        let bootstrap = bootstrap_code();
+        sha256_hex(format!("stasis:guest-image:v2\n{}\n{}", sha256_hex(GUEST_WASM), sha256_hex(bootstrap.as_bytes())).as_bytes())
+    })
+}
+
+fn verify_guest_image(header: &Header) -> Result<()> {
+    if header.engine_abi.as_deref() != Some(ENGINE_ABI) {
+        return Err(StasisSnapshotError::new("engine-abi-mismatch",
+            format!("snapshot image ABI {:?} does not match this host ({ENGINE_ABI}); restore refused", header.engine_abi)));
+    }
+    if header.guest_image_sha256.as_deref() != Some(guest_image_fingerprint()) {
+        return Err(StasisSnapshotError::new("guest-image-mismatch",
+            "snapshot belongs to a different native guest binary or bootstrap; restore refused"));
+    }
+    Ok(())
 }
 
 // Shared base cache, cap 4, one materialized image plus page index per base.
@@ -228,6 +263,8 @@ fn base_info_from_bytes(bytes: &[u8]) -> Result<Arc<BaseInfo>> {
             return Ok(found.clone());
         }
     }
+    let header = decode_header(bytes)?;
+    verify_guest_image(&header)?;
     let (header, image) = decode_snapshot(bytes)?;
     if header.kind != "base" && header.kind != "full" {
         return Err(StasisSnapshotError::new("bad-kind", format!("shared base must be a base or full snapshot, got {}", header.kind)));
@@ -303,11 +340,11 @@ impl Engine {
     pub fn dirty_pages(&self) -> (usize, usize) {
         let memory = self.memory_view();
         match &self.base {
-            Some(base) => {
+            Some(base) if base.memory.len() == memory.len() => {
                 let (dirty, index) = scan_dirty_pages(memory, &base.memory, &base.page_hashes);
                 (dirty.len(), index.len())
             }
-            None => {
+            _ => {
                 let total = memory.len().div_ceil(PAGE_SIZE);
                 (total, total)
             }
@@ -356,6 +393,12 @@ impl Engine {
         };
         let started = Instant::now();
         let memory = self.memory_image();
+        // A page-diff requires equal-sized images. A real bundle or network
+        // response may grow WASM memory; rebase rather than index past base.
+        if memory.len() != base.memory.len() {
+            self.base = None;
+            return self.snapshot_full_kind("full", Some(base.id.clone()));
+        }
         let (dirty, index) = scan_dirty_pages(&memory, &base.memory, &base.page_hashes);
         if rebase && dirty.len() as f64 / index.len() as f64 > REBASE_DIRTY_FRACTION {
             let rebased_from = base.id.clone();
@@ -392,6 +435,7 @@ impl Engine {
     }
 
     pub fn snapshot_incremental(&mut self, base_chain: &[&[u8]]) -> Result<Vec<u8>> {
+        check_restore_headers(base_chain, &self.host)?;
         let (base_header, base_memory) = materialize_snapshot(base_chain)?;
         if base_header.host_table_hash != host_table_hash(&self.host) {
             return Err(StasisSnapshotError::new("host-table-mismatch", "incremental base was taken with a different host table"));
@@ -401,6 +445,10 @@ impl Engine {
             return Err(StasisSnapshotError::new("chain-too-deep", format!("incremental chain depth {chain_depth} exceeds limit {MAX_CHAIN_DEPTH}: compact the chain or take a fresh full snapshot")));
         }
         let memory = self.memory_image();
+        if memory.len() != base_memory.len() {
+            return Err(StasisSnapshotError::new("memory-size-changed",
+                "incremental base has a different memory size; take a fresh full snapshot"));
+        }
         let (dirty, index) = scan_dirty_pages(&memory, &base_memory, &page_hash_index(&base_memory, PAGE_SIZE));
         Ok(encode_snapshot(EncodeOptions {
             kind: "pagediff",
@@ -446,15 +494,14 @@ pub fn fork_engine(base: &[u8], host: HostTable, clock: Clock) -> Result<Engine>
 }
 
 fn check_restore_headers(chain: &[&[u8]], host: &HostTable) -> Result<(Header, Header)> {
+    if chain.is_empty() {
+        return Err(StasisSnapshotError::new("empty-chain", "snapshot chain is empty"));
+    }
     let first = decode_header(chain[0])?;
     let last = decode_header(chain[chain.len() - 1])?;
-    for h in [&first, &last] {
-        if h.engine_abi.as_deref() != Some(ENGINE_ABI) {
-            return Err(StasisSnapshotError::new(
-                "engine-abi-mismatch",
-                format!("snapshot image ABI {:?} does not match this host ({ENGINE_ABI}): the container decodes, but the memory image belongs to another guest binary and restore is refused", h.engine_abi),
-            ));
-        }
+    for bytes in chain {
+        let h = decode_header(bytes)?;
+        verify_guest_image(&h)?;
         if h.host_table_version != HOST_TABLE_VERSION || h.host_table_hash != host_table_hash(host) {
             return Err(StasisSnapshotError::new("host-table-mismatch", "snapshot host table does not match the supplied host functions: restore refused rather than binding host ids to the wrong functions"));
         }
@@ -492,6 +539,7 @@ fn materialize_for_restore(chain: &[&[u8]], engine_base: Option<&BaseInfo>) -> R
         }
         let mut memory = info.memory.clone();
         let mut last_id = info.id.clone();
+        let mut page_index = info.page_hashes.clone();
         for bytes in &chain[1..] {
             let (header, image) = decode_snapshot(bytes)?;
             if header.chain_depth > MAX_CHAIN_DEPTH {
@@ -500,7 +548,10 @@ fn materialize_for_restore(chain: &[&[u8]], engine_base: Option<&BaseInfo>) -> R
             if header.base_id.as_deref() != Some(&last_id) {
                 return Err(StasisSnapshotError::new("base-mismatch", "pagediff baseId does not match the supplied base artifact"));
             }
-            apply_page_diff(&mut memory, &image, &header, Some(&info.page_hashes))?;
+            if header.memory_size != memory.len() {
+                return Err(StasisSnapshotError::new("size-mismatch", "pagediff memory size does not match base memory size"));
+            }
+            page_index = apply_page_diff(&mut memory, &image, &header, Some(&page_index))?;
             last_id = snapshot_id(bytes);
         }
         return Ok(memory);
@@ -510,8 +561,13 @@ fn materialize_for_restore(chain: &[&[u8]], engine_base: Option<&BaseInfo>) -> R
 
 fn overwrite_memory(inst: &mut Instance, memory: &[u8]) -> Result<()> {
     let heap_len = inst.memory.data_size(&inst.store);
-    if heap_len != memory.len() {
-        return Err(StasisSnapshotError::new("size-mismatch", format!("instance memory {heap_len} does not match snapshot memory {}", memory.len())));
+    const WASM_PAGE: usize = 65536;
+    if memory.len() < heap_len || memory.len() % WASM_PAGE != 0 {
+        return Err(StasisSnapshotError::new("size-mismatch", format!("instance memory {heap_len} cannot restore snapshot memory {}", memory.len())));
+    }
+    if memory.len() > heap_len {
+        inst.memory.grow(&mut inst.store, ((memory.len() - heap_len) / WASM_PAGE) as u64)
+            .map_err(wrap_err)?;
     }
     // Full overwrite, every byte, before any guest eval: the tenant
     // isolation boundary for pooled reuse.
@@ -520,6 +576,7 @@ fn overwrite_memory(inst: &mut Instance, memory: &[u8]) -> Result<()> {
 }
 
 pub fn compact_chain(chain: &[&[u8]], host: &HostTable) -> Result<Vec<u8>> {
+    check_restore_headers(chain, host)?;
     if chain.len() < 2 {
         return Ok(chain[0].to_vec());
     }
@@ -589,8 +646,13 @@ impl PoolInner {
         // Drop tenant closures at checkin.
         inst.store.data_mut().host = Vec::new();
         inst.store.data_mut().cache = None;
-        let mut stats = self.stats.lock().unwrap();
-        stats.checkins += 1;
+        self.stats.lock().unwrap().checkins += 1;
+        // Wasm memory cannot shrink; never place an expanded instance
+        // back into the default-size bucket used by other tenants.
+        if inst.memory.data_size(&inst.store) != DEFAULT_MEMORY_BYTES {
+            *self.total.lock().unwrap() -= 1;
+            return;
+        }
         let mut idle = self.idle.lock().unwrap();
         let idle_count: usize = idle.values().map(|v| v.len()).sum();
         if idle_count >= self.size {
@@ -631,6 +693,7 @@ impl Pool {
 
     pub fn warmup(&self, count: usize) -> Result<()> {
         let base_bytes = self.effective_base()?;
+        check_restore_headers(&[base_bytes.as_slice()], &self.host)?;
         let info = base_info_from_bytes(&base_bytes)?;
         let key = self.bucket_key(&self.host, Some(&info.id));
         for _ in 0..count.min(self.inner.size) {
@@ -674,6 +737,7 @@ impl Pool {
 
     pub fn fork(&self) -> Result<Engine> {
         let base_bytes = self.effective_base()?;
+        check_restore_headers(&[base_bytes.as_slice()], &self.host)?;
         let info = base_info_from_bytes(&base_bytes)?;
         let expose = self.base.is_some();
         match self.checkout(&self.host, self.clock.clone(), Some(&info.id)) {

@@ -3,7 +3,7 @@
   "version": "0.7.0",
   "description": "Stasis X5 Engine: freeze a running JavaScript runtime and revive it in another process. Own QuickJS guest in WebAssembly, JS host for Node and Vercel serverless, snapshotable linear memory, guest DOM.",
   "scripts": {
-    "test": "node --test test/engine.test.mjs test/dom.test.mjs test/base.test.mjs test/pool.test.mjs",
+    "test": "node --test test/engine.test.mjs test/dom.test.mjs test/base.test.mjs test/pool.test.mjs test/wasm-package.test.mjs test/network-guest.test.mjs",
     "bench": "node bench/benchmark.mjs",
     "bench:pagesize": "node bench/pagesize.mjs",
     "bench:pool": "node bench/pool.mjs",
@@ -41,7 +41,9 @@
     "assets/guest.wasm",
     "assets/guest.js",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "assets/network.js",
+    "src/network.js"
   ],
   "engines": {
     "node": ">=18"
