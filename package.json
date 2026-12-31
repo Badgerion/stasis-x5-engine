@@ -1,12 +1,14 @@
 {
   "name": "stasis-x5-engine",
-  "version": "0.5.0",
-  "description": "Stasis X5 Engine: freeze a running JavaScript runtime and revive it in another process. QuickJS in WebAssembly, snapshotable linear memory, guest DOM.",
+  "version": "0.7.0",
+  "description": "Stasis X5 Engine: freeze a running JavaScript runtime and revive it in another process. Own QuickJS guest in WebAssembly, JS host for Node and Vercel serverless, snapshotable linear memory, guest DOM.",
   "scripts": {
     "test": "node --test test/engine.test.mjs test/dom.test.mjs test/base.test.mjs test/pool.test.mjs",
     "bench": "node bench/benchmark.mjs",
     "bench:pagesize": "node bench/pagesize.mjs",
-    "bench:pool": "node bench/pool.mjs"
+    "bench:pool": "node bench/pool.mjs",
+    "test:wasm": "node --test test/wasm-package.test.mjs",
+    "pack:check": "npm pack --dry-run"
   },
   "keywords": [
     "javascript",
@@ -18,15 +20,34 @@
   ],
   "author": "",
   "license": "Apache-2.0",
-  "dependencies": {
-    "quickjs-emscripten": "^0.32.0"
-  },
   "type": "module",
   "main": "src/index.js",
   "exports": {
-    ".": "./src/index.js"
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./package.json": "./package.json"
   },
   "devDependencies": {
     "preact": "^10.29.8"
+  },
+  "types": "src/index.d.ts",
+  "files": [
+    "src/index.js",
+    "src/index.d.ts",
+    "src/wasm-engine.js",
+    "src/format.js",
+    "assets/guest.wasm",
+    "assets/guest.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Badgerion/stasis-x5-engine.git"
   }
 }

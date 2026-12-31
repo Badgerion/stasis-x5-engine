@@ -222,7 +222,7 @@ export function encodeSnapshot({
   kind, memory, hostTableVersion, hostTableHash,
   baseId = null, baseVersion = null, chainDepth = 0,
   diffImage = null, pageSize = null, dirtyPageCount = null,
-  imagePageHash = null, rebasedFrom = null,
+  imagePageHash = null, rebasedFrom = null, engineAbi = null,
 }) {
   const image = (kind === 'incremental' || kind === 'pagediff') ? diffImage : memory;
   const payload = compress(image);
@@ -238,6 +238,7 @@ export function encodeSnapshot({
     dirtyPageCount,
     chainDepth,
     rebasedFrom,
+    engineAbi,
     payloadSha256: sha256Hex(payload),
     memorySha256: kind === 'pagediff' ? null : sha256Hex(image),
     imagePageHash,

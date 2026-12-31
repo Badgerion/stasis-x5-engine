@@ -429,3 +429,47 @@ Unproven, in order:
    reconciliation.
 
 Apache 2.0.
+
+## WASM npm package (Node / Vercel)
+
+The package root is the publishable WASM package: a JS host
+(`src/wasm-engine.js`) driving our own QuickJS guest
+(`assets/guest.wasm`) through the platform WebAssembly API. No native
+binary, no external QuickJS dependency, no browser process. It runs
+in Node and in Vercel serverless functions.
+
+```js
+import { createEngine, restoreEngine, createBaseImage } from 'stasis-x5-engine';
+
+const engine = await createEngine({ host: { double: (n) => n * 2 } });
+engine.eval('globalThis.c = 41');
+const snapshot = engine.snapshot();          // Buffer, shared v2 container
+const revived = await restoreEngine(snapshot, { host: { double: (n) => n * 2 } });
+revived.eval('c');                            // 41, closures and DOM intact
+```
+
+Until the package is published to npm, consumers install from git,
+pinned to a commit:
+
+```json
+"stasis-x5-engine": "github:Badgerion/stasis-x5-engine#<commit>"
+```
+
+### How patches reach consumers
+
+1. Patch lands in this repo. CI (`docs/ci-templates/ci.yml`, move to `.github/workflows/` to enable) runs the
+   WASM package tests, the full JS suite, `npm pack --dry-run`, and
+   the Rust suite on every push, so a broken package cannot merge
+   quietly.
+2. Git-pinned consumers (Hollow today) update by bumping the pinned
+   commit in their `package.json` and reinstalling. Nothing updates
+   silently; the pin is the version.
+3. npm consumers update on release: bump `version` in `package.json`
+   (and the Rust crate version together), push tag `v<version>`, and
+   `docs/ci-templates/publish.yml` tests then publishes with
+   provenance. Ordinary patches never publish on their own.
+4. Guest changes (`guest/shim.c`, vendored QuickJS, `assets/guest.js`)
+   must rebuild `assets/guest.wasm` (`guest/build.sh`, needs wasi-sdk)
+   in the same commit. A guest binary change is a snapshot ABI change:
+   bump `ENGINE_ABI` in `src/wasm-engine.js` and the Rust host, and
+   expect old snapshots to be refused rather than mis-restored.

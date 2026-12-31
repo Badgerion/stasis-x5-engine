@@ -22,7 +22,7 @@ static void set_result(const char *s, int len) {
 }
 
 static JSValue host_fn(JSContext *c, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *data) {
-  int id = JS_ToInt32(c, &id, data[0]), idv = id;
+  int idv = 0; JS_ToInt32(c, &idv, data[0]);
   JSValue arr = JS_NewArray(c);
   for (int i = 0; i < argc; i++) JS_SetPropertyUint32(c, arr, i, JS_DupValue(c, argv[i]));
   JSValue json = JS_JSONStringify(c, arr, JS_UNDEFINED, JS_UNDEFINED);
