@@ -13,3 +13,5 @@ export {
   FORMAT_VERSION, MAX_CHAIN_DEPTH, PAGE_SIZE,
   REBASE_DIRTY_FRACTION, REBASE_PAYLOAD_FRACTION,
 } from './format.js';
+
+export { nativeLayout } from './native-layout.js';

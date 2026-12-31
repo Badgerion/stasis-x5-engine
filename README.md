@@ -202,7 +202,8 @@ revive: form state, custom element state, shadow trees, storage, cookies.
 | Shadow DOM | attachShadow open and closed, query isolation, slot assignedNodes/assignedElements with flatten, event retargeting, composed vs non-composed propagation. Shadow trees are not cloned by cloneNode. |
 | Events | Event handler IDL properties (onclick, oninput, onsubmit, onkeydown, and the standard on* set) exist on the node prototype, setting registers a listener, null removes, handler functions survive snapshot/restore. Capture, target, and bubble phases, once, passive flag, stopPropagation, stopImmediatePropagation, preventDefault, Event and CustomEvent with detail, composedPath, focus/blur/focusin/focusout with activeElement, click activation behaviour for checkbox, radio, submit, and reset. |
 | DOM APIs | cloneNode deep, insertAdjacentHTML/Element/Text, outerHTML, dataset, inline style with cssText and setProperty, append/prepend/before/after/replaceWith/remove, getElementsByTagName/ClassName. |
-| Computed style | Inline style plus a simple stylesheet cascade subset (specificity and order, simple selectors). Geometry comes from native host layout transferred with the tree; mutations mark layout dirty and relayout (host `Engine::relayout` or guest `__stasisRelayout`) recomputes it in place. |
+| Computed style and geometry | Native CSS cascade and geometry. Mutations invalidate layout; the first dirty geometry/style read synchronously transfers the live structured DOM and recomputes native layout in place. Clean reads reuse cached boxes. Both Rust and Node use the same native engine. |
+| Layout observers | Geometry-based ResizeObserver and IntersectionObserver with checkpointed subscriptions, previous samples, scroll/viewport invalidation and coalesced guest callbacks. |
 | MutationObserver | childList, attributes with filter and old value, characterData, subtree, microtask delivery, takeRecords, disconnect. Pending records and observers are guest heap state and survive restore. |
 | TreeWalker / NodeIterator | whatToShow bitmask, filter function or object, accept/reject/skip, next/previous, parent, child, sibling navigation. |
 | Range / Selection | setStart/setEnd/selectNode/selectNodeContents/collapse, commonAncestorContainer, toString, clone/extract/delete contents for whole-child ranges and single text slices. Cross-parent partial extraction throws as a documented gap. |
@@ -290,12 +291,17 @@ tree (`parse_html_transfer_options` takes a viewport, default
 1024x768) and surfaces in the guest as `getBoundingClientRect`,
 `getClientRects`, `offset*`, `client*`, `scroll*`, `innerWidth` and
 `innerHeight`, surviving snapshot/restore in guest heap. Guest
-mutations set `__stasisLayoutDirty`; relayout recomputes geometry in
-place without touching node identity, listeners, or closures, either
-host-driven (`Engine::relayout`, stylesheet resolver honored) or
-guest-initiated (`__stasisRelayout()` with `relayout_host_entry`
-registered in the host table). Shadow DOM relayouts too: guest shadow
-trees serialize as declarative templates, host layout expands slots
+mutations invalidate layout; geometry and computed-style reads
+automatically flush native layout, while clean reads reuse cached boxes.
+Relayout transfers the structured live DOM (not serialized HTML) to the
+native arena and applies results back to existing guest nodes, so
+identity, listeners and closures survive. The default provider has no
+implicit I/O. An explicitly configured resolver may supply stylesheets.
+The conservative dirty-layout fallback recomputes the full native
+document, not an incremental dependency graph.
+See [live layout](docs/live-layout.md).
+Shadow DOM relayouts too: guest shadow
+trees use dedicated structured fragment fields, and native layout expands slots
 (assigned nodes, named slots, fallback) and scopes shadow styles
 (document rules do not reach in; `:host`, `:host-context`, and
 `::slotted` do), and geometry applies back onto the existing shadow
@@ -457,7 +463,10 @@ The package root is the publishable WASM package: a JS host
 (`src/wasm-engine.js`) driving our own QuickJS guest
 (`assets/guest.wasm`) through the platform WebAssembly API. No native
 binary, no external QuickJS dependency, no browser process. It runs
-in Node and in Vercel serverless functions.
+in Node and in Vercel serverless functions. The package bundles layout.wasm,
+compiled from the same Rust HTML/CSS/layout code without Wasmtime imports.
+It loads native documents and updates geometry synchronously after mutations
+without an external layout service.
 
 ```js
 import { createEngine, restoreEngine, createBaseImage } from 'stasis-x5-engine';
@@ -489,7 +498,8 @@ pinned to a commit:
    (and the Rust crate version together), push tag `v<version>`, and
    `docs/ci-templates/publish.yml` tests then publishes with
    provenance. Ordinary patches never publish on their own.
-4. Guest changes (`guest/shim.c`, vendored QuickJS, `assets/guest.js`)
+4. Native layout source changes must rebuild assets/layout.wasm using
+   guest/build-layout.sh (Rust wasm32-unknown-unknown target). Changes (`guest/shim.c`, vendored QuickJS, `assets/guest.js`)
    must rebuild `assets/guest.wasm` (`guest/build.sh`, needs wasi-sdk)
    in the same commit. A guest binary change is a snapshot ABI change:
    bump `ENGINE_ABI` in `src/wasm-engine.js` and the Rust host, and

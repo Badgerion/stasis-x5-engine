@@ -1,4 +1,8 @@
+export type NativeViewport = { width: number; height: number };
+export type NativeLayoutProvider = (tree: unknown, viewport?: NativeViewport, extras?: {stylesheets?: Record<string,string>;nativeTransferred?: boolean}) => Record<string,unknown>;
+export declare const nativeLayout: NativeLayoutProvider;
 export interface StasisEngine {
+  loadNativeDocument(html: string, options?: {viewport?: NativeViewport; stylesheets?: Record<string,string>}): unknown;
   eval(code: string): unknown;
   tick(): unknown;
   registerModules(sources: Record<string, string>, base?: string): unknown;
@@ -23,6 +27,7 @@ export interface EngineOptions {
   pool?: StasisPool | false;
   wasmBytes?: Buffer | Uint8Array;
   wasmPath?: string;
+  layoutProvider?: NativeLayoutProvider;
 }
 export type RestoreOptions = EngineOptions & { base?: Buffer | null };
 export declare function createEngine(options?: EngineOptions): Promise<StasisEngine>;

@@ -77,3 +77,35 @@ fn shared_guest_module_and_network_state_crosses_node_and_rust() {
     "#, &[rust_to_js.to_str().unwrap()]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[cfg(feature = "host-parse")]
+fn native_layout_moves_between_node_and_rust_without_losing_geometry_or_listeners() {
+    let dir=std::env::temp_dir().join(format!("stasis-layout-interop-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let first=dir.join("js.bin");
+    let second=dir.join("rust.bin");
+    node(r#"
+        import {createEngine} from './src/index.js';
+        import {writeFileSync} from 'node:fs';
+        import assert from 'node:assert/strict';
+        const e=await createEngine();
+        e.loadNativeDocument('<style>body{margin:0}#row{display:flex}</style><div id=row><button id=a style="width:100px;height:30px">A</button><button id=b style="width:80px;height:30px">B</button></div>',{viewport:{width:800,height:500}});
+        e.eval("globalThis.a=document.getElementById('a');globalThis.b=document.getElementById('b');globalThis.n=0;a.onclick=()=>{n++;a.style.width=(100+n*140)+'px'}");
+        assert.deepEqual(e.eval('[a.getBoundingClientRect().width,b.getBoundingClientRect().x]'),[100,100]);
+        writeFileSync(process.argv[1],e.snapshotFull());e.dispose();
+    "#,&[first.to_str().unwrap()]);
+    let snap=std::fs::read(&first).unwrap();
+    let mut e=restore_engine(&[&snap],None,host_table(vec![]),system_clock()).unwrap();
+    assert_eq!(e.eval("a.click(); [a.getBoundingClientRect().width,b.getBoundingClientRect().x,a===document.getElementById('a'),n]").unwrap(),json!([240,240,true,1]));
+    std::fs::write(&second,e.snapshot_full()).unwrap();
+    node(r#"
+        import {restoreEngine} from './src/index.js';
+        import {readFileSync} from 'node:fs';
+        import assert from 'node:assert/strict';
+        const e=await restoreEngine(readFileSync(process.argv[1]));
+        assert.deepEqual(e.eval("a.click();[a.getBoundingClientRect().width,b.getBoundingClientRect().x,a===document.getElementById('a'),n]"),[380,380,true,2]);
+        e.dispose();
+    "#,&[second.to_str().unwrap()]);
+    std::fs::remove_dir_all(dir).unwrap();
+}

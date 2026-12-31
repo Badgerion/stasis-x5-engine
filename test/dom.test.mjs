@@ -224,7 +224,8 @@ test('DOM APIs: clone, insertAdjacent, dataset, style, computed style', async ()
   assert.equal(e.eval('el.style.margin'), '8px');
   e.eval('el.style.setProperty("font-weight", "700"); el.style.color = "red"');
   assert.equal(e.eval('el.style.getPropertyValue("font-weight")'), '700');
-  assert.equal(e.eval('getComputedStyle(el).color'), 'red');
+  // Native CSSOM serializes named computed colors as canonical RGB.
+  assert.equal(e.eval('getComputedStyle(el).color'), 'rgb(255, 0, 0)');
   assert.equal(e.eval('getComputedStyle(el).padding'), '4px');
   assert.equal(e.eval('getComputedStyle(el).display'), 'block');
   e.eval('el.insertAdjacentHTML("beforeend", "<i>italic</i>"); el.insertAdjacentHTML("afterbegin", "<u>u</u>")');
