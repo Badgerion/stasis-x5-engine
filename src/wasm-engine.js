@@ -10,6 +10,7 @@
 // host (Rust/wasmtime or JS/V8) froze it.
 import { networkMethods } from './network.js';
 import { readFileSync } from 'node:fs';
+import { nativeLayout } from './native-layout.js';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import {
@@ -24,7 +25,7 @@ export { NetworkPolicy } from './network.js';
 export const HOST_TABLE_VERSION = 2;
 export const BASE_VERSION = 2;
 export const ENGINE_ABI = 'guest-wasm-quickjs-2';
-const INTERNAL_HOST = ['__stasisNow'];
+const INTERNAL_HOST = ['__stasisNow', '__stasisNativeLayout'];
 const here = dirname(fileURLToPath(import.meta.url));
 
 let cachedWasm = null;
@@ -77,7 +78,7 @@ async function makeInstance(slot, options = {}) {
         }
         const args = JSON.parse(Buffer.from(memory.buffer, argsPtr, argsLen).toString('utf8') || '[]');
         const names = Object.keys(slot.host || {}).sort();
-        const fn = slot.host[names[id]];
+        const fn = id === -1 ? (slot.layoutProvider || nativeLayout) : slot.host[names[id]];
         let result;
         try {
           if (typeof fn !== 'function') throw new Error(`unknown host id ${id}`);
@@ -107,14 +108,19 @@ async function makeInstance(slot, options = {}) {
   ex.stasis_init();
   // Register host functions in deterministic sorted order; guest heap
   // stores ids, so order is part of the snapshot format.
-  Object.keys(slot.host || {}).sort().forEach((name, id) => {
-    if (typeof slot.host[name] !== 'function') throw new TypeError(`host.${name} is not a function`);
+  function register(name, id) {
     const bytes = Buffer.from(name, 'utf8');
     const ptr = ex.stasis_alloc(bytes.length);
     new Uint8Array(memory.buffer).set(bytes, ptr);
     ex.stasis_register_host(id, ptr, bytes.length);
     ex.stasis_free(ptr);
+  }
+  Object.keys(slot.host || {}).sort().forEach((name, id) => {
+    if (typeof slot.host[name] !== 'function') throw new TypeError(`host.${name} is not a function`);
+    register(name, id);
   });
+  // Same reserved host name, ID and registration order as native Rust.
+  register('__stasisNativeLayout', -1);
   return { instance, memory, ex, fingerprint: guestFingerprint(options), wasmBytes: guestWasmBytes(options) };
 }
 
@@ -163,6 +169,10 @@ class Engine {
     return envelope.u ? undefined : envelope.v;
   }
   tick() { return this.eval('__stasisRunTimers()'); }
+  loadNativeDocument(html, { viewport, stylesheets = {} } = {}) {
+    const tree = (this._slot.layoutProvider || nativeLayout)(String(html), viewport, { stylesheets, nativeTransferred:false });
+    return this.eval('globalThis.__stasisLoadTransfer('+JSON.stringify(tree)+')');
+  }
   registerModules(sources, base) {
     return this.eval('globalThis.__stasisRegisterModules(' + JSON.stringify(sources) + ',' + JSON.stringify(base ?? null) + ')');
   }
@@ -239,7 +249,7 @@ class Engine {
     });
   }
   async restore(bytesOrChain, options = {}) {
-    return restoreEngine(bytesOrChain, { host: this._host, clock: this._slot.clock, wasmBytes: this._inst.wasmBytes, ...options });
+    return restoreEngine(bytesOrChain, { host: this._host, clock: this._slot.clock, layoutProvider: this._slot.layoutProvider, wasmBytes: this._inst.wasmBytes, ...options });
   }
   dispose() {
     if (this._disposed) return;
@@ -266,7 +276,7 @@ export async function createEngine({ host = {}, clock = () => Date.now(), base =
   const usePool = pool === undefined ? defaultPool : pool;
   if (base) return restoreEngine([base], { host, clock, pool: usePool || false, ...options });
   if (usePool) return usePool._createFresh({ host, clock, options });
-  const slot = { host, clock };
+  const slot = { host, clock, layoutProvider: options.layoutProvider || null };
   const inst = await makeInstance(slot, options);
   const engine = new Engine({ inst, slot });
   engine.eval(bootstrapCode());
@@ -345,7 +355,7 @@ export async function restoreEngine(bytesOrChain, { host = {}, clock = () => Dat
 
   const usePool = pool === undefined ? defaultPool : pool;
   if (usePool) return usePool._restore({ host, clock, memory, base: engineBase, options });
-  const slot = { host, clock };
+  const slot = { host, clock, layoutProvider: options.layoutProvider || null };
   const inst = await makeInstance(slot, options);
   overwrite(inst, memory, slot);
   return new Engine({ inst, slot, base: engineBase });
@@ -401,10 +411,10 @@ export class StasisPool {
       record = bucket.pop(); this._stats.hits++;
       if (record.timer) clearTimeout(record.timer);
       if (record.used) this._stats.evicted++; // dirty heap overwritten at restore
-      record.slot.host = host; record.slot.clock = clock;
+      record.slot.host = host; record.slot.clock = clock; record.slot.layoutProvider = options.layoutProvider || null;
     } else {
       this._stats.misses++;
-      const slot = { host, clock };
+      const slot = { host, clock, layoutProvider: options.layoutProvider || null };
       const inst = await makeInstance(slot, options);
       this._stats.created++;
       record = { inst, slot, key, used: false, ephemeral: this._total >= this._cap };
@@ -437,7 +447,7 @@ export class StasisPool {
   }
   async _createFresh({ host, clock, options }) {
     // Fresh engines never reuse a dirty heap: bootstrap needs pristine.
-    const slot = { host, clock };
+    const slot = { host, clock, layoutProvider: options.layoutProvider || null };
     const inst = await makeInstance(slot, options);
     this._stats.created++;
     const record = { inst, slot, key: this._key(host, options, inst.memory.buffer.byteLength), used: true, ephemeral: this._total >= this._cap };
@@ -459,7 +469,7 @@ export class StasisPool {
     const host = options.host || this.host; const clock = options.clock || this.clock;
     const n = Math.min(count, this._cap);
     for (let i = this._idleCount(); i < n; i++) {
-      const slot = { host, clock };
+      const slot = { host, clock, layoutProvider: options.layoutProvider || null };
       const inst = await makeInstance(slot, options);
       this._stats.created++; this._total++;
       const key = this._key(host, options, inst.memory.buffer.byteLength);

@@ -34,7 +34,10 @@ pub const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 
 const GUEST_WASM: &[u8] = include_bytes!("../../../assets/guest.wasm");
 const GUEST_BOOTSTRAP: &str = include_str!("../../../assets/guest.js");
-const INTERNAL_HOST: [&str; 1] = ["__stasisNow"];
+#[cfg(not(feature = "host-parse"))]
+const INTERNAL_HOST: &[&str] = &["__stasisNow"];
+#[cfg(feature = "host-parse")]
+const INTERNAL_HOST: &[&str] = &["__stasisNow", "__stasisNativeLayout"];
 
 pub type HostFn = Arc<dyn Fn(&[Value]) -> std::result::Result<Value, String> + Send + Sync>;
 pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
@@ -144,7 +147,13 @@ fn make_instance(host: HostTable, clock: Clock) -> Result<Instance> {
                 let mut buf = vec![0u8; args_len.max(0) as usize];
                 let _ = memory.read(&caller, args_ptr as usize, &mut buf);
                 let args: Vec<Value> = serde_json::from_slice(&buf).unwrap_or_default();
-                let result = match caller.data().host.get(id as usize) {
+                #[cfg(feature = "host-parse")]
+                let internal = if id == -1 {
+                    Some(crate::parse::relayout_host_entry(crate::parse::TransferOptions::default()))
+                } else { None };
+                #[cfg(not(feature = "host-parse"))]
+                let internal: Option<(String, HostFn)> = None;
+                let result = match internal.as_ref().or_else(|| caller.data().host.get(id as usize)) {
                     Some((_, f)) => match f(&args) {
                         Ok(v) if v.is_null() && false => json!({"u": 1}),
                         Ok(v) => json!({"v": v}),
@@ -201,8 +210,10 @@ fn wrap_err(e: impl std::fmt::Display) -> StasisSnapshotError {
 }
 
 fn register_host(inst: &mut Instance) -> Result<()> {
-    let names: Vec<String> = inst.store.data().host.iter().map(|(n, _)| n.clone()).collect();
-    for (id, name) in names.iter().enumerate() {
+    let mut names: Vec<(i32, String)> = inst.store.data().host.iter().enumerate().map(|(i, (n, _))| (i as i32,n.clone())).collect();
+    #[cfg(feature = "host-parse")]
+    names.push((-1, "__stasisNativeLayout".into()));
+    for (id, name) in names {
         let ptr = inst.alloc_fn.call(&mut inst.store, name.len() as i32).map_err(wrap_err)?;
         inst.memory.write(&mut inst.store, ptr as usize, name.as_bytes()).map_err(wrap_err)?;
         inst.register_fn.call(&mut inst.store, (id as i32, ptr, name.len() as i32)).map_err(wrap_err)?;

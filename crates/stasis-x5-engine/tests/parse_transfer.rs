@@ -231,8 +231,8 @@ fn guest_mutation_relayout_in_place() {
          document.body.appendChild(d); globalThis.c=d;",
     ).unwrap();
     assert_eq!(e.eval("globalThis.__stasisLayoutDirty").unwrap(), json!(true));
-    // Stale until relayout, honestly.
-    assert_eq!(e.eval("document.getElementById('a').getBoundingClientRect().height").unwrap(), json!(40));
+    // Geometry queries synchronously refresh native layout.
+    assert_eq!(e.eval("document.getElementById('a').getBoundingClientRect().height").unwrap(), json!(90));
     let report = e.relayout(TransferOptions::default(), None).unwrap();
     assert_eq!(report["mismatches"], json!(0), "{report}");
     assert_eq!(e.eval("globalThis.__stasisLayoutDirty").unwrap(), json!(false));

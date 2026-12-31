@@ -1,0 +1,46 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const wasm=readFileSync(new URL('../assets/layout.wasm',import.meta.url));
+const module=new WebAssembly.Module(wasm);
+assert.deepEqual(WebAssembly.Module.imports(module), []);
+const {exports:e}=new WebAssembly.Instance(module);
+const enc=new TextEncoder(), dec=new TextDecoder();
+function layout(args) {
+  const bytes=enc.encode(JSON.stringify(args));
+  const ptr=e.stasis_layout_alloc(bytes.length);
+  assert.ok(ptr);
+  try {
+    new Uint8Array(e.memory.buffer,ptr,bytes.length).set(bytes);
+    e.stasis_layout_call(ptr,bytes.length);
+    return JSON.parse(dec.decode(new Uint8Array(e.memory.buffer,e.stasis_layout_result_ptr(),e.stasis_layout_result_len())));
+  } finally {e.stasis_layout_free(ptr,bytes.length);}
+}
+function find(nodes,id) {
+  for(const n of nodes) {
+    if(n.attributes?.some(([k,v])=>k==='id'&&v===id))return n;
+    const child=find(n.children||[],id);
+    if(child)return child;
+  }
+}
+test('standalone native HTML and structured layout, same Rust geometry',()=>{
+  const viewport={width:800,height:500};
+  const a=layout(['<!doctype html><style>body{margin:0}</style><div id=a style="width:100px;height:20px"></div>',viewport,{}]);
+  assert.equal(find(a.v.children,'a').geometry.width,100);
+  assert.equal(find(a.v.children,'a').geometry.height,20);
+  const mutate=nodes=>nodes.map(n=>{
+    const node={...n,attributes:n.attributes||[],children:mutate(n.children||[])};
+    if(node.attributes?.some(([k,v])=>k==='id'&&v==='a'))node.attributes=node.attributes.map(([k,v])=>[k,k==='style'?'width:30vw;height:80px':v]);
+    return node;
+  });
+  const b=layout([{quirks:a.v.quirks,children:mutate(a.v.children)},viewport,{}]);
+  assert.equal(find(b.v.children,'a').geometry.width,240);
+  assert.equal(find(b.v.children,'a').geometry.height,80);
+  assert.equal(find(b.v.children,'a').computed.width,'30vw');
+});
+test('controlled stylesheet text and malformed live tree errors',()=>{
+  const result=layout(['<!doctype html><link rel=stylesheet href=x.css><div id=a></div>',{width:800,height:500},{stylesheets:{'x.css':'#a{width:70px;height:30px}'}}]);
+  assert.equal(find(result.v.children,'a').geometry.width,70);
+  assert.equal(result.v.stylesheet_sources['x.css'],'#a{width:70px;height:30px}');
+  assert.match(layout([{children:[{kind:'bad'}]}]).e,/invalid live node kind/);
+});

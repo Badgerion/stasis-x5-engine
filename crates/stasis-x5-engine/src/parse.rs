@@ -6,7 +6,7 @@
 //! so the snapshot format and dirty-page diff are unchanged.
 
 use crate::native::css::{compute_document_styles_scoped, initial_value, ComputedStyleMap, CORE_PROPERTIES};
-use crate::native::dom::{Document, Namespace, NodeId, NodeKind, QuirksMode};
+use crate::native::dom::{Document, Namespace, NodeId, NodeKind, QuirksMode, Doctype};
 use crate::native::html::parse_document;
 use crate::native::layout::{layout_document, ColumnRule, Geometry, LayoutTree, Viewport};
 use serde::Serialize;
@@ -48,6 +48,8 @@ pub struct TransferTree {
     /// External stylesheet hrefs the host resolver supplied, in order.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub stylesheets: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub stylesheet_sources: BTreeMap<String, String>,
     pub viewport: Viewport,
     pub document_height: f64,
 }
@@ -121,24 +123,12 @@ fn convert(
             ..base
         },
         NodeKind::Element(data) => {
-            // Transfer only computed values that differ from the
-            // property initial value; the guest fills initials back in
-            // getComputedStyle. Keeps transfer and snapshot diff small.
-            let tag = doc.resolve(data.name).to_string();
-            let computed = styles.and_then(|map| map.get(&id)).map(|style| {
-                CORE_PROPERTIES
-                    .iter()
-                    .filter_map(|prop| {
-                        style.get(*prop).and_then(|value| {
-                            if initial_value(prop, &tag).as_deref() == Some(value.as_str()) {
-                                None
-                            } else {
-                                Some((prop.to_string(), value.clone()))
-                            }
-                        })
-                    })
-                    .collect::<BTreeMap<_, _>>()
-            });
+            // Native computed cascade, including initial values and custom properties.
+            // Do not let a second guest-side cascade override it.
+            let tag = doc.resolve(data.name);
+            let computed = styles.and_then(|map| map.get(&id)).map(|style| style.iter()
+                .filter(|(prop,value)| prop.as_str()=="display" || !CORE_PROPERTIES.contains(&prop.as_str()) || initial_value(prop,tag).as_deref() != Some(value.as_str()))
+                .map(|(p,v)|(p.clone(),v.clone())).collect());
             let template = data
                 .template_contents
                 .and_then(|contents| convert(doc, contents, styles, layout, count))
@@ -262,9 +252,21 @@ pub fn parse_html_transfer_options(
     resolver: Option<&mut StylesheetResolver>,
 ) -> TransferTree {
     let doc = parse_document(html);
+    transfer_document(&doc, options, resolver)
+}
+
+fn transfer_document(doc: &Document, options: TransferOptions, resolver: Option<&mut StylesheetResolver>) -> TransferTree {
     let mut loaded: Vec<String> = Vec::new();
+    let mut stylesheet_sources = BTreeMap::new();
+    let mut resolver = resolver;
+    let mut cached_resolver = |href: &str| -> Option<String> {
+        let css = resolver.as_mut().and_then(|r| r(href));
+        if let Some(ref css) = css { stylesheet_sources.insert(href.to_string(), css.clone()); }
+        css
+    };
     let styles = if options.with_styles || options.layout {
-        let sheets = resolver.map(|resolver| {
+        let sheets = {
+            let resolver = &mut cached_resolver;
             let mut sheets: Vec<(Option<NodeId>, String)> = Vec::new();
             for id in doc.descendants(doc.root()) {
                 match doc.tag_name(id) {
@@ -293,17 +295,8 @@ pub fn parse_html_transfer_options(
                 }
             }
             sheets
-        });
-        Some(match sheets {
-            Some(sheets) => compute_document_styles_scoped(&doc, sheets),
-            None => {
-                let scoped = doc.descendants(doc.root()).into_iter()
-                    .filter(|id| doc.tag_name(*id) == Some("style"))
-                    .map(|id| (doc.shadow_host(id), doc.text_content(id)))
-                    .collect();
-                compute_document_styles_scoped(&doc, scoped)
-            }
-        })
+        };
+        Some(compute_document_styles_scoped(doc, sheets))
     } else {
         None
     };
@@ -329,9 +322,77 @@ pub fn parse_html_transfer_options(
         node_count: count,
         children,
         stylesheets: loaded,
+        stylesheet_sources,
         viewport: options.viewport,
         document_height,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn guest_initials_match_native_css() {
+    let expected:BTreeMap<String,String>=CORE_PROPERTIES.iter()
+        .filter_map(|prop|initial_value(prop,"div").map(|v|(prop.to_string(),v))).collect();
+    let guest=include_str!("../../../assets/guest.js");
+    let literal=guest.split("globalThis.__stasisStyleInitials=").nth(1).unwrap().split(';').next().unwrap();
+    let actual:BTreeMap<String,String>=serde_json::from_str(literal).unwrap();
+    assert_eq!(actual,expected);
+}
+
+/// Build the native arena directly from the live guest tree, never via HTML.
+fn live_document(value: &Value) -> Result<Document, String> {
+    fn children(doc: &mut Document, parent: NodeId, value: Option<&Value>, depth: usize, count: &mut usize) -> Result<(), String> {
+        if depth > 100 { return Err("live DOM nesting limit exceeded".into()); }
+        let Some(value) = value else { return Ok(()); };
+        for node in value.as_array().ok_or("invalid live children")? {
+            *count += 1;
+            if *count > 100_000 { return Err("live DOM node limit exceeded".into()); }
+            let text = |key: &str| node.get(key).and_then(Value::as_str).unwrap_or_default();
+            let id = match text("kind") {
+                "text" => doc.create_text(text("text")),
+                "comment" => doc.create_comment(text("text")),
+                "doctype" => doc.create_doctype(Doctype { name: Some(text("name").into()), public_id: None, system_id: None }),
+                "element" => {
+                    let ns = match text("namespace") {
+                        "http://www.w3.org/2000/svg" => Namespace::Svg,
+                        "http://www.w3.org/1998/Math/MathML" => Namespace::MathMl,
+                        "" | "http://www.w3.org/1999/xhtml" => Namespace::Html,
+                        _ => Namespace::None,
+                    };
+                    let attrs = node.get("attributes").and_then(Value::as_array).ok_or("invalid attributes")?
+                        .iter().map(|pair| {
+                            let a=pair.as_array().ok_or("invalid attribute pair")?;
+                            Ok((a.first().and_then(Value::as_str).ok_or("invalid attribute name")?.to_string(),
+                                a.get(1).and_then(Value::as_str).ok_or("invalid attribute value")?.to_string()))
+                        }).collect::<Result<Vec<_>, String>>()?;
+                    doc.create_element(text("name"), ns, attrs)
+                },
+                _ => return Err("invalid live node kind".into()),
+            };
+            doc.append_child(parent, id);
+            children(doc, id, node.get("children"), depth+1, count)?;
+            for (key, shadow) in [("template",false), ("shadow",true)] {
+                if let Some(fragment) = node.get(key) {
+                    if doc.element(id).is_none() { return Err("fragment on non-element".into()); }
+                    let fragment_id = doc.create_fragment();
+                    if shadow { doc.set_parent(fragment_id, Some(id)); }
+                    let data = doc.element_mut(id).unwrap();
+                    if shadow { data.shadow_contents = Some(fragment_id); data.shadow_mode = Some(text("shadowMode").into()); }
+                    else { data.template_contents = Some(fragment_id); }
+                    children(doc, fragment_id, fragment.get("children"), depth+1, count)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut doc=Document::new();
+    doc.set_quirks_mode(match value.get("quirks").and_then(Value::as_str) {
+        Some("no-quirks") => QuirksMode::NoQuirks, Some("limited-quirks") => QuirksMode::LimitedQuirks,
+        _ => QuirksMode::Quirks,
+    });
+    let root=doc.root();
+    children(&mut doc, root, value.get("children"), 0, &mut 0)?;
+    Ok(doc)
 }
 
 /// Guest bootstrap code that loads a transfer tree into the guest DOM.
@@ -521,6 +582,7 @@ pub fn load_and_run_js_with_url(
 /// restoring a snapshot; the guest caches successfully loaded sources.
 pub type SharedModuleResolver = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn module_resolver_host_entry(resolver: SharedModuleResolver) -> (String, crate::engine::HostFn) {
     let entry: crate::engine::HostFn = std::sync::Arc::new(move |args: &[Value]| {
         let url = args.first().and_then(Value::as_str).ok_or("module URL required")?;
@@ -567,60 +629,70 @@ pub fn relayout_js(
 pub type SharedStylesheetResolver =
     std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// Host-table entry enabling guest-initiated __stasisRelayout(): the
-/// guest sends its serialized document (shadow trees included as
-/// declarative templates), the host re-parses and lays out natively
-/// and returns the transfer tree as JSON. Register it in the host
-/// table before creating/forking the engine; the name is part of the
-/// host table hash like every host function.
-///
-/// External stylesheets resolve, in order: a guest-supplied map
-/// (__stasisRelayout({stylesheets: {href: css}})) passed as the third
-/// argument, then the host resolver from
-/// relayout_host_entry_with_resolver when registered.
+/// Optional host-table override for synchronous native live layout. The
+/// guest transfers its structured live tree, which is mapped directly to
+/// a native arena (no HTML serialization/reparse). The built-in callback
+/// handles layout with no external network; register this entry to supply
+/// custom options and an explicit stylesheet resolver. Guest-provided
+/// stylesheet text (including previously resolved sheets) wins over the
+/// optional resolver. Legacy callers passing HTML remain supported.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn relayout_host_entry(options: TransferOptions) -> (String, crate::engine::HostFn) {
     relayout_host_entry_with_resolver(options, None)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn relayout_host_entry_with_resolver(
     options: TransferOptions,
     resolver: Option<SharedStylesheetResolver>,
 ) -> (String, crate::engine::HostFn) {
     let entry: crate::engine::HostFn = std::sync::Arc::new(move |args: &[Value]| {
-        let html = args.first().and_then(Value::as_str).unwrap_or_default();
-        let mut opts = options;
-        if let Some(viewport) = args.get(1) {
-            if let (Some(w), Some(h)) = (
-                viewport.get("width").and_then(Value::as_f64),
-                viewport.get("height").and_then(Value::as_f64),
-            ) {
-                opts.viewport = Viewport { width: w, height: h };
-            }
-        }
-        let guest_sheets: std::collections::HashMap<String, String> = args
-            .get(2)
-            .and_then(|v| v.get("stylesheets"))
-            .and_then(Value::as_object)
-            .map(|map| {
-                map.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|css| (k.clone(), css.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let host_resolver = resolver.clone();
-        let mut resolve = |href: &str| -> Option<String> {
-            guest_sheets.get(href).cloned()
-                .or_else(|| host_resolver.as_ref().and_then(|r| r(href)))
-        };
-        let tree = parse_html_transfer_options(html, opts, Some(&mut resolve));
-        serde_json::to_value(&tree).map_err(|e| e.to_string())
+        let mut resolve = |href: &str| resolver.as_ref().and_then(|r| r(href));
+        serde_json::to_value(relayout_transfer(args, options, Some(&mut resolve))?).map_err(|e|e.to_string())
     });
     ("__stasisRelayoutHost".to_string(), entry)
 }
 
+/// Pure structured layout entry point, shared by Wasmtime and the
+/// standalone synchronous browser/Node WebAssembly provider. No networking.
+pub fn relayout_transfer(args: &[Value], options: TransferOptions, resolver: Option<&mut StylesheetResolver>) -> Result<TransferTree,String> {
+    let input = args.first().ok_or("missing live tree")?;
+    let mut opts = options;
+    if let Some(viewport) = args.get(1) {
+        if let (Some(w), Some(h)) = (
+            viewport.get("width").and_then(Value::as_f64),
+            viewport.get("height").and_then(Value::as_f64),
+        ) {
+            if w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0 && w <= 100_000.0 && h <= 100_000.0 { opts.viewport = Viewport { width: w, height: h }; }
+        }
+    }
+    let guest_sheets: std::collections::HashMap<String, String> = args
+        .get(2)
+        .and_then(|v| v.get("stylesheets"))
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, v)| v.as_str().map(|css| (k.clone(), css.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut resolver = resolver;
+    let mut resolve = |href: &str| -> Option<String> {
+        guest_sheets.get(href).cloned()
+            .or_else(|| resolver.as_mut().and_then(|r| r(href)))
+    };
+    let tree = if let Some(html) = input.as_str() {
+        parse_html_transfer_options(html, opts, Some(&mut resolve))
+    } else {
+        transfer_document(&live_document(input)?, opts, Some(&mut resolve))
+    };
+    Ok(tree)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl crate::engine::Engine {
-    /// Recompute layout after guest mutation, in place: serialize the
-    /// live guest document, re-parse and lay out natively on the host
+    /// Recompute layout after guest mutation, in place: transfer the
+    /// structured live document and lay out natively on the host
     /// (stylesheet resolver honored), apply fresh geometry/computed
     /// styles onto the existing guest nodes. Identity, listeners,
     /// closures, and snapshot state are preserved. Returns the guest
@@ -631,17 +703,22 @@ impl crate::engine::Engine {
         resolver: Option<&mut StylesheetResolver>,
     ) -> crate::format::Result<Value> {
         let payload = self.eval("globalThis.__stasisSerializeForRelayout()")?;
-        let html = payload.get("html").and_then(Value::as_str).unwrap_or_default().to_string();
+        let doc = live_document(payload.get("tree").ok_or_else(|| crate::format::StasisSnapshotError::new("layout-error", "missing live tree"))?)
+            .map_err(|e| crate::format::StasisSnapshotError::new("layout-error", e))?;
         let mut opts = options;
         if let Some(viewport) = payload.get("viewport") {
             if let (Some(w), Some(h)) = (
                 viewport.get("width").and_then(Value::as_f64),
                 viewport.get("height").and_then(Value::as_f64),
             ) {
-                opts.viewport = Viewport { width: w, height: h };
+                if w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0 && w <= 100_000.0 && h <= 100_000.0 { opts.viewport = Viewport { width: w, height: h }; }
             }
         }
-        let tree = parse_html_transfer_options(&html, opts, resolver);
+        let mut resolver = resolver;
+        let cached = payload.get("stylesheets").and_then(Value::as_object);
+        let mut resolve = |href: &str| resolver.as_mut().and_then(|r| r(href))
+            .or_else(|| cached.and_then(|m| m.get(href)).and_then(Value::as_str).map(str::to_owned));
+        let tree = transfer_document(&doc, opts, Some(&mut resolve));
         self.eval(&apply_geometry_js(&tree))
     }
 }
