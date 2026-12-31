@@ -539,6 +539,7 @@ fn materialize_for_restore(chain: &[&[u8]], engine_base: Option<&BaseInfo>) -> R
         }
         let mut memory = info.memory.clone();
         let mut last_id = info.id.clone();
+        let mut page_index = info.page_hashes.clone();
         for bytes in &chain[1..] {
             let (header, image) = decode_snapshot(bytes)?;
             if header.chain_depth > MAX_CHAIN_DEPTH {
@@ -550,7 +551,7 @@ fn materialize_for_restore(chain: &[&[u8]], engine_base: Option<&BaseInfo>) -> R
             if header.memory_size != memory.len() {
                 return Err(StasisSnapshotError::new("size-mismatch", "pagediff memory size does not match base memory size"));
             }
-            apply_page_diff(&mut memory, &image, &header, Some(&info.page_hashes))?;
+            page_index = apply_page_diff(&mut memory, &image, &header, Some(&page_index))?;
             last_id = snapshot_id(bytes);
         }
         return Ok(memory);

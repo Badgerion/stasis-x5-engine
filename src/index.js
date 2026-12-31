@@ -1,26 +1,15 @@
+// Stasis X5 Engine WASM package entry. JS host driving our own
+// QuickJS guest.wasm directly; no native binary, no external
+// QuickJS dependency. Legacy Emscripten host remains in
+// src/engine.js for reference and is not part of the package.
 export {
-  createEngine,
-  createBaseImage,
-  baseImageInfo,
-  compactChain,
-  restoreEngine,
-  createPool,
-  StasisPool,
-  setDefaultPool,
-  getDefaultPool,
-  StasisSnapshotError,
-  materializeSnapshot,
-  decodeSnapshot,
-  decodeHeader,
-  hostTableHash,
-  hostTableDescription,
-  HOST_TABLE_VERSION,
-  BASE_VERSION,
-} from './engine.js';
+  createEngine, createBaseImage, baseImageInfo, compactChain,
+  restoreEngine, createPool, StasisPool, setDefaultPool, getDefaultPool,
+  StasisSnapshotError, materializeSnapshot, decodeSnapshot, decodeHeader,
+  hostTableHash, hostTableDescription, HOST_TABLE_VERSION, BASE_VERSION,
+  ENGINE_ABI, NetworkPolicy, moduleResolverHostEntry,
+} from './wasm-engine.js';
 export {
-  FORMAT_VERSION,
-  MAX_CHAIN_DEPTH,
-  PAGE_SIZE,
-  REBASE_DIRTY_FRACTION,
-  REBASE_PAYLOAD_FRACTION,
+  FORMAT_VERSION, MAX_CHAIN_DEPTH, PAGE_SIZE,
+  REBASE_DIRTY_FRACTION, REBASE_PAYLOAD_FRACTION,
 } from './format.js';

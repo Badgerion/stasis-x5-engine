@@ -1,0 +1,518 @@
+// Stasis X5 WASM package host (Node / Vercel serverless).
+//
+// The guest is our own QuickJS build compiled to WebAssembly
+// (assets/guest.wasm, guest/shim.c over vendored QuickJS). This host
+// instantiates it directly with the platform WebAssembly API: no
+// native binary, no external QuickJS package, no browser process.
+// Snapshot format is the shared v2 container (src/format.js), host
+// table version 2, same guest binary and bootstrap as the Rust host,
+// so a memory image belongs to the guest binary, not to whichever
+// host (Rust/wasmtime or JS/V8) froze it.
+import { networkMethods } from './network.js';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import {
+  StasisSnapshotError, encodeSnapshot, decodeSnapshot, decodeHeader,
+  materializeSnapshot, sha256Hex, snapshotId, pageHashIndex, pageIndexHash,
+  encodePageDiff, scanDirtyPages, applyPageDiff, PAGE_SIZE, MAX_CHAIN_DEPTH,
+  REBASE_DIRTY_FRACTION, REBASE_PAYLOAD_FRACTION,
+} from './format.js';
+
+export { StasisSnapshotError, materializeSnapshot, decodeSnapshot, decodeHeader };
+export { NetworkPolicy } from './network.js';
+export const HOST_TABLE_VERSION = 2;
+export const BASE_VERSION = 2;
+export const ENGINE_ABI = 'guest-wasm-quickjs-2';
+const INTERNAL_HOST = ['__stasisNow'];
+const here = dirname(fileURLToPath(import.meta.url));
+
+let cachedWasm = null;
+let cachedBootstrap = null;
+function guestWasmBytes(options = {}) {
+  if (options.wasmBytes) return options.wasmBytes;
+  const path = options.wasmPath || process.env.STASIS_WASM_PATH;
+  if (path) return readFileSync(path);
+  return cachedWasm ||= readFileSync(join(here, '..', 'assets', 'guest.wasm'));
+}
+function bootstrapCode() {
+  if (!cachedBootstrap) {
+    cachedBootstrap = ['guest.js', 'network.js'].flatMap(name =>
+      readFileSync(join(here, '..', 'assets', name), 'utf8').replace(/\r?\n$/, '').split(/\r?\n/))
+      .filter(l => !l.trimStart().startsWith('//')).map(l => l.trimStart()).join('\n');
+  }
+  return cachedBootstrap;
+}
+function guestFingerprint(options = {}) {
+  return sha256Hex(Buffer.from('stasis:guest-image:v2\n' +
+    sha256Hex(guestWasmBytes(options)) + '\n' + sha256Hex(Buffer.from(bootstrapCode()))));
+}
+
+export function hostTableDescription(host) {
+  return { version: HOST_TABLE_VERSION, internal: INTERNAL_HOST, user: Object.keys(host || {}).sort() };
+}
+export function hostTableHash(host) {
+  // Canonical key order matches the Rust host's serde_json map
+  // (alphabetical), so hashes agree across hosts.
+  const d = hostTableDescription(host);
+  const canonical = JSON.stringify({ internal: d.internal, user: d.user, version: d.version });
+  return sha256Hex(Buffer.from(canonical, 'utf8'));
+}
+
+async function makeInstance(slot, options = {}) {
+  let memory = null;
+  let cache = null;
+  const imports = {
+    env: {
+      stasis_now: () => slot.clock(),
+      stasis_host_call: (seq, id, argsPtr, argsLen, outPtr, outCap) => {
+        if (cache && cache[0] === seq && cache[2] === (slot._gen || 0)) {
+          const bytes = cache[1];
+          if (outCap > 0) {
+            const n = Math.min(outCap, bytes.length);
+            new Uint8Array(memory.buffer, outPtr, n).set(bytes.subarray(0, n));
+            return n;
+          }
+          return bytes.length;
+        }
+        const args = JSON.parse(Buffer.from(memory.buffer, argsPtr, argsLen).toString('utf8') || '[]');
+        const names = Object.keys(slot.host || {}).sort();
+        const fn = slot.host[names[id]];
+        let result;
+        try {
+          if (typeof fn !== 'function') throw new Error(`unknown host id ${id}`);
+          const v = fn(...args);
+          result = v === undefined ? { u: 1 } : { v };
+        } catch (e) { result = { e: String((e && e.message) || e) }; }
+        const bytes = Buffer.from(JSON.stringify(result), 'utf8');
+        cache = [seq, bytes, slot._gen || 0];
+        return bytes.length;
+      },
+    },
+    wasi_snapshot_preview1: {
+      fd_write: () => 0, fd_close: () => 0, fd_seek: () => 0, clock_time_get: () => 0,
+      environ_get: () => 0,
+      environ_sizes_get: (count, size) => {
+        const view = new DataView(memory.buffer);
+        view.setUint32(count, 0, true); view.setUint32(size, 0, true); return 0;
+      },
+      poll_oneoff: () => 52,
+      proc_exit: code => { throw new Error(`guest proc_exit(${code})`); },
+    },
+  };
+  const { instance } = await WebAssembly.instantiate(guestWasmBytes(options), imports);
+  memory = instance.exports.memory;
+  const ex = instance.exports;
+  if (ex._initialize) ex._initialize();
+  ex.stasis_init();
+  // Register host functions in deterministic sorted order; guest heap
+  // stores ids, so order is part of the snapshot format.
+  Object.keys(slot.host || {}).sort().forEach((name, id) => {
+    if (typeof slot.host[name] !== 'function') throw new TypeError(`host.${name} is not a function`);
+    const bytes = Buffer.from(name, 'utf8');
+    const ptr = ex.stasis_alloc(bytes.length);
+    new Uint8Array(memory.buffer).set(bytes, ptr);
+    ex.stasis_register_host(id, ptr, bytes.length);
+    ex.stasis_free(ptr);
+  });
+  return { instance, memory, ex, fingerprint: guestFingerprint(options), wasmBytes: guestWasmBytes(options) };
+}
+
+const baseCache = new Map();
+function baseInfoFromBytes(bytes) {
+  const id = snapshotId(bytes);
+  if (baseCache.has(id)) { const v = baseCache.get(id); baseCache.delete(id); baseCache.set(id, v); return v; }
+  const { header, image } = decodeSnapshot(bytes);
+  if (header.kind !== 'base' && header.kind !== 'full') {
+    throw new StasisSnapshotError('bad-kind', `shared base must be a base or full snapshot, got ${header.kind}`);
+  }
+  const memory = Buffer.from(image);
+  const info = { id, bytesLength: Buffer.byteLength(bytes), header, memory, pageHashes: pageHashIndex(memory) };
+  baseCache.set(id, info);
+  while (baseCache.size > 4) baseCache.delete(baseCache.keys().next().value);
+  return info;
+}
+export function baseImageInfo(bytes) {
+  const info = baseInfoFromBytes(bytes);
+  return {
+    id: info.id, bytesLength: info.bytesLength, baseVersion: info.header.baseVersion,
+    hostTableHash: info.header.hostTableHash, memorySize: info.memory.length,
+    pageSize: PAGE_SIZE, totalPages: info.pageHashes.length,
+  };
+}
+
+class Engine {
+  constructor({ inst, slot, base = null, poolRecord = null }) {
+    this._inst = inst; this._slot = slot; this._base = base;
+    this._poolRecord = poolRecord; this._disposed = false; this.lastFreezeStats = null;
+  }
+  get _host() { return this._slot.host; }
+  eval(code) {
+    if (this._disposed) throw new Error('engine disposed');
+    const { ex, memory } = this._inst;
+    const bytes = Buffer.from(String(code), 'utf8');
+    const ptr = ex.stasis_alloc(bytes.length + 1);
+    const heap = new Uint8Array(memory.buffer);
+    heap.set(bytes, ptr); heap[ptr + bytes.length] = 0;
+    const status = ex.stasis_eval(ptr, bytes.length);
+    ex.stasis_free(ptr);
+    const rptr = ex.stasis_result_ptr(); const rlen = ex.stasis_result_len();
+    let envelope = { u: 1 };
+    try { envelope = JSON.parse(Buffer.from(memory.buffer, rptr, rlen).toString('utf8')); } catch { /* keep u */ }
+    if (status !== 0) throw new Error(`guest error: ${envelope.e || 'guest error'}`);
+    return envelope.u ? undefined : envelope.v;
+  }
+  tick() { return this.eval('__stasisRunTimers()'); }
+  registerModules(sources, base) {
+    return this.eval('globalThis.__stasisRegisterModules(' + JSON.stringify(sources) + ',' + JSON.stringify(base ?? null) + ')');
+  }
+  runScripts(entries, documentUrl) {
+    return this.eval('globalThis.__stasisRunScripts(' + JSON.stringify(entries) + ',' + JSON.stringify(documentUrl ?? null) + ')');
+  }
+  memoryImage() { return Buffer.from(this._inst.memory.buffer.slice(0)); }
+  _memoryView() { return Buffer.from(this._inst.memory.buffer); }
+  dirtyPages() {
+    const memory = this._memoryView();
+    if (!this._base) { const t = Math.ceil(memory.length / PAGE_SIZE); return { dirtyCount: t, totalPages: t, against: 'none' }; }
+    if (memory.length !== this._base.memory.length) return { dirtyCount: Math.ceil(memory.length / PAGE_SIZE), totalPages: Math.ceil(memory.length / PAGE_SIZE), against: 'base' };
+    const { dirty, index } = scanDirtyPages(memory, this._base.memory, this._base.pageHashes);
+    return { dirtyCount: dirty.length, totalPages: index.length, against: 'base' };
+  }
+  snapshotFull(options = {}) {
+    const started = performance.now();
+    const memory = this.memoryImage();
+    const kind = options.kind || 'full';
+    const bytes = encodeSnapshot({
+      kind, memory, hostTableVersion: HOST_TABLE_VERSION,
+      hostTableHash: hostTableHash(this._host), engineAbi: ENGINE_ABI, guestImageSha256: this._inst.fingerprint,
+      baseVersion: kind === 'base' ? BASE_VERSION : null,
+      rebasedFrom: options.rebasedFrom || null,
+    });
+    this.lastFreezeStats = { kind, bytes: bytes.length, dirtyPageCount: null, totalPages: Math.ceil(memory.length / PAGE_SIZE), freezeMs: performance.now() - started };
+    return bytes;
+  }
+  snapshot(options = {}) {
+    if (!this._base || options.full) return this.snapshotFull(options);
+    const started = performance.now();
+    const memory = this.memoryImage();
+    if (memory.length !== this._base.memory.length) { const rebasedFrom = this._base.id; this._base = null; return this.snapshotFull({ rebasedFrom }); }
+    const { dirty, index } = scanDirtyPages(memory, this._base.memory, this._base.pageHashes);
+    if (options.rebase !== false && dirty.length / index.length > REBASE_DIRTY_FRACTION) {
+      const rebasedFrom = this._base.id; this._base = null;
+      return this.snapshotFull({ rebasedFrom });
+    }
+    const bytes = encodeSnapshot({
+      kind: 'pagediff', memory, hostTableVersion: HOST_TABLE_VERSION,
+      hostTableHash: hostTableHash(this._host), engineAbi: ENGINE_ABI, guestImageSha256: this._inst.fingerprint,
+      baseId: this._base.id, baseVersion: this._base.header.baseVersion,
+      diffImage: encodePageDiff(memory, this._base.memory, dirty),
+      pageSize: PAGE_SIZE, dirtyPageCount: dirty.length,
+      imagePageHash: pageIndexHash(index),
+    });
+    if (options.rebase !== false && bytes.length > REBASE_PAYLOAD_FRACTION * this._base.bytesLength) {
+      const rebasedFrom = this._base.id; this._base = null;
+      return this.snapshotFull({ rebasedFrom });
+    }
+    this.lastFreezeStats = { kind: 'pagediff', bytes: bytes.length, dirtyPageCount: dirty.length, totalPages: index.length, freezeMs: performance.now() - started };
+    return bytes;
+  }
+  snapshotIncremental(baseBytesOrChain) {
+    const chain = Array.isArray(baseBytesOrChain) ? baseBytesOrChain : [baseBytesOrChain];
+    checkHeaders(chain, this._host, this._inst.fingerprint);
+    const { header: baseHeader, memory: baseMemory } = materializeSnapshot(chain);
+    if (baseHeader.hostTableHash !== hostTableHash(this._host)) {
+      throw new StasisSnapshotError('host-table-mismatch', 'incremental base was taken with a different host table');
+    }
+    const chainDepth = baseHeader.chainDepth + 1;
+    if (chainDepth > MAX_CHAIN_DEPTH) {
+      throw new StasisSnapshotError('chain-too-deep', `incremental chain depth ${chainDepth} exceeds limit ${MAX_CHAIN_DEPTH}`);
+    }
+    const memory = this.memoryImage();
+    if (memory.length !== baseMemory.length) return this.snapshotFull({ rebasedFrom: snapshotId(chain.at(-1)) });
+    const { dirty, index } = scanDirtyPages(memory, baseMemory, pageHashIndex(baseMemory));
+    return encodeSnapshot({
+      kind: 'pagediff', memory, hostTableVersion: HOST_TABLE_VERSION,
+      hostTableHash: hostTableHash(this._host), engineAbi: ENGINE_ABI, guestImageSha256: this._inst.fingerprint,
+      baseId: snapshotId(chain[chain.length - 1]), baseVersion: baseHeader.baseVersion,
+      chainDepth, diffImage: encodePageDiff(memory, baseMemory, dirty),
+      pageSize: PAGE_SIZE, dirtyPageCount: dirty.length, imagePageHash: pageIndexHash(index),
+    });
+  }
+  async restore(bytesOrChain, options = {}) {
+    return restoreEngine(bytesOrChain, { host: this._host, clock: this._slot.clock, wasmBytes: this._inst.wasmBytes, ...options });
+  }
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    if (this._poolRecord) { const r = this._poolRecord; this._poolRecord = null; r.pool._checkin(r.record); }
+    this._inst = null;
+  }
+}
+
+Object.assign(Engine.prototype, networkMethods);
+
+export function moduleResolverHostEntry(resolver) {
+  if (typeof resolver !== "function") throw new TypeError("resolver must be a function");
+  return { __stasisResolveModuleSource(url) {
+    if (typeof url !== "string" || url.length > 8192 || !/^https?:\/\//.test(url) || /[\s\x00-\x1f\x7f\\]/.test(url)) throw new TypeError("invalid module URL");
+    const u = new URL(url); if (u.username || u.password) throw new TypeError("invalid module URL");
+    const source = resolver(url); if (source == null) return null;
+    if (typeof source !== "string" || Buffer.byteLength(source) > 8*1024*1024) throw new TypeError("invalid module source");
+    return source;
+  } };
+}
+
+export async function createEngine({ host = {}, clock = () => Date.now(), base = null, pool, ...options } = {}) {
+  const usePool = pool === undefined ? defaultPool : pool;
+  if (base) return restoreEngine([base], { host, clock, pool: usePool || false, ...options });
+  if (usePool) return usePool._createFresh({ host, clock, options });
+  const slot = { host, clock };
+  const inst = await makeInstance(slot, options);
+  const engine = new Engine({ inst, slot });
+  engine.eval(bootstrapCode());
+  return engine;
+}
+export async function createBaseImage({ host = {}, clock = () => Date.now(), ...options } = {}) {
+  const engine = await createEngine({ host, clock, pool: false, ...options });
+  const bytes = engine.snapshotFull({ kind: 'base' });
+  engine.dispose();
+  baseInfoFromBytes(bytes);
+  return bytes;
+}
+export function compactChain(bytesOrChain, { host = {} } = {}) {
+  const chain = Array.isArray(bytesOrChain) ? bytesOrChain : [bytesOrChain];
+  checkHeaders(chain, host);
+  if (chain.length < 2) return chain[0];
+  const base = baseInfoFromBytes(chain[0]);
+  const { header, memory } = materializeSnapshot(chain);
+  if (header.hostTableHash !== hostTableHash(host)) {
+    throw new StasisSnapshotError('host-table-mismatch', 'chain was taken with a different host table');
+  }
+  const { dirty, index } = scanDirtyPages(memory, base.memory, base.pageHashes);
+  if (dirty.length / index.length > REBASE_DIRTY_FRACTION) {
+    return encodeSnapshot({ kind: 'full', memory, hostTableVersion: HOST_TABLE_VERSION, hostTableHash: hostTableHash(host), engineAbi: ENGINE_ABI, guestImageSha256: header.guestImageSha256, rebasedFrom: base.id });
+  }
+  const bytes = encodeSnapshot({
+    kind: 'pagediff', memory, hostTableVersion: HOST_TABLE_VERSION,
+    hostTableHash: hostTableHash(host), engineAbi: ENGINE_ABI, guestImageSha256: header.guestImageSha256, baseId: base.id,
+    baseVersion: base.header.baseVersion, diffImage: encodePageDiff(memory, base.memory, dirty),
+    pageSize: PAGE_SIZE, dirtyPageCount: dirty.length, imagePageHash: pageIndexHash(index),
+  });
+  if (bytes.length > REBASE_PAYLOAD_FRACTION * base.bytesLength) {
+    return encodeSnapshot({ kind: 'full', memory, hostTableVersion: HOST_TABLE_VERSION, hostTableHash: hostTableHash(host), engineAbi: ENGINE_ABI, guestImageSha256: header.guestImageSha256, rebasedFrom: base.id });
+  }
+  return bytes;
+}
+
+function checkHeaders(chain, host, fingerprint = guestFingerprint()) {
+  if (!chain.length) throw new StasisSnapshotError('empty-chain', 'snapshot chain is empty');
+  for (const bytes of chain) {
+    const h = decodeHeader(bytes);
+    if (h.engineAbi !== ENGINE_ABI) throw new StasisSnapshotError('engine-abi-mismatch', 'snapshot ABI does not match this host');
+    if (h.guestImageSha256 !== fingerprint) throw new StasisSnapshotError('guest-image-mismatch', 'snapshot guest binary or bootstrap does not match this host');
+    if (h.hostTableVersion !== HOST_TABLE_VERSION || h.hostTableHash !== hostTableHash(host))
+      throw new StasisSnapshotError('host-table-mismatch', 'snapshot host table does not match the supplied host functions: restore refused');
+  }
+  return { first: decodeHeader(chain[0]), last: decodeHeader(chain.at(-1)) };
+}
+
+export async function restoreEngine(bytesOrChain, { host = {}, clock = () => Date.now(), base = null, pool, ...options } = {}) {
+  let chain = Array.isArray(bytesOrChain) ? [...bytesOrChain] : [bytesOrChain];
+  if (base && chain.length === 1 && decodeHeader(chain[0]).kind === 'pagediff') {
+    if (decodeHeader(chain[0]).baseId !== snapshotId(base)) {
+      throw new StasisSnapshotError('base-mismatch', 'pagediff baseId does not match the supplied base artifact');
+    }
+    chain = [base, chain[0]];
+  }
+  const { first } = checkHeaders(chain, host, guestFingerprint(options));
+  const engineBase = first.kind === 'base' ? baseInfoFromBytes(chain[0]) : null;
+  let memory;
+  if (engineBase && chain.length === 1) memory = Buffer.from(engineBase.memory);
+  else if (engineBase) {
+    memory = Buffer.from(engineBase.memory);
+    let lastId = engineBase.id;
+    let pageHashes = engineBase.pageHashes;
+    for (const bytes of chain.slice(1)) {
+      const { header, image } = decodeSnapshot(bytes);
+      if (header.kind !== 'pagediff') throw new StasisSnapshotError('bad-chain', 'non-pagediff after base');
+      if (header.chainDepth > MAX_CHAIN_DEPTH) throw new StasisSnapshotError('chain-too-deep', 'snapshot chain too deep');
+      if (header.memorySize !== memory.length) throw new StasisSnapshotError('size-mismatch', 'pagediff memory size differs from base');
+      if (header.baseId !== lastId) throw new StasisSnapshotError('base-mismatch', 'pagediff baseId does not match the supplied base artifact');
+      pageHashes = applyPageDiff(memory, image, header, pageHashes);
+      lastId = snapshotId(bytes);
+    }
+  } else memory = materializeSnapshot(chain).memory;
+
+  const usePool = pool === undefined ? defaultPool : pool;
+  if (usePool) return usePool._restore({ host, clock, memory, base: engineBase, options });
+  const slot = { host, clock };
+  const inst = await makeInstance(slot, options);
+  overwrite(inst, memory, slot);
+  return new Engine({ inst, slot, base: engineBase });
+}
+function overwrite(inst, memory, slot) {
+  // Guest call_seq rewinds with the snapshot; cached host results from
+  // a previous tenant must never answer a same-seq call.
+  if (slot) slot._gen = (slot._gen || 0) + 1;
+  if (inst.memory.buffer.byteLength < memory.length) {
+    const grow = (memory.length - inst.memory.buffer.byteLength) / 65536;
+    if (!Number.isInteger(grow)) throw new StasisSnapshotError('size-mismatch', 'unaligned snapshot memory');
+    inst.memory.grow(grow);
+  }
+  const heap = new Uint8Array(inst.memory.buffer);
+  if (heap.length !== memory.length) {
+    throw new StasisSnapshotError('size-mismatch', `instance memory ${heap.length} does not match snapshot memory ${memory.length}`);
+  }
+  heap.set(memory); // full overwrite before any eval: tenant isolation
+}
+
+// Instance pool: checkout overwrites full linear memory, buckets are
+// segregated by host-table hash so host ids never bind wrong closures.
+let defaultPool = null;
+export function setDefaultPool(pool) { defaultPool = pool || null; }
+export function getDefaultPool() { return defaultPool; }
+const MEMORY_BYTES = 16 * 1024 * 1024;
+function percentile(samples, q) {
+  if (!samples.length) return null;
+  const sorted = [...samples].sort((a, b) => a - b);
+  return +sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))].toFixed(2);
+}
+export class StasisPool {
+  constructor({ size = 4, host = {}, clock = () => Date.now(), base = null,
+    idleTimeoutMs = 0, maxMemoryBytes = null, memoryBytes = MEMORY_BYTES } = {}) {
+    this.size = size; this.host = host; this.clock = clock; this.base = base;
+    this.idleTimeoutMs = idleTimeoutMs; this.memoryBytes = memoryBytes;
+    this.maxMemoryBytes = maxMemoryBytes;
+    this._cap = maxMemoryBytes ? Math.max(0, Math.min(size, Math.floor(maxMemoryBytes / memoryBytes))) : size;
+    this._buckets = new Map(); this._checkedOut = new Set(); this._total = 0; this._disposed = false;
+    this._stats = { hits: 0, misses: 0, fallbacks: 0, checkouts: 0, checkins: 0,
+      created: 0, evicted: 0, disposedInstances: 0, restores: 0, pooledRestores: 0,
+      checkoutSamplesMs: [], restoreSamplesMs: [] };
+  }
+  _key(host, options, size = MEMORY_BYTES) { return hostTableHash(host) + ":" + guestFingerprint(options) + ":" + size; }
+  _idleCount() { return [...this._buckets.values()].reduce((a, b) => a + b.length, 0); }
+  async _checkout(host, clock, options, size) {
+    const started = performance.now();
+    const key = this._key(host, options, size);
+    const bucket = this._buckets.get(key) || [];
+    this._stats.checkouts++;
+    let record;
+    if (bucket.length) {
+      record = bucket.pop(); this._stats.hits++;
+      if (record.timer) clearTimeout(record.timer);
+      if (record.used) this._stats.evicted++; // dirty heap overwritten at restore
+      record.slot.host = host; record.slot.clock = clock;
+    } else {
+      this._stats.misses++;
+      const slot = { host, clock };
+      const inst = await makeInstance(slot, options);
+      this._stats.created++;
+      record = { inst, slot, key, used: false, ephemeral: this._total >= this._cap };
+      if (record.ephemeral) this._stats.fallbacks++; else this._total++;
+    }
+    record.used = true;
+    this._checkedOut.add(record);
+    this._stats.checkoutSamplesMs.push(performance.now() - started);
+    return record;
+  }
+  _checkin(record) {
+    this._stats.checkins++;
+    this._checkedOut.delete(record);
+    if (record.inst.memory.buffer.byteLength !== this.memoryBytes) { if (!record.ephemeral) this._total--; this._stats.disposedInstances++; return; }
+    const bucket = this._buckets.get(record.key) || [];
+    if (this._disposed || record.ephemeral || bucket.length >= this._cap) {
+      if (!record.ephemeral) this._total = Math.max(0, this._total - 1);
+      this._stats.disposedInstances++;
+      return;
+    }
+    if (this.idleTimeoutMs > 0) {
+      record.timer = setTimeout(() => {
+        const b = this._buckets.get(record.key) || [];
+        const i = b.indexOf(record);
+        if (i >= 0) { b.splice(i, 1); this._total--; this._stats.evicted++; this._stats.disposedInstances++; }
+      }, this.idleTimeoutMs);
+      if (record.timer.unref) record.timer.unref();
+    }
+    bucket.push(record); this._buckets.set(record.key, bucket);
+  }
+  async _createFresh({ host, clock, options }) {
+    // Fresh engines never reuse a dirty heap: bootstrap needs pristine.
+    const slot = { host, clock };
+    const inst = await makeInstance(slot, options);
+    this._stats.created++;
+    const record = { inst, slot, key: this._key(host, options, inst.memory.buffer.byteLength), used: true, ephemeral: this._total >= this._cap };
+    if (record.ephemeral) this._stats.fallbacks++; else this._total++;
+    this._checkedOut.add(record);
+    const engine = new Engine({ inst, slot, poolRecord: { pool: this, record } });
+    engine.eval(bootstrapCode());
+    return engine;
+  }
+  async _restore({ host, clock, memory, base, options }) {
+    const started = performance.now();
+    const record = await this._checkout(host, clock, options, memory.length);
+    this._stats.restores++; if (!record.ephemeral) this._stats.pooledRestores++;
+    overwrite(record.inst, memory, record.slot);
+    this._stats.restoreSamplesMs.push(performance.now() - started);
+    return new Engine({ inst: record.inst, slot: record.slot, base, poolRecord: { pool: this, record } });
+  }
+  async warmup(count = this.size, options = {}) {
+    const host = options.host || this.host; const clock = options.clock || this.clock;
+    const n = Math.min(count, this._cap);
+    for (let i = this._idleCount(); i < n; i++) {
+      const slot = { host, clock };
+      const inst = await makeInstance(slot, options);
+      this._stats.created++; this._total++;
+      const key = this._key(host, options, inst.memory.buffer.byteLength);
+      const bucket = this._buckets.get(key) || [];
+      const record = { inst, slot, key, used: false, ephemeral: false };
+      if (this.idleTimeoutMs > 0) {
+        record.timer = setTimeout(() => {
+          const b = this._buckets.get(key) || [];
+          const i = b.indexOf(record);
+          if (i >= 0) { b.splice(i, 1); this._total--; this._stats.evicted++; this._stats.disposedInstances++; }
+        }, this.idleTimeoutMs);
+        if (record.timer.unref) record.timer.unref();
+      }
+      bucket.push(record);
+      this._buckets.set(key, bucket);
+    }
+    return this.stats();
+  }
+  async createEngine(options = {}) {
+    const merged = { host: this.host, clock: this.clock, base: this.base, ...options };
+    if (merged.base) return restoreEngine([merged.base], { ...merged, pool: this });
+    return this._createFresh({ host: merged.host, clock: merged.clock, options: merged });
+  }
+  async fork(options = {}) {
+    if (Buffer.isBuffer(options) || options instanceof Uint8Array) options = { base: options };
+    if (!this.base && !options.base) throw new Error('pool.fork requires a base image');
+    return this.createEngine(options);
+  }
+  async restore(bytesOrChain, options = {}) {
+    return restoreEngine(bytesOrChain, { host: this.host, clock: this.clock, base: this.base, ...options, pool: this });
+  }
+  stats() {
+    const s = this._stats;
+    return {
+      size: this.size, idle: this._idleCount(), checkedOut: this._checkedOut.size,
+      totalInstances: this._total, memoryBytesPerInstance: this.memoryBytes,
+      estimatedMemoryBytes: this._total * this.memoryBytes, maxMemoryBytes: this.maxMemoryBytes,
+      hits: s.hits, misses: s.misses, fallbacks: s.fallbacks, checkouts: s.checkouts,
+      checkins: s.checkins, created: s.created, evicted: s.evicted,
+      disposedInstances: s.disposedInstances, restores: s.restores, pooledRestores: s.pooledRestores,
+      checkoutMs: { median: percentile(s.checkoutSamplesMs, 0.5), p95: percentile(s.checkoutSamplesMs, 0.95), last: s.checkoutSamplesMs.length ? +s.checkoutSamplesMs.at(-1).toFixed(2) : null },
+      restoreMs: { median: percentile(s.restoreSamplesMs, 0.5), p95: percentile(s.restoreSamplesMs, 0.95), last: s.restoreSamplesMs.length ? +s.restoreSamplesMs.at(-1).toFixed(2) : null },
+      buckets: [...this._buckets.entries()].filter(([, idle]) => idle.length).map(([key, idle]) => ({ key, idle: idle.length })),
+    };
+  }
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    if (defaultPool === this) defaultPool = null;
+    for (const bucket of this._buckets.values()) {
+      for (const record of bucket) { if (record.timer) clearTimeout(record.timer); this._total--; this._stats.disposedInstances++; }
+      bucket.length = 0;
+    }
+  }
+}
+export function createPool(options) { return new StasisPool(options); }

@@ -129,6 +129,7 @@ export function dirtyPageIndices(currentIndex, baseIndex) {
 // JS (about 9 ms). Only dirty pages are hashed, to build the resulting
 // image page-hash index. Returns dirty indices plus the full index.
 export function scanDirtyPages(memory, baseMemory, baseIndex, pageSize = PAGE_SIZE) {
+  if (memory.length !== baseMemory.length || baseIndex.length !== Math.ceil(memory.length / pageSize)) throw new StasisSnapshotError('size-mismatch', 'memory size changed; take a full snapshot');
   const index = BigUint64Array.from(baseIndex);
   const dirty = [];
   const pageCount = Math.ceil(memory.length / pageSize);
@@ -222,7 +223,7 @@ export function encodeSnapshot({
   kind, memory, hostTableVersion, hostTableHash,
   baseId = null, baseVersion = null, chainDepth = 0,
   diffImage = null, pageSize = null, dirtyPageCount = null,
-  imagePageHash = null, rebasedFrom = null,
+  imagePageHash = null, rebasedFrom = null, engineAbi = null, guestImageSha256 = null,
 }) {
   const image = (kind === 'incremental' || kind === 'pagediff') ? diffImage : memory;
   const payload = compress(image);
@@ -238,6 +239,8 @@ export function encodeSnapshot({
     dirtyPageCount,
     chainDepth,
     rebasedFrom,
+    engineAbi,
+    guestImageSha256,
     payloadSha256: sha256Hex(payload),
     memorySha256: kind === 'pagediff' ? null : sha256Hex(image),
     imagePageHash,

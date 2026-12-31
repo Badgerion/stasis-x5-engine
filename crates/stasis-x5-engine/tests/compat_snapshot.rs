@@ -66,3 +66,16 @@ fn expanded_pool_instance_is_not_reused_as_default_size() {
     assert_eq!(clean.memory_image().len(), DEFAULT_MEMORY_BYTES);
     assert_eq!(clean.eval("typeof big").unwrap(), json!("undefined"));
 }
+
+#[test]
+fn cached_base_multidelta_chain_uses_current_page_index() {
+    let base = create_base_image(host(), system_clock()).unwrap();
+    let mut tab = fork_engine(&base, host(), system_clock()).unwrap();
+    tab.eval("globalThis.bytes = new Uint8Array(262144); bytes[5000]=17").unwrap();
+    let one = tab.snapshot_opts(false, false);
+    tab.eval("bytes[195000]=93").unwrap();
+    let two = tab.snapshot_incremental(&[&base, &one]).unwrap();
+    drop(tab);
+    let mut restored = restore_engine(&[&base,&one,&two],None,host(),system_clock()).unwrap();
+    assert_eq!(restored.eval("[bytes[5000],bytes[195000]]").unwrap(),json!([17,93]));
+}

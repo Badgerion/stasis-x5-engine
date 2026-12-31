@@ -23,7 +23,7 @@ pub const MAX_CHAIN_DEPTH: u32 = 16;
 pub const PAGE_SIZE: usize = 4096;
 pub const REBASE_DIRTY_FRACTION: f64 = 0.25;
 pub const REBASE_PAYLOAD_FRACTION: f64 = 0.6;
-pub const ENGINE_ABI: &str = "rust-wasmtime-quickjs-2";
+pub const ENGINE_ABI: &str = "guest-wasm-quickjs-2";
 
 #[derive(Debug, Clone)]
 pub struct StasisSnapshotError {
