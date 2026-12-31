@@ -307,7 +307,7 @@ let __stasisSuppressMutations = 0;
 globalThis.__stasisLayoutDirty = false;
 function queueMutation(record) {
   if (__stasisSuppressMutations > 0) return;
-  globalThis.__stasisLayoutDirty = true;
+  __stasisInvalidateLayout();
   for (const observer of __stasisObservers.slice()) {
     for (const entry of observer._targets) {
       const opts = entry.options;
@@ -442,7 +442,7 @@ class StasisNode {
   }
   appendChild(child) { return this.insertBefore(child, null); }
   insertBefore(child, ref) {
-    if (child === this) throw new Error('HierarchyRequestError: cannot insert a node into itself');
+    if (child === this || child.contains(this)) throw new Error('HierarchyRequestError: cannot insert a node into itself or a descendant');
     if (child.nodeType === 11 && !child.host) {
       // DocumentFragment insertion moves its children.
       const moved = child.childNodes.slice();
@@ -564,6 +564,10 @@ StasisNode.ELEMENT_NODE = 1; StasisNode.TEXT_NODE = 3; StasisNode.COMMENT_NODE =
 StasisNode.DOCUMENT_NODE = 9; StasisNode.DOCUMENT_FRAGMENT_NODE = 11;
 class StasisText extends StasisNode {
   constructor(data) { super(3); this.data = String(data); this.nodeName = '#text'; }
+  get data() { return this._data; }
+  set data(v) { const old = this._data; this._data = String(v); if (old !== undefined && old !== this._data) queueMutation({type:"characterData",target:this,oldValue:old,addedNodes:[],removedNodes:[],attributeName:null}); }
+  get textContent() { return this.data; }
+  set textContent(v) { this.data = v == null ? "" : String(v); }
   get length() { return this.data.length; }
   get nodeValue() { return this.data; }
   set nodeValue(v) { this.data = String(v); }
@@ -576,6 +580,10 @@ class StasisText extends StasisNode {
 }
 class StasisComment extends StasisNode {
   constructor(data) { super(8); this.data = String(data); this.nodeName = '#comment'; }
+  get data() { return this._data; }
+  set data(v) { const old = this._data; this._data = String(v); if (old !== undefined && old !== this._data) queueMutation({type:"characterData",target:this,oldValue:old,addedNodes:[],removedNodes:[],attributeName:null}); }
+  get textContent() { return this.data; }
+  set textContent(v) { this.data = v == null ? "" : String(v); }
   get length() { return this.data.length; }
 }
 class StasisDocumentFragment extends StasisNode {
@@ -661,8 +669,9 @@ class StasisStyleDeclaration {
   _sync() {
     if (!this._el) return;
     const text = this.cssText;
+    const old = this._el._attrs.style || null;
     if (text) this._el._attrs.style = text; else delete this._el._attrs.style;
-    globalThis.__stasisLayoutDirty = true;
+    queueMutation({ type: "attributes", target: this._el, attributeName: "style", oldValue: old, addedNodes: [], removedNodes: [] });
   }
   setProperty(name, value) {
     name = String(name).trim().toLowerCase();
@@ -809,6 +818,7 @@ class StasisElement extends StasisNode {
     if (!(name in this._attrs)) return;
     const old = this._attrs[name];
     delete this._attrs[name];
+    if (name === "style") this._styleDecl._props = {};
     if (name === 'checked' && '_checked' in this && !this._checkedDirty) this._checked = false;
     if (name === 'selected' && '_selected' in this) this._selected = false;
     queueMutation({ type: 'attributes', target: this, attributeName: name, oldValue: old, addedNodes: [], removedNodes: [], previousSibling: null, nextSibling: null });
@@ -874,6 +884,7 @@ class StasisElement extends StasisNode {
     root.mode = mode;
     root.ownerDocument = this.ownerDocument;
     this._shadowRoot = root;
+    if (!__stasisSuppressMutations) __stasisInvalidateLayout();
     return root;
   }
   get shadowRoot() {
@@ -919,34 +930,41 @@ class StasisElement extends StasisNode {
   }
   get innerText() { return this.textContent; }
   set innerText(value) { this.textContent = value; }
-  // Geometry comes from the native host layout transferred with the
-  // tree (this._geometry). Mutations set __stasisLayoutDirty; call
-  // __stasisRelayout() (host function registered) or the host-side
-  // Engine::relayout to recompute geometry in place, preserving node
-  // identity, listeners, and closures. No geometry means zero.
+  // A dirty connected DOM is synchronously laid out by the native host
+  // on the first geometry query; subsequent clean reads reuse the boxes.
   getBoundingClientRect() {
-    const g = this._geometry;
+    __stasisEnsureLayout();
+    const g = this.isConnected ? this._geometry : null;
     if (!g) return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0,
       toJSON() { return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; } };
-    const rw = g.rectWidth || g.width;
-    const rh = g.rectHeight || g.height;
-    const rect = { x: g.x, y: g.y, top: g.y, left: g.x,
-      right: g.x + rw, bottom: g.y + rh, width: rw, height: rh };
+    const rw = g.rectWidth !== undefined ? g.rectWidth : ((g.transform||g.transform3d)?0:g.width);
+    const rh = g.rectHeight !== undefined ? g.rectHeight : ((g.transform||g.transform3d)?0:g.height);
+    let x=g.x, y=g.y, fixed=false;
+    for (let n=this; n;) {
+      if (n._computedStyle && n._computedStyle.position === "fixed") fixed=true;
+      n = n.parentNode || n.host;
+      if (n && n.nodeType===1 && n._geometry) {x-=Math.min(n._scrollLeft||0,Math.max(0,n._geometry.scrollWidth-n._geometry.clientWidth));y-=Math.min(n._scrollTop||0,Math.max(0,n._geometry.scrollHeight-n._geometry.clientHeight));}
+    }
+    if (!fixed) {x-=globalThis.scrollX||0;y-=globalThis.scrollY||0;}
+    const rect = { x, y, top:y, left:x, right:x+rw,bottom:y+rh,width:rw,height:rh };
     rect.toJSON = function () { return { x: rect.x, y: rect.y, top: rect.top, left: rect.left,
       right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height }; };
     return rect;
   }
   getClientRects() {
-    const g = this._geometry;
+    __stasisEnsureLayout();
+    const g = this.isConnected ? this._geometry : null;
     return g && (g.width > 0 || g.height > 0) ? [this.getBoundingClientRect()] : [];
   }
-  get offsetWidth() { return this._geometry ? Math.round(this._geometry.width) : 0; }
-  get offsetHeight() { return this._geometry ? Math.round(this._geometry.height) : 0; }
-  get clientWidth() { return this._geometry ? Math.round(this._geometry.clientWidth) : 0; }
-  get clientHeight() { return this._geometry ? Math.round(this._geometry.clientHeight) : 0; }
-  get scrollWidth() { return this._geometry ? Math.round(this._geometry.scrollWidth) : 0; }
-  get scrollHeight() { return this._geometry ? Math.round(this._geometry.scrollHeight) : 0; }
+  get offsetWidth() { __stasisEnsureLayout(); return this.isConnected && this._geometry ? Math.round(this._geometry.width) : 0; }
+  get offsetHeight() { __stasisEnsureLayout(); return this.isConnected && this._geometry ? Math.round(this._geometry.height) : 0; }
+  get clientWidth() { __stasisEnsureLayout(); return this.isConnected && this._geometry ? Math.round(this._geometry.clientWidth) : 0; }
+  get clientHeight() { __stasisEnsureLayout(); return this.isConnected && this._geometry ? Math.round(this._geometry.clientHeight) : 0; }
+  get scrollWidth() { __stasisEnsureLayout(); return this.isConnected && this._geometry ? Math.round(this._geometry.scrollWidth) : 0; }
+  get scrollHeight() { __stasisEnsureLayout(); return this.isConnected && this._geometry ? Math.round(this._geometry.scrollHeight) : 0; }
   get offsetParent() {
+    __stasisEnsureLayout();
+    if (!this.isConnected || !this._geometry) return null;
     let node = this.parentNode;
     while (node && node.nodeType === 1) {
       const pos = node._computedStyle && node._computedStyle.position;
@@ -957,16 +975,23 @@ class StasisElement extends StasisNode {
     return null;
   }
   get offsetLeft() {
-    if (!this._geometry) return 0;
+    __stasisEnsureLayout();
+    if (!this.isConnected || !this._geometry) return 0;
     const parent = this.offsetParent;
     return Math.round(this._geometry.x - (parent && parent._geometry ? parent._geometry.x : 0));
   }
   get offsetTop() {
-    if (!this._geometry) return 0;
+    __stasisEnsureLayout();
+    if (!this.isConnected || !this._geometry) return 0;
     const parent = this.offsetParent;
     return Math.round(this._geometry.y - (parent && parent._geometry ? parent._geometry.y : 0));
   }
-  scrollIntoView() {}
+  get scrollTop() { __stasisEnsureLayout(); return Math.min(this._scrollTop||0,Math.max(0,this.scrollHeight-this.clientHeight)); }
+  set scrollTop(v) { __stasisEnsureLayout(); this._scrollTop=Math.max(0,Math.min(Number(v)||0,this.scrollHeight-this.clientHeight)); __stasisScheduleLayoutObservers(); }
+  get scrollLeft() { __stasisEnsureLayout(); return Math.min(this._scrollLeft||0,Math.max(0,this.scrollWidth-this.clientWidth)); }
+  set scrollLeft(v) { __stasisEnsureLayout();this._scrollLeft=Math.max(0,Math.min(Number(v)||0,this.scrollWidth-this.clientWidth)); __stasisScheduleLayoutObservers(); }
+  scrollTo(x,y) { if (typeof x==="object") {y=x.top;x=x.left;} if(x!==undefined)this.scrollLeft=x;if(y!==undefined)this.scrollTop=y; }
+  scrollIntoView() { const r=this.getBoundingClientRect(); globalThis.scrollTo(globalThis.scrollX||0,r.top+(globalThis.scrollY||0)); }
 }
 class StasisHTMLElement extends StasisElement {
   constructor() { super('div'); }
@@ -1765,7 +1790,24 @@ function specificityOf(selector) {
   }
   return ids * 10000 + classes * 100 + tags;
 }
+// Native CSS initial values shared by all documents, stored in the base
+// runtime image. Keep this table aligned with native/css.rs initial_value.
+globalThis.__stasisStyleInitials={"align-content":"normal","align-items":"normal","align-self":"normal","animation-name":"none","aspect-ratio":"auto","backface-visibility":"visible","background-color":"rgba(0, 0, 0, 0)","background-image":"none","background-position":"0% 0%","background-repeat":"repeat","background-size":"auto","border-bottom-color":"currentcolor","border-bottom-style":"none","border-bottom-width":"medium","border-collapse":"separate","border-left-color":"currentcolor","border-left-style":"none","border-left-width":"medium","border-radius":"0px","border-right-color":"currentcolor","border-right-style":"none","border-right-width":"medium","border-top-color":"currentcolor","border-top-style":"none","border-top-width":"medium","bottom":"auto","box-shadow":"none","box-sizing":"content-box","break-after":"auto","break-before":"auto","break-inside":"auto","clear":"none","color":"rgb(0, 0, 0)","column-count":"auto","column-fill":"balance","column-gap":"normal","column-rule-color":"currentcolor","column-rule-style":"none","column-rule-width":"medium","column-span":"none","column-width":"auto","content":"normal","cursor":"auto","direction":"ltr","display":"block","flex-basis":"auto","flex-direction":"row","flex-grow":"0","flex-shrink":"1","flex-wrap":"nowrap","float":"none","font-family":"serif","font-feature-settings":"normal","font-kerning":"auto","font-size":"16px","font-style":"normal","font-variant":"normal","font-variant-ligatures":"normal","font-weight":"400","gap":"normal","grid-area":"auto","grid-column":"auto","grid-column-end":"auto","grid-column-start":"auto","grid-row":"auto","grid-row-end":"auto","grid-row-start":"auto","grid-template-areas":"none","grid-template-columns":"none","grid-template-rows":"none","height":"auto","inset":"auto","justify-content":"normal","justify-self":"auto","left":"auto","letter-spacing":"normal","line-height":"normal","list-style-type":"disc","margin":"0px","margin-bottom":"0px","margin-left":"0px","margin-right":"0px","margin-top":"0px","max-height":"none","max-width":"none","min-height":"auto","min-width":"auto","object-fit":"fill","opacity":"1","order":"0","outline-color":"currentcolor","outline-style":"none","outline-width":"medium","overflow":"visible","overflow-x":"visible","overflow-y":"visible","padding":"0px","padding-bottom":"0px","padding-left":"0px","padding-right":"0px","padding-top":"0px","perspective":"none","perspective-origin":"50% 50%","pointer-events":"auto","position":"static","right":"auto","row-gap":"normal","table-layout":"auto","text-align":"start","text-decoration-line":"none","text-orientation":"mixed","text-shadow":"none","text-transform":"none","top":"auto","transform":"none","transform-origin":"50% 50%","transform-style":"flat","transition-property":"all","unicode-bidi":"normal","user-select":"auto","vertical-align":"baseline","visibility":"visible","white-space":"normal","width":"auto","word-spacing":"normal","writing-mode":"horizontal-tb","z-index":"auto"};
 function getComputedStyleImpl(el) {
+  __stasisEnsureLayout();
+  if (el.isConnected && el._computedStyle) {
+    const decl = new StasisStyleDeclaration(null);
+    decl._props = Object.assign({}, globalThis.__stasisStyleInitials,el._computedStyle);
+    // CSSOM resolved dimensions use the native used box rather than raw
+    // percentage/vw/auto strings for rendered non-inline boxes.
+    const g=el._geometry;
+    if (g && !["inline","none","contents"].includes(decl._props.display)) {
+      const borderBox=decl._props["box-sizing"]==="border-box";
+      decl._props.width=(borderBox?g.width:g.contentWidth)+"px";
+      decl._props.height=(borderBox?g.height:g.contentHeight)+"px";
+    }
+    return makeStyleProxy(decl);
+  }
   const props = {
     display: BLOCK_TAGS[el.tagName] ? 'block' : (el.tagName === 'LI' ? 'list-item' : 'inline'),
     visibility: 'visible', opacity: '1', position: 'static', color: 'rgb(0, 0, 0)',
@@ -2288,6 +2330,9 @@ globalThis.__stasisLoadTransfer = function (tree) {
     doc.body = doc.documentElement.children.find(el => el.tagName === 'BODY' || el.tagName === 'FRAMESET') || null;
   }
   doc.activeElement = doc.body;
+  doc._quirks = tree.quirks;
+  doc._nativeLayoutInitialized = true;
+  doc._stylesheetSources = tree.stylesheet_sources || {};
   doc.compatMode = tree.quirks === 'quirks' ? 'BackCompat' : 'CSS1Compat';
   if (tree.viewport) {
     doc._viewport = tree.viewport;
@@ -2295,8 +2340,10 @@ globalThis.__stasisLoadTransfer = function (tree) {
     globalThis.innerHeight = tree.viewport.height;
     globalThis.devicePixelRatio = 1;
   }
-  if (tree.documentHeight !== undefined) doc._documentHeight = tree.documentHeight;
+  if (tree.document_height !== undefined || tree.documentHeight !== undefined) doc._documentHeight = tree.document_height === undefined ? tree.documentHeight : tree.document_height;
   globalThis.__stasisLayoutDirty = false;
+  globalThis.scrollX=globalThis.scrollY=globalThis.pageXOffset=globalThis.pageYOffset=0;
+  __stasisScheduleLayoutObservers();
   return top;
 };
 
@@ -2530,23 +2577,34 @@ globalThis.__stasisRunScripts = function (entries, documentUrl) {
 };
 
 // ---- Guest mutation relayout ----
-// Serialize the live document for host re-parse/re-layout. Form values
-// are reflected into attributes first so they survive the round trip.
+var __stasisLayoutBusy = false;
+function __stasisInvalidateLayout() {
+  globalThis.__stasisLayoutDirty = true;
+  __stasisScheduleLayoutObservers();
+}
+function __stasisEnsureLayout() {
+  if (!globalThis.__stasisLayoutDirty || __stasisLayoutBusy) return;
+  if (typeof globalThis.__stasisRelayoutHost === "function" || typeof globalThis.__stasisNativeLayout === "function")
+    globalThis.__stasisRelayout();
+  else if (document._nativeLayoutInitialized) throw new Error("Native layout provider required for dirty layout");
+}
 globalThis.__stasisSerializeForRelayout = function () {
   const doc = globalThis.document;
-  __stasisSuppressMutations++;
-  try {
-    for (const el of descendants(doc, [])) {
-      if (el.tagName === 'INPUT' && el.value !== undefined) el._attrs.value = String(el.value);
-      if (el.tagName === 'TEXTAREA' && el.value !== undefined && el.textContent !== String(el.value)) {
-        el.textContent = String(el.value);
-      }
+  function build(n) {
+    if (n.nodeType === 3 || n.nodeType === 8) return {kind:n.nodeType===3?"text":"comment",text:n.data};
+    if (n.nodeType === 10) return {kind:"doctype",name:n.name||n.nodeName};
+    const result = {kind:"element",name:n.localName,namespace:n.namespaceURI||null,
+      attributes:Object.keys(n._attrs).map(k=>[k,n._attrs[k]]),children:n.childNodes.map(build)};
+    if (n.content) result.template={children:n.content.childNodes.map(build)};
+    if (n._shadowRoot) {
+      result.shadow={children:n._shadowRoot.childNodes.map(build)};
+      result.shadowMode=n._shadowRoot.mode;
     }
-  } finally { __stasisSuppressMutations--; }
-  const html = '<!DOCTYPE html>' + (doc.documentElement
-    ? serializeNode(doc.documentElement, true) : '');
-  return { html: html, viewport: doc._viewport || { width: globalThis.innerWidth || 1024, height: globalThis.innerHeight || 768 },
-    dirty: !!globalThis.__stasisLayoutDirty };
+    return result;
+  }
+  return {tree:{quirks:doc._quirks||(doc.compatMode==="BackCompat"?"quirks":"no-quirks"),children:doc.childNodes.map(build)},
+    viewport:doc._viewport||{width:globalThis.innerWidth||1024,height:globalThis.innerHeight||768},
+    stylesheets:doc._stylesheetSources||{},nativeTransferred:!!doc._nativeLayoutInitialized,dirty:!!globalThis.__stasisLayoutDirty};
 };
 // Apply a fresh transfer tree's geometry/computed styles onto the
 // existing guest nodes, matched by element-child path and tag name.
@@ -2566,9 +2624,10 @@ globalThis.__stasisApplyGeometry = function (tree) {
         mismatches++;
         continue;
       }
-      if (t.geometry) { g._geometry = t.geometry; applied++; }
-      if (t.computed) g._computedStyle = t.computed;
-      if (t.columnRules) g._columnRules = t.columnRules;
+      g._geometry = t.geometry || null;
+      if (t.geometry) applied++;
+      g._computedStyle = t.computed || null;
+      g._columnRules = t.columnRules || [];
       applyChildren(t.children, g);
       if (t.template && g.content) applyChildren(t.template.children, g.content);
       if (t.shadow && g._shadowRoot) applyChildren(t.shadow.children, g._shadowRoot);
@@ -2580,23 +2639,156 @@ globalThis.__stasisApplyGeometry = function (tree) {
     globalThis.innerWidth = tree.viewport.width;
     globalThis.innerHeight = tree.viewport.height;
   }
-  if (tree.documentHeight !== undefined) doc._documentHeight = tree.documentHeight;
-  globalThis.__stasisLayoutDirty = false;
-  return { applied: applied, mismatches: mismatches, dirty: false };
+  if (tree.document_height !== undefined || tree.documentHeight !== undefined) doc._documentHeight = tree.document_height === undefined ? tree.documentHeight : tree.document_height;
+  doc._stylesheetSources = tree.stylesheet_sources || {};
+  doc._nativeLayoutInitialized = true;
+  globalThis.__stasisLayoutDirty = mismatches !== 0;
+  if (!__stasisLayoutObserverDelivering) __stasisScheduleLayoutObservers();
+  return { applied, mismatches, dirty: globalThis.__stasisLayoutDirty };
 };
 // One-call relayout when the host registered __stasisRelayoutHost
 // (see relayout_host_entry in the Rust host). Without it, returns the
 // serialized document for host-driven relayout instead of guessing.
 globalThis.__stasisRelayout = function (options) {
   const payload = globalThis.__stasisSerializeForRelayout();
-  if (typeof globalThis.__stasisRelayoutHost === 'function') {
-    const extras = {};
-    if (options && options.stylesheets) extras.stylesheets = options.stylesheets;
-    const tree = globalThis.__stasisRelayoutHost(payload.html, payload.viewport, extras);
+  const host = globalThis.__stasisRelayoutHost || globalThis.__stasisNativeLayout;
+  if (typeof host !== "function") return {dirty:payload.dirty,tree:payload.tree,viewport:payload.viewport,needsHost:true};
+  const extras = {stylesheets:Object.assign({}, payload.stylesheets, options && options.stylesheets),nativeTransferred:payload.nativeTransferred};
+  __stasisLayoutBusy = true;
+  try {
+    const tree = host(payload.tree, payload.viewport, extras);
+    if (!tree) {
+      if (payload.nativeTransferred) throw new Error("Native layout provider required for dirty layout");
+      return {dirty:payload.dirty,tree:payload.tree,viewport:payload.viewport,needsHost:true};
+    }
     return globalThis.__stasisApplyGeometry(tree);
-  }
-  return { dirty: payload.dirty, html: payload.html, viewport: payload.viewport, needsHost: true };
+  } finally { __stasisLayoutBusy = false; }
 };
+
+// Layout observation: geometry originates from the native layout engine.
+// Delivery is a coalesced guest checkpoint, not a paint/compositor phase.
+var __stasisLayoutObservers = [];
+var __stasisLayoutObserverScheduled = false;
+var __stasisLayoutObserverDelivering = false;
+function __stasisScheduleLayoutObservers() {
+  if (!__stasisLayoutObservers || !__stasisLayoutObservers.length || __stasisLayoutObserverScheduled) return;
+  __stasisLayoutObserverScheduled = true;
+  const run = () => {
+    __stasisLayoutObserverScheduled = false;
+    __stasisLayoutObserverDelivering = true;
+    try {
+      __stasisEnsureLayout();
+      for (const ob of __stasisLayoutObservers.slice()) {
+        ob._sample();
+        const records=ob.takeRecords();
+        if (records.length) {
+          try {ob._callback(records,ob);} catch(error) {console.error(error);}
+        }
+      }
+    } finally {__stasisLayoutObserverDelivering=false;}
+  };
+  if (__stasisLayoutObserverDelivering) setTimeout(run,16); else queueMicrotask(run);
+}
+function __stasisObserverRect(x,y,w,h) { return {x,y,left:x,top:y,right:x+w,bottom:y+h,width:w,height:h}; }
+class StasisResizeObserver {
+  constructor(callback) {
+    if (typeof callback!=="function") throw new TypeError("ResizeObserver callback must be a function");
+    this._callback=callback; this._targets=new Map();this._queue=[];
+  }
+  observe(target, options) {
+    if (!target||target.nodeType!==1) throw new TypeError("ResizeObserver target must be an Element");
+    const box=options&&options.box||"content-box";
+    if (!["content-box","border-box","device-pixel-content-box"].includes(box)) throw new TypeError("invalid resize box");
+    this._targets.set(target,{box,last:null});
+    if (!__stasisLayoutObservers.includes(this)) __stasisLayoutObservers.push(this);
+    __stasisScheduleLayoutObservers();
+  }
+  unobserve(target) {this._targets.delete(target);if(!this._targets.size)this.disconnect();}
+  disconnect() {this._targets.clear();this._queue=[];__stasisLayoutObservers=__stasisLayoutObservers.filter(o=>o!==this);}
+  takeRecords(){const q=this._queue;this._queue=[];return q;}
+  _sample(){
+    for (const [target,state] of this._targets) {
+      const g=target.isConnected&&target._geometry;
+      const cw=g?g.contentWidth:0,ch=g?g.contentHeight:0,bw=g?g.width:0,bh=g?g.height:0;
+      const writing=target._computedStyle&&target._computedStyle["writing-mode"]||"horizontal-tb";
+      const size=(w,h)=>({inlineSize:writing.startsWith("horizontal")?w:h,blockSize:writing.startsWith("horizontal")?h:w});
+      const selected=state.box==="border-box"?[bw,bh]:[cw,ch];
+      if (state.last && state.last[0]===selected[0] && state.last[1]===selected[1]) continue;
+      state.last=selected;
+      this._queue.push({target,contentRect:__stasisObserverRect(0,0,cw,ch),contentBoxSize:[size(cw,ch)],borderBoxSize:[size(bw,bh)],devicePixelContentBoxSize:[size(cw,ch)]});
+    }
+  }
+}
+function __stasisIntersect(a,b) {
+  const x=Math.max(a.left,b.left),y=Math.max(a.top,b.top),r=Math.min(a.right,b.right),d=Math.min(a.bottom,b.bottom);
+  return {touch:r>=x&&d>=y,rect:__stasisObserverRect(x,y,Math.max(0,r-x),Math.max(0,d-y))};
+}
+function __stasisParseMargin(value) {
+  const parts=String(value||"0px").trim().split(/\s+/);
+  if(!parts.length||parts.length>4||!parts.every(p=>/^-?(?:\d+\.?\d*|\.\d+)(?:px|%)$/.test(p)))throw new SyntaxError("invalid rootMargin");
+  return [parts[0],parts[1]||parts[0],parts[2]||parts[0],parts[3]||parts[1]||parts[0]];
+}
+class StasisIntersectionObserver {
+  constructor(callback,options) {
+    if(typeof callback!=="function")throw new TypeError("IntersectionObserver callback must be a function");
+    options=options||{};
+    this._callback=callback;this._targets=new Map();this._queue=[];
+    this.root=options.root||null;
+    if(this.root&&this.root.nodeType!==1&&this.root.nodeType!==9)throw new TypeError("invalid IntersectionObserver root");
+    this._margin=__stasisParseMargin(options.rootMargin);this.rootMargin=this._margin.join(" ");
+    const t=options.threshold===undefined?[0]:(Array.isArray(options.threshold)?options.threshold:[options.threshold]);
+    this.thresholds=[...new Set(t.map(Number))].sort((a,b)=>a-b);
+    if(this.thresholds.some(n=>!Number.isFinite(n)||n<0||n>1))throw new RangeError("invalid threshold");
+    if(!this.thresholds.length)this.thresholds=[0];
+  }
+  observe(target){if(!target||target.nodeType!==1)throw new TypeError("IntersectionObserver target must be an Element");if(!this._targets.has(target))this._targets.set(target,null);if(!__stasisLayoutObservers.includes(this))__stasisLayoutObservers.push(this);__stasisScheduleLayoutObservers();}
+  unobserve(target){this._targets.delete(target);if(!this._targets.size)this.disconnect();}
+  disconnect(){this._targets.clear();this._queue=[];__stasisLayoutObservers=__stasisLayoutObservers.filter(o=>o!==this);}
+  takeRecords(){const q=this._queue;this._queue=[];return q;}
+  _sample(){
+    const root=this.root&&this.root.nodeType===1?this.root.getBoundingClientRect():__stasisObserverRect(0,0,globalThis.innerWidth||0,globalThis.innerHeight||0);
+    const m=this._margin.map(p=>parseFloat(p)*(p.endsWith("%")?root.width/100:1));
+    const bounds=__stasisObserverRect(root.x-m[3],root.y-m[0],root.width+m[1]+m[3],root.height+m[0]+m[2]);
+    for(const [target,last] of this._targets){
+      const rect=target.getBoundingClientRect();
+      let hit=__stasisIntersect(rect,bounds);
+      let connected=!!(target.isConnected&&target._geometry&&(!this.root||this.root.contains(target)));
+      for(let n=target.parentNode;connected&&n&&n!==this.root;n=n.parentNode||n.host){
+        if(n.nodeType===1&&n._geometry){
+          const style=n._computedStyle||{};
+          if(["hidden","scroll","auto","clip"].includes(style.overflow)||["hidden","scroll","auto","clip"].includes(style["overflow-x"])||["hidden","scroll","auto","clip"].includes(style["overflow-y"])){
+            const clipped=__stasisIntersect(hit.rect,n.getBoundingClientRect());hit={touch:hit.touch&&clipped.touch,rect:clipped.rect};
+          }
+        }
+      }
+      const isIntersecting=connected&&hit.touch;
+      const area=rect.width*rect.height;
+      const ratio=isIntersecting?(area?Math.max(0,Math.min(1,hit.rect.width*hit.rect.height/area)):1):0;
+      const threshold=this.thresholds.filter(n=>n<=ratio).length;
+      if(last&&last.threshold===threshold&&last.isIntersecting===isIntersecting)continue;
+      this._targets.set(target,{threshold,isIntersecting});
+      this._queue.push({time:__stasisNow(),target,rootBounds:bounds,boundingClientRect:rect,intersectionRect:isIntersecting?hit.rect:__stasisObserverRect(0,0,0,0),isIntersecting,intersectionRatio:ratio});
+    }
+  }
+}
+globalThis.ResizeObserver=StasisResizeObserver;
+globalThis.IntersectionObserver=StasisIntersectionObserver;
+globalThis.scrollX=globalThis.scrollY=globalThis.pageXOffset=globalThis.pageYOffset=0;
+globalThis.scrollTo=function(x,y){
+  __stasisEnsureLayout();
+  if(typeof x==="object"){y=x.top;x=x.left;}
+  const doc=globalThis.document;
+  if(x!==undefined)globalThis.scrollX=globalThis.pageXOffset=Math.max(0,Math.min(Number(x)||0,(doc.documentElement?doc.documentElement.scrollWidth:0)-(globalThis.innerWidth||0)));
+  if(y!==undefined)globalThis.scrollY=globalThis.pageYOffset=Math.max(0,Math.min(Number(y)||0,(doc._documentHeight||0)-(globalThis.innerHeight||0)));
+  __stasisScheduleLayoutObservers();
+};
+globalThis.__stasisSetViewport=function(width,height){
+  width=Number(width);height=Number(height);
+  if(!Number.isFinite(width)||!Number.isFinite(height)||width<0||height<0||width>100000||height>100000)throw new RangeError("invalid viewport");
+  document._viewport={width,height};globalThis.innerWidth=width;globalThis.innerHeight=height;
+  __stasisInvalidateLayout();
+};
+globalThis.scrollBy=function(x,y){if(typeof x==="object"){y=x.top;x=x.left;}globalThis.scrollTo((globalThis.scrollX||0)+(Number(x)||0),(globalThis.scrollY||0)+(Number(y)||0));};
 
 globalThis.__stasisDomVersion = '1';
 'stasis-guest-ready';

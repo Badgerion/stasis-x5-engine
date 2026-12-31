@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/stasis-x5-engine"]
+members = ["crates/stasis-x5-engine", "crates/stasis-layout-wasm"]
 resolver = "2"
 
 [profile.release]
