@@ -380,7 +380,9 @@ fn collect_script_nodes<'a>(nodes: &'a [TransferNode], out: &mut Vec<&'a Transfe
             out.push(node);
         }
         // Template contents are inert: scripts inside do not execute.
-        collect_script_nodes(&node.children, out);
+        if node.name.as_deref() != Some("template") {
+            collect_script_nodes(&node.children, out);
+        }
     }
 }
 
@@ -417,6 +419,13 @@ pub fn collect_scripts(
                     | "application/ecmascript" | "module"
             );
         let src = attr("src").filter(|s| !s.trim().is_empty());
+        if !is_module && is_js && has("nomodule") {
+            classic.push(ScriptEntry {
+                index, kind: "skipped", src, code: None,
+                reason: Some("nomodule-in-module-capable-runtime"),
+            });
+            continue;
+        }
         if !is_js {
             classic.push(ScriptEntry {
                 index, kind: "skipped", src, code: None,
@@ -427,6 +436,9 @@ pub fn collect_scripts(
         let code = match &src {
             Some(src) => match resolver.as_deref_mut().and_then(|resolve| resolve(src)) {
                 Some(code) => Some(code),
+                // A module may be supplied lazily by the durable guest source
+                // registry or explicitly registered module-resolver host entry.
+                None if is_module => None,
                 None => {
                     classic.push(ScriptEntry {
                         index, kind: "skipped", src: Some(src.clone()), code: None,
@@ -479,6 +491,56 @@ pub fn run_scripts_js(tree: &TransferTree, resolver: Option<&mut ScriptResolver>
 /// order. This is the one-call host entry for a parsed page.
 pub fn load_and_run_js(tree: &TransferTree, resolver: Option<&mut ScriptResolver>) -> String {
     format!("{}; {}", load_transfer_js(tree), run_scripts_js(tree, resolver))
+}
+
+/// URL-aware entry point for a real document. The host supplies the actual
+/// document URL after navigation, so inline module metadata, import-map
+/// targets, and relative specifiers resolve against the right resource.
+pub fn run_scripts_js_with_url(
+    tree: &TransferTree,
+    resolver: Option<&mut ScriptResolver>,
+    document_url: &str,
+) -> String {
+    let entries = collect_scripts(tree, resolver);
+    let payload = serde_json::to_string(&entries).expect("script entries serialize");
+    let url = serde_json::to_string(document_url).expect("URL serializes");
+    format!("globalThis.__stasisRunScripts({payload}, {url})")
+}
+
+pub fn load_and_run_js_with_url(
+    tree: &TransferTree,
+    resolver: Option<&mut ScriptResolver>,
+    document_url: &str,
+) -> String {
+    format!("{}; {}", load_transfer_js(tree), run_scripts_js_with_url(tree, resolver, document_url))
+}
+
+/// Explicitly registered host resolver for module sources. It receives a
+/// normalized absolute URL and may return JavaScript text or refuse. It
+/// does not fetch by default. Register the same entry name/table when
+/// restoring a snapshot; the guest caches successfully loaded sources.
+pub type SharedModuleResolver = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+pub fn module_resolver_host_entry(resolver: SharedModuleResolver) -> (String, crate::engine::HostFn) {
+    let entry: crate::engine::HostFn = std::sync::Arc::new(move |args: &[Value]| {
+        let url = args.first().and_then(Value::as_str).ok_or("module URL required")?;
+        // The resolver is an explicit host policy boundary. Reject malformed
+        // inputs even if guest JS calls the host entry outside normal imports.
+        // The host callback still owns DNS/egress/origin authorization.
+        let authority = url.strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            .filter(|a| !a.is_empty() && !a.contains('@'));
+        if url.len() > 8192 || authority.is_none() || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+            return Err("invalid or unsupported external module URL".to_string());
+        }
+        match resolver(url) {
+            Some(source) if source.len() <= 8 * 1024 * 1024 => Ok(Value::String(source)),
+            Some(_) => Err("module source exceeds 8 MiB".into()),
+            None => Ok(Value::Null),
+        }
+    });
+    ("__stasisResolveModuleSource".to_string(), entry)
 }
 
 /// Guest code applying a transfer tree's geometry onto existing guest

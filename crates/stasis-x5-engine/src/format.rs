@@ -23,7 +23,7 @@ pub const MAX_CHAIN_DEPTH: u32 = 16;
 pub const PAGE_SIZE: usize = 4096;
 pub const REBASE_DIRTY_FRACTION: f64 = 0.25;
 pub const REBASE_PAYLOAD_FRACTION: f64 = 0.6;
-pub const ENGINE_ABI: &str = "rust-wasmtime-quickjs-1";
+pub const ENGINE_ABI: &str = "rust-wasmtime-quickjs-2";
 
 #[derive(Debug, Clone)]
 pub struct StasisSnapshotError {
@@ -70,6 +70,9 @@ pub struct Header {
     pub image_page_hash: Option<String>,
     #[serde(default)]
     pub engine_abi: Option<String>,
+    /// Hash of the exact guest WASM plus the effective bootstrap, not merely the ABI name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_image_sha256: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
 }
@@ -234,6 +237,7 @@ pub fn encode_snapshot(opts: EncodeOptions) -> Vec<u8> {
         memory_sha256: if opts.kind == "pagediff" { None } else { Some(sha256_hex(image)) },
         image_page_hash: opts.image_page_hash,
         engine_abi: Some(ENGINE_ABI.to_string()),
+        guest_image_sha256: Some(crate::engine::guest_image_fingerprint().to_string()),
         created_at: None,
     };
     let header_bytes = serde_json::to_vec(&header).expect("header json");

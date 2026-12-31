@@ -38,9 +38,13 @@ own guest build preserves the mechanism with named exports.
 Snapshot compatibility: the v2 container format is shared and the Rust host
 decodes and materializes JavaScript-host v1/v2 snapshots. The memory image
 inside belongs to one guest binary, so Rust snapshots stamp
-`engineAbi: rust-wasmtime-quickjs-1` and host table version 2, and restore
-of a JavaScript-host image is refused with `engine-abi-mismatch` instead of
-reviving garbage. An interop fixture test covers decode plus refusal.
+`engineAbi: rust-wasmtime-quickjs-2` and host table version 2. The snapshot
+also pins the exact native guest WASM and bootstrap hash. Restore of an older
+native image or a JavaScript-host image is refused with `engine-abi-mismatch`;
+a different guest build with the same ABI name is refused with
+`guest-image-mismatch`. The container remains decodable for inspection.
+Recreate tabs from their source/checkpoints when upgrading from native ABI 1;
+heap migration is not performed.
 
 ```rust
 use stasis_x5_engine::*;
@@ -68,15 +72,28 @@ reproduces. Rust tests: `cargo test --release`, 10 tests including 100
 cycles, Preact onClick, pool tenant isolation, cross-process CLI restore,
 and the JavaScript snapshot interop fixture.
 
-Rust host gaps, exact: host functions take and return JSON values only
-(no async host calls, no host objects or callbacks into guest), clock is
-the only internal primitive, pool has no idle eviction or memory cap yet,
-and `eval` returns JSON-shaped values with undefined mapped to null.
+Native JavaScript compatibility now includes actual QuickJS ESM loading
+and a snapshotable asynchronous network request/response bridge. A trusted
+host resolver supplies module source, while an explicit network policy and
+host queue handle `fetch` and asynchronous `XMLHttpRequest`. The engine does
+not open sockets itself or silently re-dispatch leased requests after restore.
+See [JavaScript compatibility](docs/javascript-compatibility.md) for the API,
+real Preact/restore fixture, security boundary, and remaining gaps.
+
+Generic host functions still take and return JSON values only (no arbitrary
+async host objects or callbacks into guest). The network bridge uses durable
+guest promises with explicit host completions instead of such callbacks.
+The pool has no idle eviction or aggregate memory cap yet; grown instances
+are not reused as smaller instances. `eval` returns JSON-shaped values
+with undefined mapped to null.
 
 The JavaScript host (`src/`, `test/`, `bench/`, `examples/`) remains in
-this repo as the reference implementation. `npm test` runs its 38 tests.
-New engine work lands in Rust; guest bootstrap changes land in
-`assets/guest.js` and are synced to `src/guest.js`.
+this repo as the reference implementation. `npm test` runs its original 38
+tests plus a separately loaded network guest conformance fixture.
+New engine work lands in Rust; native guest bootstrap changes land in
+`assets/guest.js` and `assets/network.js`. The historical JavaScript host
+retains its original bootstrap and loader; native ESM compatibility is not
+advertised for it.
 
 ## Architecture (reference JavaScript host)
 
@@ -301,14 +318,20 @@ subgrid item contributions per track and relaid out against final
 parent tracks.
 
 Scripts execute after transfer through the integrated API:
-`load_and_run_js(tree, resolver)` loads the tree then runs classic
-scripts in document order, then defer and module scripts, then async
-scripts, each isolated so one error never stops the rest, with
-`document.currentScript` set and results on
-`globalThis.__stasisScriptResults`. External scripts come from a host
-resolver only; non-JavaScript types are reported skipped. The full
-DOM is present for every script because transfer happens after
-parsing, unlike parser-inserted execution mid-document.
+`load_and_run_js_with_url(tree, resolver, document_url)` loads the tree
+and runs classic scripts in document order, then defer and module scripts,
+then async scripts (deterministic rather than browser-exact scheduling).
+Classic scripts run in global scope with `document.currentScript`; module
+scripts are compiled and evaluated using QuickJS's native module loader,
+with native graph, live binding, namespace cache, dynamic import, and
+top-level await semantics, and typed JSON import default exports. The host supplies normalized URL-based module
+sources explicitly; there is no implicit filesystem or network lookup.
+Pending top-level await remains pending in `__stasisScriptResults` until
+its jobs settle, including across a snapshot/restore. Inline/external
+module identity and import-map resolution are supported; unsupported types
+are reported skipped. The full DOM is present for every script because
+transfer happens after parsing, unlike parser-inserted execution
+mid-document. See [JavaScript compatibility](docs/javascript-compatibility.md).
 
 Native gaps, exact: HTML is a progressing subset, not full WHATWG
 conformance (adoption agency and insertion modes cover common paths

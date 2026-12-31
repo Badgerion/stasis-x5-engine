@@ -28696,6 +28696,37 @@ static JSModuleDef *js_host_resolve_imported_module(JSContext *ctx,
     if (!cname)
         return NULL;
 
+#ifdef STASIS_TYPED_JSON_MODULES
+    /* Stasis browser module-map keys include the module type. The vendored
+       JS runtime otherwise caches only by URL, which would alias JSON and
+       JavaScript modules with the same URL. The host loader strips this
+       internal prefix before asking for source. No valid URL can contain
+       the control-character prefix. */
+    if (rt->module_loader_has_attr && JS_IsObject(attributes)) {
+        JSValue type = JS_GetPropertyStr(ctx, attributes, "type");
+        if (JS_IsException(type)) {
+            js_free(ctx, cname);
+            return NULL;
+        }
+        const char *str = JS_IsString(type) ? JS_ToCString(ctx, type) : NULL;
+        BOOL json = str && !strcmp(str, "json");
+        if (str) JS_FreeCString(ctx, str);
+        JS_FreeValue(ctx, type);
+        if (json) {
+            size_t len = strlen(cname);
+            char *typed_name = js_malloc(ctx, len + 7);
+            if (!typed_name) {
+                js_free(ctx, cname);
+                return NULL;
+            }
+            memcpy(typed_name, "\001json:", 6);
+            memcpy(typed_name + 6, cname, len + 1);
+            js_free(ctx, cname);
+            cname = typed_name;
+        }
+    }
+#endif
+
     module_name = JS_NewAtom(ctx, cname);
     if (module_name == JS_ATOM_NULL) {
         js_free(ctx, cname);

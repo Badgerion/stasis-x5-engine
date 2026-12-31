@@ -1,0 +1,345 @@
+//! Async guest/host network bridge. All network I/O belongs to the
+//! embedder. Polling and completion do not block on, or own, a socket.
+//! Request IDs are scoped to a durable browser tab; a drained request
+//! stays leased across snapshots and is never implicitly dispatched
+//! again on restore.
+use crate::{Engine, StasisSnapshotError};
+use crate::format::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use url::Url;
+
+const MAX_URL: usize = 8192;
+const MAX_HEADERS: usize = 64;
+const MAX_HEADER: usize = 8192;
+const MAX_REQUEST: usize = 1024 * 1024;
+const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+const MAX_PENDING: usize = 32;
+
+/// Trusted browser-side network policy. The guest cannot grant itself
+/// network access by modifying location, an origin string or a request.
+/// The embedder must bind this policy to the same durable tab on restore.
+#[derive(Debug, Clone)]
+pub struct NetworkPolicy {
+    document: Url,
+    scope: String,
+    additional_origins: HashSet<String>,
+    allow_mutations: bool,
+}
+impl NetworkPolicy {
+    /// Same-origin GET/HEAD/OPTIONS by default. The embedder must separately
+    /// opt in to mutation methods and any additional CORS origins.
+    pub fn new(document_url: &str, durable_tab_scope: &str) -> Result<Self> {
+        let document = checked_url(document_url, None)?;
+        if durable_tab_scope.is_empty() || durable_tab_scope.len() > 128 ||
+            !durable_tab_scope.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+            return Err(denied("invalid durable network scope"));
+        }
+        Ok(Self { document, scope: durable_tab_scope.to_owned(), additional_origins: HashSet::new(), allow_mutations: false })
+    }
+    /// Opt in to POST/PUT/PATCH/DELETE on authorized destinations.
+    /// The durable ledger still owns external side-effect reconciliation.
+    pub fn allow_mutations(mut self, allowed: bool) -> Self {
+        self.allow_mutations = allowed; self
+    }
+    /// Allow an exact HTTP(S) origin, not a wildcard or suffix.
+    /// Cross-origin requests are restricted to simple credential-free CORS.
+    /// Preflight-required requests are explicitly refused in this release.
+    pub fn allow_cors_origin(mut self, origin: &str) -> Result<Self> {
+        let url = checked_url(origin, None)?;
+        if url.path() != "/" || url.query().is_some() || origin.contains('#') {
+            return Err(denied("CORS allowlist entries must be origins"));
+        }
+        self.additional_origins.insert(origin_of(&url));
+        Ok(self)
+    }
+    pub fn document_url(&self) -> &str { self.document.as_str() }
+    /// A stable ID for a durable operation ledger. Store request descriptor
+    /// digest with the ID, reject mismatched payloads, and consult the ledger
+    /// before dispatching even if an older pre-drain checkpoint is restored.
+    pub fn operation_id(&self, sequence: u64) -> String { format!("{}:{sequence}", self.scope) }
+
+    /// Validation hook for a trusted transport doing a redirect manually.
+    /// Never allow a redirect to escape the initially authorized origin.
+    /// The transport must also resolve DNS securely and pin vetted IPs,
+    /// enforce redirect/response size/time limits, and disable auto-follow.
+    pub fn authorize_redirect(&self, current_url: &str, location: &str) -> Result<String> {
+        let current = checked_url(current_url, None)?;
+        let destination = checked_url(location, Some(&current))?;
+        if origin_of(&current) != origin_of(&destination) || !self.permits_origin(&current) {
+            return Err(denied("redirect origin is not authorized"));
+        }
+        Ok(destination.into())
+    }
+    fn permits_origin(&self, url: &Url) -> bool {
+        let origin = origin_of(url);
+        origin == origin_of(&self.document) || self.additional_origins.contains(&origin)
+    }
+    fn authorize(&self, raw: RawRequest) -> Result<NetworkRequest> {
+        if raw.scope != self.scope || raw.sequence == 0 || raw.sequence > 9_007_199_254_740_991 {
+            return Err(denied("invalid request sequence"));
+        }
+        let target = checked_url(&raw.url, Some(&self.document))?;
+        if !self.permits_origin(&target) { return Err(denied("request origin is not authorized")); }
+        let method = raw.method.as_str();
+        if !matches!(method, "GET"|"HEAD"|"OPTIONS"|"POST"|"PUT"|"PATCH"|"DELETE") ||
+            (!self.allow_mutations && !matches!(method, "GET"|"HEAD"|"OPTIONS")) {
+            return Err(denied("request method is not authorized"));
+        }
+        if raw.body.as_ref().is_some_and(|b| b.len() > MAX_REQUEST) ||
+            raw.body.is_some() && matches!(method, "GET" | "HEAD") {
+            return Err(denied("invalid request body"));
+        }
+        validate_headers(&raw.headers, true)?;
+        if !matches!(raw.credentials.as_str(), "omit" | "same-origin" | "include") ||
+            !matches!(raw.mode.as_str(), "cors" | "same-origin") ||
+            !matches!(raw.redirect.as_str(), "follow" | "error" | "manual") {
+            return Err(denied("unsupported request policy"));
+        }
+        let cross_origin = origin_of(&target) != origin_of(&self.document);
+        if cross_origin && (raw.mode != "cors" || raw.credentials == "include" ||
+            !matches!(method, "GET" | "HEAD" | "POST") || !simple_cors_headers(&raw.headers)) {
+            return Err(denied("cross-origin request requires unsupported credentials or CORS preflight"));
+        }
+        let credentials = if cross_origin || raw.credentials == "omit" { "omit".to_owned() }
+            else { raw.credentials.clone() };
+        Ok(NetworkRequest {
+            sequence: raw.sequence, operation_id: self.operation_id(raw.sequence),
+            url: target.into(), method: raw.method, headers: raw.headers, body: raw.body,
+            credentials, mode: raw.mode, redirect: raw.redirect,
+            origin: origin_of(&self.document), cross_origin,
+        })
+    }
+}
+
+fn denied(message: &str) -> StasisSnapshotError { StasisSnapshotError::new("network-policy", message) }
+fn checked_url(input: &str, base: Option<&Url>) -> Result<Url> {
+    if input.is_empty() || input.len() > MAX_URL ||
+        input.bytes().any(|c| c.is_ascii_control() || c == b'\\') {
+        return Err(denied("invalid URL"));
+    }
+    let url = if let Some(base) = base { base.join(input) } else { Url::parse(input) }
+        .map_err(|_| denied("invalid URL"))?;
+    if !matches!(url.scheme(), "http"|"https") || !url.has_host() || !url.username().is_empty() || url.password().is_some() {
+        return Err(denied("only HTTP(S) URLs without embedded credentials are allowed"));
+    }
+    let mut url = url;
+    url.set_fragment(None);
+    Ok(url)
+}
+fn origin_of(url: &Url) -> String { url.origin().ascii_serialization() }
+fn token(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+.^_`|~-".contains(&c))
+}
+fn forbidden(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(name.as_str(), "accept-charset"|"accept-encoding"|"access-control-request-headers"|"access-control-request-method"|
+        "connection"|"content-length"|"cookie"|"cookie2"|"date"|"expect"|"host"|"keep-alive"|"origin"|"referer"|
+        "te"|"trailer"|"transfer-encoding"|"upgrade"|"via"|"set-cookie"|"set-cookie2") ||
+        name.starts_with("proxy-") || name.starts_with("sec-")
+}
+fn validate_headers(headers: &[(String,String)], request: bool) -> Result<()> {
+    if headers.len() > MAX_HEADERS || headers.iter().map(|(k,v)|k.len()+v.len()).sum::<usize>() > 64*1024 { return Err(denied("too many headers")); }
+    for (name, value) in headers {
+        if name.len() > 256 || !token(name) || value.len() > MAX_HEADER ||
+            value.bytes().any(|c| c.is_ascii_control() && c != b'\t') ||
+            request && forbidden(name) {
+            return Err(denied("invalid or forbidden header"));
+        }
+    }
+    Ok(())
+}
+fn simple_cors_headers(headers: &[(String,String)]) -> bool {
+    headers.iter().all(|(k,v)| {
+        if v.len() > 128 { return false; }
+        match k.to_ascii_lowercase().as_str() {
+            "accept" => !v.bytes().any(cors_unsafe_byte),
+            "accept-language"|"content-language" => v.bytes().all(|c| c.is_ascii_alphanumeric() || b" *,-.;=".contains(&c)),
+            "content-type" => !v.bytes().any(cors_unsafe_byte) &&
+                matches!(v.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str(),
+                    "application/x-www-form-urlencoded"|"multipart/form-data"|"text/plain"),
+            _ => false,
+        }
+    })
+}
+fn cors_unsafe_byte(c: u8) -> bool {
+    (c.is_ascii_control() && c != b'\t') || b"\"():<>?@[\\]{}".contains(&c)
+}
+fn header_value<'a>(headers: &'a [(String,String)], name: &str) -> Option<&'a str> {
+    headers.iter().find(|(k,_)| k.eq_ignore_ascii_case(name)).map(|(_,v)| v.as_str())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all="camelCase")]
+struct RawRequest {
+    sequence: u64,
+    scope: String,
+    url: String,
+    method: String,
+    headers: Vec<(String,String)>,
+    body: Option<Vec<u8>>,
+    credentials: String,
+    mode: String,
+    redirect: String,
+}
+/// Transport input, obtained only after validating guest output.
+/// For cross-origin requests add the trusted `origin` header and do
+/// not attach cookie jar or other credentials. Treat `operation_id`
+/// as scoped ledger identity, not a claim of server-side idempotency.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct NetworkRequest {
+    pub sequence: u64,
+    pub operation_id: String,
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String,String)>,
+    pub body: Option<Vec<u8>>,
+    pub credentials: String,
+    pub mode: String,
+    pub redirect: String,
+    pub origin: String,
+    pub cross_origin: bool,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkCancellation { pub sequence: u64, pub operation_id: String }
+#[derive(Debug, Default)]
+pub struct NetworkBatch { pub requests: Vec<NetworkRequest>, pub cancellations: Vec<NetworkCancellation> }
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all="lowercase")]
+pub enum NetworkState { Queued, Leased }
+#[derive(Debug, Deserialize)]
+pub struct NetworkPending { pub sequence: u64, pub state: NetworkState }
+
+/// A complete buffered HTTP response, after the trusted transport has
+/// enforced time/size/DNS/redirect limits. Do not pass transport handles.
+/// Headers are filtered before delivery; Set-Cookie remains host-only.
+#[derive(Debug, Clone)]
+pub struct NetworkResponse {
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String,String)>,
+    pub body: Vec<u8>,
+    pub url: String,
+    pub redirected: bool,
+}
+#[derive(Debug, Clone, Copy)]
+pub enum NetworkFailure { Denied, Transport, Interrupted, Timeout, InvalidResponse }
+impl NetworkFailure {
+    fn code(self) -> &'static str {
+        match self { Self::Denied=>"denied", Self::Transport=>"transport-error", Self::Interrupted=>"interrupted",
+            Self::Timeout=>"timeout", Self::InvalidResponse=>"invalid-response" }
+    }
+}
+
+impl NetworkResponse {
+    fn validate(mut self, policy: &NetworkPolicy, request: &NetworkRequest) -> Result<Value> {
+        if !(200..=599).contains(&self.status) || self.status_text.len()>1024 ||
+            self.status_text.bytes().any(|c| c.is_ascii_control()) || self.body.len()>MAX_RESPONSE {
+            return Err(denied("invalid response or response exceeds limit"));
+        }
+        validate_headers(&self.headers, false)?;
+        let initial = checked_url(&request.url, None)?;
+        let actual = checked_url(&self.url, None)?;
+        if origin_of(&initial) != origin_of(&actual) || !policy.permits_origin(&actual) {
+            return Err(denied("response origin is not authorized"));
+        }
+        if request.redirect == "error" && (self.redirected || matches!(self.status,301|302|303|307|308)) ||
+            request.redirect == "manual" && self.redirected ||
+            !self.redirected && actual != initial {
+            return Err(denied("unexpected redirect"));
+        }
+        if request.redirect=="manual" && matches!(self.status,301|302|303|307|308) {
+            return Ok(json!({"opaqueRedirect":true}));
+        }
+        if request.cross_origin {
+            let allow: Vec<_> = self.headers.iter().filter(|(k,_)| k.eq_ignore_ascii_case("access-control-allow-origin")).map(|(_,v)|v.as_str()).collect();
+            if allow.len()!=1 || allow[0]!="*" && allow[0]!=request.origin.as_str() {
+                return Err(denied("CORS response did not authorize document origin"));
+            }
+            let exposed: HashSet<_> = header_value(&self.headers, "access-control-expose-headers")
+                .unwrap_or("").split(',').map(|s| s.trim().to_ascii_lowercase()).collect();
+            self.headers.retain(|(k,_)| {
+                let k = k.to_ascii_lowercase();
+                exposed.contains("*") || exposed.contains(&k) || matches!(k.as_str(),
+                    "cache-control"|"content-language"|"content-length"|"content-type"|"expires"|"last-modified"|"pragma")
+            });
+        }
+        self.headers.retain(|(k,_)| !k.eq_ignore_ascii_case("set-cookie") && !k.eq_ignore_ascii_case("set-cookie2"));
+        if matches!(self.status, 204|205|304) || request.method=="HEAD" { self.body.clear(); }
+        Ok(json!({"status":self.status,"statusText":self.status_text,"headers":self.headers,
+            "body":self.body,"url":actual.as_str(),"redirected":self.redirected}))
+    }
+}
+
+impl Engine {
+    /// Set the document URL before running page scripts. The trusted
+    /// NetworkPolicy (not this guest-visible location) controls egress.
+    pub fn configure_network(&mut self, policy: &NetworkPolicy) -> Result<()> {
+        self.eval(&format!("globalThis.__stasisNetworkConfigure({},{})", json!(policy.document_url()), json!(policy.scope)))?;
+        Ok(())
+    }
+    /// Claim queued requests. A claimed request is not emitted again
+    /// after restoring a snapshot. Before any external dispatch, persist
+    /// this updated checkpoint AND durable operation ledger atomically.
+    /// An interrupted lease is reconciled or failed explicitly by host.
+    pub fn drain_network(&mut self, policy: &NetworkPolicy) -> Result<NetworkBatch> {
+        self.check_network_context(policy)?;
+        #[derive(Deserialize)]
+        struct RawBatch { requests: Vec<Value>, cancellations: Vec<u64> }
+        let raw: RawBatch = serde_json::from_value(self.eval("globalThis.__stasisNetworkDrain()")?)
+            .map_err(|_| denied("malformed network queue"))?;
+        if raw.requests.len()>MAX_PENDING || raw.cancellations.len()>MAX_PENDING { return Err(denied("network queue exceeds limit")); }
+        let mut result = NetworkBatch::default();
+        for v in raw.requests {
+            let sequence = v.get("sequence").and_then(Value::as_u64).ok_or_else(||denied("malformed request identifier"))?;
+            let validated = serde_json::from_value::<RawRequest>(v).map_err(|_|denied("malformed request"))
+                .and_then(|raw|policy.authorize(raw));
+            match validated {
+                Ok(req) => result.requests.push(req),
+                Err(_) => { self.finish_network(sequence, json!({"error":"denied"}))?; }
+            }
+        }
+        for sequence in raw.cancellations {
+            if sequence == 0 || sequence > 9_007_199_254_740_991 { return Err(denied("invalid cancellation identifier")); }
+            result.cancellations.push(NetworkCancellation {sequence,operation_id:policy.operation_id(sequence)});
+        }
+        Ok(result)
+    }
+    /// Inspect queued/leased request IDs without claiming anything.
+    /// Restoring a leased request does not mean a socket survived.
+    pub fn pending_network(&mut self) -> Result<Vec<NetworkPending>> {
+        serde_json::from_value(self.eval("globalThis.__stasisNetworkPending()")?)
+            .map_err(|_| denied("malformed pending network records"))
+    }
+    /// Deliver buffered transport completion. Promise jobs run through
+    /// Engine::eval. Duplicate, stale and aborted completions return false.
+    /// Use the same trusted policy and operation scope as on dispatch.
+    pub fn complete_network(&mut self, policy: &NetworkPolicy, sequence: u64,
+        completion: std::result::Result<NetworkResponse, NetworkFailure>) -> Result<bool> {
+        self.check_network_context(policy)?;
+        if sequence==0 || sequence>9_007_199_254_740_991 { return Err(denied("invalid completion identifier")); }
+        let value=self.eval(&format!("globalThis.__stasisNetworkLeased({sequence})"))?;
+        if value.is_null() { return Ok(false); }
+        let request=serde_json::from_value::<RawRequest>(value).map_err(|_|denied("malformed leased request"))
+            .and_then(|raw|policy.authorize(raw));
+        let value=match (request, completion) {
+            (Ok(req), Ok(response)) => response.validate(policy,&req).unwrap_or_else(|_|json!({"error":"invalid-response"})),
+            (Ok(_), Err(failure)) => json!({"error":failure.code()}),
+            (Err(_), _) => json!({"error":"denied"}),
+        };
+        self.finish_network(sequence,value)
+    }
+    fn check_network_context(&mut self, policy: &NetworkPolicy) -> Result<()> {
+        let context=self.eval("globalThis.__stasisNetworkContext()")?;
+        if context.get("document").and_then(Value::as_str)!=Some(policy.document_url()) ||
+            context.get("scope").and_then(Value::as_str)!=Some(policy.scope.as_str()) {
+            return Err(denied("network policy scope/document does not match restored tab"));
+        }
+        Ok(())
+    }
+    fn finish_network(&mut self, sequence: u64, value: Value) -> Result<bool> {
+        Ok(self.eval(&format!("globalThis.__stasisNetworkComplete({sequence},{value})"))?.as_bool().unwrap_or(false))
+    }
+}

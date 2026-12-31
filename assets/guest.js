@@ -2300,33 +2300,232 @@ globalThis.__stasisLoadTransfer = function (tree) {
   return top;
 };
 
-// Execute scripts collected by the host in deterministic order:
-// classic in document order, then defer/module, then async. Each runs
-// in global scope with document.currentScript set; an error in one
-// script never stops the rest. Results land on
-// globalThis.__stasisScriptResults and are returned.
-globalThis.__stasisRunScripts = function (entries) {
-  const doc = globalThis.document;
-  const scriptEls = doc.scripts || [];
-  const results = [];
-  for (const entry of entries) {
-    if (entry.kind === 'skipped' || entry.code === undefined || entry.code === null) {
-      results.push({ index: entry.index, kind: entry.kind, src: entry.src || null,
-        status: 'skipped', reason: entry.reason || null });
-      continue;
+// ---- ES modules (native QuickJS graph; controlled source resolver) ----
+// The native WASM loader calls these hooks. Module source, import maps,
+// cache identities, pending imports and TLA promises live in the guest heap
+// and are part of snapshots. The host owns all network/security policy.
+const __stasisModuleSources = Object.create(null);
+const __stasisInlineModuleUrls = Object.create(null);
+let __stasisModuleImports = Object.create(null);
+let __stasisModuleScopes = Object.create(null);
+let __stasisModuleSerial = 0;
+let __stasisModuleSourceChars = 0;
+let __stasisModuleSourceCount = 0;
+let __stasisModuleBase = 'stasis://document/index.html';
+
+function __stasisModuleURL(value, base) {
+  const text = String(value);
+  if (text.length > 8192 || /[\x00-\x20\\]/.test(text)) throw new TypeError("Invalid module URL");
+  if (!/^[A-Za-z][A-Za-z0-9+.-]*:/.test(text) &&
+      !/^(\/|\.\.?\/|\?|#)/.test(text)) {
+    throw new TypeError('Bare module specifier requires an import map: ' + text);
+  }
+  const u = new URL(text, base);
+  if (!['http:', 'https:', 'stasis:'].includes(u.protocol) || !u.host ||
+      u.host.includes('@')) throw new TypeError('Unsupported module URL: ' + text);
+  // Guest URL is currently a small subset. Canonicalize dot-segments
+  // before using the URL as the native module-map key.
+  const path = [];
+  const parts = u.pathname.split('/');
+  for (let i = 0; i < parts.length; ++i) {
+    const part = parts[i];
+    const dots = part.replace(/%2e/ig, '.');
+    if (dots === '.') {
+      if (i === parts.length - 1) path.push('');
+    } else if (dots === '..') {
+      if (path.length > 1) path.pop();
+      if (i === parts.length - 1) path.push('');
+    } else path.push(part);
+  }
+  if (path.length === 1 && path[0] === '') path.push('');
+  return u.protocol + '//' + u.host.toLowerCase() + path.join('/') + u.search + u.hash;
+}
+function __stasisModuleAddress(value, base) {
+  // HTML src and import-map target URLs treat bare relative paths as URL
+  // references; JS imports intentionally reject unmapped bare names.
+  const s = String(value);
+  return __stasisModuleURL(/^[A-Za-z][A-Za-z0-9+.-]*:|^(\/|\.\.?\/|\?|#)/.test(s) ? s : './' + s, base);
+}
+function __stasisImportMapEntries(entries, base) {
+  const out = Object.create(null);
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries)) return out;
+  for (const key of Object.keys(entries)) {
+    const target = entries[key];
+    let normalizedKey = key;
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:|^(\/|\.\.?\/)/.test(key)) {
+      try { normalizedKey = __stasisModuleURL(key, base); } catch (_) { continue; }
     }
-    doc.currentScript = scriptEls[entry.index] || null;
+    if (target === null) { out[normalizedKey] = null; continue; }
+    if (typeof target !== 'string') continue;
     try {
-      (0, eval)(entry.code);
-      results.push({ index: entry.index, kind: entry.kind, src: entry.src || null, status: 'ok' });
-    } catch (error) {
-      results.push({ index: entry.index, kind: entry.kind, src: entry.src || null,
-        status: 'error', error: String(error && error.message ? error.message : error) });
-    } finally {
-      doc.currentScript = null;
+      const url = __stasisModuleAddress(target, base);
+      if (normalizedKey.endsWith('/') && !url.endsWith('/')) continue;
+      out[normalizedKey] = url;
+    } catch (_) { /* invalid entries are ignored */ }
+  }
+  return out;
+}
+function __stasisMapMatch(specifier, entries) {
+  if (Object.prototype.hasOwnProperty.call(entries, specifier)) {
+    if (entries[specifier] === null) throw new TypeError('Import map blocked ' + specifier);
+    return entries[specifier];
+  }
+  const prefix = Object.keys(entries).filter(k => k.endsWith('/') && specifier.startsWith(k))
+    .sort((a, b) => b.length - a.length)[0];
+  if (!prefix) return undefined;
+  if (entries[prefix] === null) throw new TypeError('Import map blocked ' + specifier);
+  const value = __stasisModuleAddress(specifier.slice(prefix.length), entries[prefix]);
+  if (!value.startsWith(entries[prefix])) throw new TypeError('Import map prefix escaped target');
+  return value;
+}
+globalThis.__stasisModuleNormalize = function (base, specifier) {
+  const referrer = /^[A-Za-z][A-Za-z0-9+.-]*:/.test(base)
+    ? base : __stasisModuleBase;
+  let normalized = String(specifier);
+  let urlLike = false;
+  try { normalized = __stasisModuleURL(normalized, referrer); urlLike = true; } catch (error) {
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:|^(\/|\.\.?\/|\?|#)/.test(normalized)) throw error;
+  }
+  for (const scope of Object.keys(__stasisModuleScopes).filter(k => referrer.startsWith(k)).sort((a,b) => b.length-a.length)) {
+    const matched = __stasisMapMatch(normalized, __stasisModuleScopes[scope]);
+    if (matched !== undefined) return matched;
+  }
+  const match = __stasisMapMatch(normalized, __stasisModuleImports);
+  if (match !== undefined) return match;
+  if (urlLike) return normalized;
+  throw new TypeError('Unmapped bare module specifier: ' + specifier);
+};
+globalThis.__stasisModuleMetadataUrl = function (name) {
+  return __stasisInlineModuleUrls[name] || name;
+};
+function __stasisPutModuleSource(name, code) {
+  if (typeof code !== 'string') throw new TypeError('Module source must be a string');
+  // A loaded module has stable identity. Never silently overwrite it.
+  if (Object.prototype.hasOwnProperty.call(__stasisModuleSources, name)) {
+    if (__stasisModuleSources[name] !== code) throw new TypeError('Module URL already has different source: ' + name);
+    return;
+  }
+  if (code.length > 8 * 1024 * 1024 ||
+      __stasisModuleSourceCount >= 1024 ||
+      __stasisModuleSourceChars + code.length > 64 * 1024 * 1024) {
+    throw new RangeError('Module registry capacity exceeded');
+  }
+  __stasisModuleSources[name] = code;
+  __stasisModuleSourceCount++;
+  __stasisModuleSourceChars += code.length;
+}
+globalThis.__stasisRegisterModules = function (sources, base) {
+  for (const key of Object.keys(sources || {})) {
+    const name = __stasisModuleAddress(key, base || __stasisModuleBase);
+    __stasisPutModuleSource(name, sources[key]);
+  }
+};
+globalThis.__stasisModuleSource = function (name) {
+  if (Object.prototype.hasOwnProperty.call(__stasisModuleSources, name)) return __stasisModuleSources[name];
+  if (typeof globalThis.__stasisResolveModuleSource === 'function') {
+    const source = globalThis.__stasisResolveModuleSource(name);
+    if (typeof source === 'string') {
+      __stasisPutModuleSource(name, source);
+      return source;
     }
   }
+  throw new TypeError('Module source unavailable: ' + name);
+};
+
+// Execute scripts in deterministic order: classic in document order, then
+// defer/module, then async. A native module's import promise gates the
+// following scripts (including pending top-level await). Return the live
+// results array: the host drains pending jobs before serialization, but
+// unresolved promises are honestly reported as pending until tick/resume.
+globalThis.__stasisRunScripts = function (entries, documentUrl) {
+  const doc = globalThis.document;
+  const scriptEls = doc.scripts || [];
+  const context = typeof globalThis.__stasisNetworkContext === 'function'
+    ? globalThis.__stasisNetworkContext() : null;
+  const candidate = documentUrl || (context && context.scope ? context.document : globalThis.location.href);
+  try { __stasisModuleBase = __stasisModuleURL(candidate, __stasisModuleBase); }
+  catch (error) {
+    if (documentUrl) throw error;
+    __stasisModuleBase = 'stasis://document/index.html';
+  }
+  if (context && context.scope && __stasisModuleURL(context.document, __stasisModuleBase) !== __stasisModuleBase) {
+    throw new TypeError('Module document URL differs from configured network document');
+  }
+  if (documentUrl && !(context && context.scope)) {
+    const u = new URL(__stasisModuleBase);
+    Object.assign(globalThis.location, { href: __stasisModuleBase, protocol: u.protocol, host: u.host,
+      hostname: u.hostname, port: u.port, pathname: u.pathname, search: u.search, hash: u.hash, origin: u.origin });
+  }
+  // <base href> affects document-relative module sources and imports.
+  const baseEl = doc.querySelector && doc.querySelector('base[href]');
+  if (baseEl) {
+    try { __stasisModuleBase = __stasisModuleAddress(baseEl.getAttribute('href'), __stasisModuleBase); }
+    catch (_) { /* invalid base */ }
+  }
+  __stasisModuleImports = Object.create(null);
+  __stasisModuleScopes = Object.create(null);
+  for (const el of scriptEls) {
+    if ((el.getAttribute('type') || '').trim().toLowerCase() !== 'importmap') continue;
+    try {
+      const map = JSON.parse(el.textContent || '{}');
+      Object.assign(__stasisModuleImports, __stasisImportMapEntries(map.imports, __stasisModuleBase));
+      for (const scope of Object.keys(map.scopes || {})) {
+        const key = __stasisModuleAddress(scope, __stasisModuleBase);
+        __stasisModuleScopes[key] = __stasisImportMapEntries(map.scopes[scope], __stasisModuleBase);
+      }
+    } catch (_) { /* invalid import map does not execute as JS */ }
+  }
+  const results = [];
   globalThis.__stasisScriptResults = results;
+  const names = new Map();
+  for (const entry of entries) {
+    if (entry.kind !== 'module') continue;
+    try {
+      const name = entry.src
+        ? __stasisModuleAddress(entry.src, __stasisModuleBase)
+        : __stasisModuleBase.replace(/#.*$/, '') + '#stasis-inline-' + (++__stasisModuleSerial);
+      if (!entry.src) __stasisInlineModuleUrls[name] = documentUrl || __stasisModuleBase;
+      if (typeof entry.code === 'string') __stasisPutModuleSource(name, entry.code);
+      names.set(entry, name);
+    } catch (error) { names.set(entry, error); }
+  }
+  let cursor = 0;
+  function advance() {
+    while (cursor < entries.length) {
+      const entry = entries[cursor++];
+      const result = { index: entry.index, kind: entry.kind, src: entry.src || null };
+      results.push(result);
+      if (entry.kind === 'module') {
+        const name = names.get(entry);
+        if (typeof name !== 'string') {
+          result.status = 'error'; result.error = String(name && name.message || name);
+          continue;
+        }
+        result.status = 'pending';
+        // Native import: QuickJS owns live bindings, cyclic module graphs,
+        // namespace identity, dynamic import, and top-level await.
+        doc.currentScript = null;
+        import(name).then(
+          () => { result.status = 'ok'; advance(); },
+          error => { result.status = 'error'; result.error = String(error && error.message || error); advance(); }
+        );
+        return;
+      }
+      if (entry.kind === 'skipped' || entry.code === undefined || entry.code === null) {
+        result.status = 'skipped'; result.reason = entry.reason || null;
+        continue;
+      }
+      doc.currentScript = scriptEls[entry.index] || null;
+      try {
+        (0, eval)(entry.code);
+        result.status = 'ok';
+      } catch (error) {
+        result.status = 'error';
+        result.error = String(error && error.message ? error.message : error);
+      } finally { doc.currentScript = null; }
+    }
+  }
+  advance();
   return results;
 };
 
