@@ -124,6 +124,13 @@ join the existing guest APIs. Real MDN notes and worker applications, plus
 Svelte editor-model resumption, exercise the actual application code.
 See [storage/editor readiness](docs/storage-editor-readiness.md).
 
+## Bounded internationalization
+
+The guest also includes deterministic, snapshotable English Intl (en-US/en-GB)
+with installed number/date/list/plural patterns, locale normalization, and
+bounded segmentation. It is not full multilingual or timezone parity.
+See [Intl compatibility](docs/intl-compatibility.md).
+
 ## Architecture (reference JavaScript host)
 
 - **Engine (`src/engine.js`)**: guest runtime lifecycle. `createEngine`,
