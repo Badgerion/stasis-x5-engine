@@ -13,6 +13,9 @@ static JSValue native_font_instance(JSContext *c,JSValueConst t,int argc,JSValue
     size_t out_len=0;uint8_t *out=stasis_font_instance(input,len,weight,&out_len);
     if(!out)return JS_ThrowTypeError(c,"Portable WOFF2 instance rejected: %s",sn_error());
     if(out_len>4u*1024u*1024u){stasis_font_instance_free(out,out_len);return JS_ThrowRangeError(c,"font output cap");}
+    /* QuickJS requires a terminator at out[out_len]; Rust owns that
+       extra byte and the free function receives the logical JSON length. */
+    if(out[out_len]!=0){stasis_font_instance_free(out,out_len);return JS_ThrowTypeError(c,"font JSON buffer missing terminator");}
     JSValue v=JS_ParseJSON(c,(const char *)out,out_len,"<stasis-font-instance>");
     stasis_font_instance_free(out,out_len);return v;
 }

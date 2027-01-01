@@ -170,15 +170,26 @@ fn instance(input:&[u8],weight:u32)->R<Vec<u8>>{
     if input.is_null()||out_len.is_null()||len>IN{return std::ptr::null_mut()}
     *out_len=0;
     match instance(slice::from_raw_parts(input,len),weight){
-        Ok(data)=>{*out_len=data.len();Box::into_raw(data.into_boxed_slice()) as *mut u8},
+        // QuickJS JSON tokenization reads the sentinel at buf[buf_len].
+        // Report the logical JSON length, but allocate (and free) one extra
+        // byte. Never rely on adjacent allocator memory being zero.
+        Ok(mut data)=>{*out_len=data.len();data.push(0);Box::into_raw(data.into_boxed_slice()) as *mut u8},
         Err(e)=>{super::error(e);std::ptr::null_mut()}
     }
 }
 #[no_mangle] pub unsafe extern "C" fn stasis_font_instance_free(ptr:*mut u8,len:usize){
-    if !ptr.is_null(){drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr,len)))}
+    if !ptr.is_null(){if let Some(allocation_len)=len.checked_add(1){drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr,allocation_len)))}}
 }
 #[cfg(test)] mod tests {
  use super::*;
  #[test] fn header_limits(){assert!(preflight(&[0;48]).is_err());}
+ #[test] fn ffi_json_buffer_has_owned_terminator(){
+    let b=include_bytes!("../../../test/fixtures/original-variable-triangle.woff2");
+    let mut len=0;unsafe{let p=stasis_font_instance(b.as_ptr(),b.len(),600,&mut len);
+    assert!(!p.is_null());assert!(len>0);assert_eq!(*p.add(len),0);
+    let bytes=std::slice::from_raw_parts(p,len);
+    let v:serde_json::Value=serde_json::from_slice(bytes).unwrap();assert_eq!(v["weight"],600);
+    stasis_font_instance_free(p,len);}
+ }
  #[test] fn actual_original_variable_fixture(){let b=include_bytes!("../../../test/fixtures/original-variable-triangle.woff2");let data=instance(b,600).unwrap();let v:serde_json::Value=serde_json::from_slice(&data).unwrap();assert_eq!(v["weight"],600);assert_eq!(v["glyphs"][1]["advance"],860);}
 }

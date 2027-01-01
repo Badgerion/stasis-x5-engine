@@ -57,5 +57,15 @@ test('native portable WOFF2 rejects malformed bounded inputs without poisoning t
   assert.equal(e.eval('6*7'),42);
   const valid=e.eval(`globalThis.known=new FontFace('Known',new Uint8Array(${JSON.stringify([...source])}),{weight:'600'});known.load().catch(()=>{});known.status`);
   assert.equal(valid,'loading');for(let i=0;i<3;i++)e.tick();assert.equal(e.eval('known.status'),'loaded');
+  // Repeat the exact reject→valid sequence on the same live guest after
+  // changing allocator reuse history. Every valid decoder result must have
+  // an owned NUL terminator, irrespective of adjacent memory contents.
+  for(let round=0;round<4;round++){
+    e.eval(`globalThis.invalidFaces=${JSON.stringify(inputs)}.map((b,i)=>{const f=new FontFace('Invalid '+i,new Uint8Array(b),{weight:'600'});f.load().catch(()=>{});return f});`);
+    for(let i=0;i<5;i++)e.tick();
+    assert.deepEqual(e.eval('invalidFaces.map(f=>f.status)'),Array(cases.length).fill('error'));
+    e.eval(`globalThis.known=new FontFace('Known',new Uint8Array(${JSON.stringify([...source])}),{weight:'600'});known.load().catch(()=>{});known.status`);
+    for(let i=0;i<3;i++)e.tick();assert.equal(e.eval('known.status'),'loaded');
+  }
  }finally{e.dispose()}
 });
