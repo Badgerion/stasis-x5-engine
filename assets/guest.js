@@ -1505,12 +1505,20 @@ function __stasisAnimationValue(name,value){
     if(!__stasisAnimationDiscrete[name].includes(value))__stasisAnimationUnsupported('Unsupported discrete animation value');
     return {kind:'discrete',text:value,cost:1};
   }
+  // CSS Color 4: out-of-range opacity is valid specified syntax; its
+  // computed number is clipped to [0,1]. Keep the authored keyframe for
+  // getKeyframes(), interpolate bounded computed values, and accept either
+  // number or percentage without relaxing general numeric/resource limits.
+  if(name==='opacity'){
+    const percentage=value.endsWith('%');
+    const parsed=__stasisAnimationNumeric(percentage?value.slice(0,-1):value,'number');
+    return {kind:'scalar',numeric:{number:Math.max(0,Math.min(1,parsed.number/(percentage?100:1))),unit:''},specified:value,cost:1};
+  }
   let kind;
-  if(name==='opacity'||name==='flex-grow'||name==='flex-shrink')kind='number';
+  if(name==='flex-grow'||name==='flex-shrink')kind='number';
   else if(__stasisAnimationLengths.has(name))kind='length';
   else __stasisAnimationUnsupported('Unsupported animation property '+name);
   const numeric=__stasisAnimationNumeric(value,kind);
-  if(name==='opacity'&&(numeric.number<0||numeric.number>1))__stasisAnimationUnsupported('Animation opacity outside bounds');
   return {kind:'scalar',numeric,cost:1};
 }
 function __stasisAnimationPair(a,b){
@@ -1597,7 +1605,7 @@ class StasisKeyframeEffect {
   get target(){return this._target;}
   getTiming(){return {...this._timing};}
   getKeyframes(){return this._frames.map(f=>({offset:f.offset,easing:'linear',composite:'replace',
-    ...Object.fromEntries(this._names.map(n=>[n,__stasisAnimationString(f.values[n],f.values[n],0)]))}));}
+    ...Object.fromEntries(this._names.map(n=>[n,f.values[n].specified??__stasisAnimationString(f.values[n],f.values[n],0)]))}));}
 }
 const __stasisDocumentTimeline=Object.freeze({get currentTime(){return globalThis.performance?.now?.()??__stasisNow();}});
 function __stasisAnimationStyles(element){

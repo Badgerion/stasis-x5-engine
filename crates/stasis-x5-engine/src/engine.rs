@@ -432,6 +432,7 @@ fn bootstrap_code() -> String {
         .chain(include_str!("../../../assets/blob.js").lines())
         .chain(include_str!("../../../assets/regexp-legacy.js").lines())
         .chain(include_str!("../../../assets/canvas.js").lines())
+        .chain(include_str!("../../../assets/svg-raster.js").lines())
         .chain(include_str!("../../../assets/input.js").lines())
         .chain(include_str!("../../../assets/nested-wasm.js").lines())
         .chain(include_str!("../../../assets/workers.js").lines())
@@ -449,6 +450,7 @@ fn bootstrap_code() -> String {
         .chain(include_str!("../../../assets/image.js").lines())
         .chain(include_str!("../../../assets/regexp-legacy.js").lines())
         .chain(include_str!("../../../assets/canvas.js").lines())
+        .chain(include_str!("../../../assets/svg-raster.js").lines())
         .chain(include_str!("../../../assets/input.js").lines())
         .filter(|line| !line.trim_start().starts_with("//"))
         .map(|line| line.trim_start()).collect::<Vec<_>>().join("\n");

@@ -27,13 +27,14 @@
     function bad(message) { return new ERROR(message,'DataCloneError'); }
     function transfers(option) {
       const value=Array.isArray(option)?option:option?.transfer;
-      const buffers=[],ports=[],handles=[],canvases=[],hidden=[],result={buffers,ports,handles,canvases,hidden};
+      const buffers=[],ports=[],handles=[],canvases=[],hidden=[],bitmaps=[],result={buffers,ports,handles,canvases,hidden,bitmaps};
       if(value===undefined||value===null)return result;
       const seen=new Set();
       for(const item of value){
         if(seen.size>=64||seen.has(item))throw bad('Transfer list must contain distinct transferable objects');
         seen.add(item);
         if(cls(item)===bufferClass)buffers.push(item);
+        else if(canvasHooks?.isBitmap(item)){const info=canvasHooks.readBitmap(item);buffers.push(info.pixels.buffer);bitmaps.push({value:item,...info});}
         else if(canvasHooks?.is(item)){
           const info=canvasHooks.prepare(item);let portIndex=-1;
           if(info.port){const handle=portHandle(info.port);if(!handle)throw bad('Invalid canvas presentation capability');portIndex=ports.length;ports.push(info.port);handles.push(handle);hidden.push(portIndex);}
@@ -49,6 +50,11 @@
         if(v===null || typeof v==='undefined'||typeof v==='boolean'||typeof v==='number'||typeof v==='string'||typeof v==='bigint') return [0,v];
         if(typeof v!=='object' || (domNode && v instanceof domNode)) throw bad('Value cannot be structured-cloned');
         if(refs.has(v))return [1,refs.get(v)];
+        if(canvasHooks?.isBitmap(v)){
+          const info=canvasHooks.readBitmap(v);
+          if(nodes.length>=MAX_NODES)throw bad('Structured-clone graph exceeds node limit');
+          const index=nodes.length;refs.set(v,index);nodes.push(['bitmap',info.w,info.h,info.pixels]);return [1,index];
+        }
         if(canvasHooks?.is(v)){
           const info=transferCanvases.find(c=>c.value===v);
           if(!info)throw bad('OffscreenCanvas must be transferred, not cloned');
@@ -130,6 +136,7 @@
         if(!Array.isArray(n))throw bad('Invalid structured-clone node');
         switch(n[0]) {
           case 'port':if(!Number.isInteger(n[1])||n[1]<0||n[1]>=ports.length||hidden.includes(n[1]))throw bad('Invalid transferred port index');out[i]=ports[n[1]];break;
+          case 'bitmap':if(!canvasHooks)throw bad('ImageBitmap support unavailable');out[i]=canvasHooks.adoptBitmap(n[1],n[2],n[3]);break;
           case 'offscreen':{
             if(!canvasHooks||!Number.isSafeInteger(n[1])||!Number.isSafeInteger(n[2])||!Number.isInteger(n[3])||n[3]<-1||n[3]!==-1&&(!hidden.includes(n[3])||used.has(n[3])))throw bad('Invalid OffscreenCanvas transfer');
             if(n[3]>=0)used.add(n[3]);out[i]=canvasHooks.adopt(n[1],n[2],n[3]>=0?ports[n[3]]:null);break;
@@ -166,17 +173,18 @@
       return val(root);
     }
     function send(native,args,value,option) {
-      const {buffers,ports,handles,canvases,hidden}=transfers(option);
+      const {buffers,ports,handles,canvases,hidden,bitmaps}=transfers(option);
       const graph=encode(value,ports,canvases,hidden);
       // User getters during graph serialization may have changed or
       // transferred a canvas. Revalidate before any native detachment.
       for(const c of canvases){const current=canvasHooks.prepare(c.value);if(current.width!==c.width||current.height!==c.height||(c.portIndex<0?null:ports[c.portIndex])!==current.port)throw bad('Canvas changed during structured clone');}
+      for(const b of bitmaps){const current=canvasHooks.readBitmap(b.value);if(current.pixels!==b.pixels)throw bad('ImageBitmap changed during structured clone');}
       let result;try{result=native(...args,graph,buffers,handles);}catch(e){
         const message=String(e?.message||e);
         if(e instanceof RangeError&&message.startsWith('MessagePort '))throw new ERROR(message,'QuotaExceededError');
         throw bad(message);
       }
-      afterTransfer(ports);for(const c of canvases)canvasHooks.detach(c.value);return result;
+      afterTransfer(ports);for(const c of canvases)canvasHooks.detach(c.value);for(const b of bitmaps)canvasHooks.closeBitmap(b.value);return result;
     }
     function readPacket(packet){
       if(!packet||!Array.isArray(packet.ports)||packet.ports.length>64)throw bad('Invalid structured-clone packet');

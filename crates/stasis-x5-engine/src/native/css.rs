@@ -1841,6 +1841,40 @@ impl CascadedStyles {
     }
 }
 
+/// Bounded single-cascade cache of exact custom-property changes. Base
+/// identities remain rooted in the cascade's computed/reset maps until
+/// completion, and a key includes every changed property and value.
+/// Large root themes and unique attacker-controlled declarations can
+/// bypass the cache without changing cascade semantics.
+#[derive(Default)]
+struct CustomDeltaCache {
+    entries: HashMap<(usize,Vec<(String,String)>),CustomStyle>,
+    key_bytes: usize,
+}
+impl CustomDeltaCache {
+    const MAX_ENTRIES:usize=2048;
+    const MAX_KEY_BYTES:usize=2*1024*1024;
+    const MAX_DELTA_BYTES:usize=64*1024;
+    const MAX_DELTA_PAIRS:usize=64;
+    fn apply(&mut self,base:&CustomStyle,delta:&[(&String,&String)])->CustomStyle {
+        if delta.is_empty(){return base.clone();}
+        let bytes=delta.iter().fold(0usize,|sum,(p,v)|sum.saturating_add(p.len()).saturating_add(v.len()));
+        let key=if delta.len()<=Self::MAX_DELTA_PAIRS && bytes<=Self::MAX_DELTA_BYTES {
+            Some((CustomStyle::as_ptr(base) as usize,delta.iter().map(|(p,v)|((*p).clone(),(*v).clone())).collect::<Vec<_>>()))
+        }else{None};
+        if let Some(found)=key.as_ref().and_then(|key|self.entries.get(key)){return found.clone();}
+        let mut values=(**base).clone();
+        values.extend(delta.iter().map(|(p,v)|((*p).clone(),(*v).clone())));
+        let result=CustomStyle::new(values);
+        if let Some(key)=key {
+            if self.entries.len()<Self::MAX_ENTRIES && self.key_bytes.saturating_add(bytes)<=Self::MAX_KEY_BYTES {
+                self.key_bytes+=bytes;self.entries.insert(key,result.clone());
+            }
+        }
+        result
+    }
+}
+
 const INHERITED: &[&str] = &[
     "color", "font-family", "font-size", "font-style", "font-weight",
     "font-variant", "font-stretch", "line-height", "visibility", "pointer-events",
@@ -2285,8 +2319,10 @@ fn compute_parsed_styles(
     let mut computed: ComputedStyleMap = HashMap::new();
     let mut computed_custom: HashMap<NodeId, CustomStyle> = HashMap::new();
     let custom_initial=CustomStyle::new(registered.iter().filter_map(|(k,r)|r.initial.as_ref().map(|v|(k.clone(),v.clone()))).collect());
-    let reset_registered=registered.values().any(|r|!r.inherits);
+    let non_inherited:Vec<_>=registered.iter().filter(|(_,r)|!r.inherits).collect();
+    let reset_registered=!non_inherited.is_empty();
     let mut custom_bases: HashMap<usize,CustomStyle> = HashMap::new();
+    let mut custom_deltas=CustomDeltaCache::default();
     // Initial styles are independent of document state except for the tag.
     // Cache only within this layout call. Do not retain tenant DOM/CSS.
     let mut initial_by_tag: HashMap<String, BTreeMap<String, String>> = HashMap::new();
@@ -2491,18 +2527,39 @@ fn compute_parsed_styles(
         let custom_base=match parent_custom {
             Some(parent) if !reset_registered=>parent.clone(),
             Some(parent)=>custom_bases.entry(CustomStyle::as_ptr(parent) as usize).or_insert_with(||{
-                let mut base=(*custom_initial).clone();
-                base.extend(parent.iter().filter(|(k,_)|registered.get(*k).map(|r|r.inherits).unwrap_or(true)).map(|(k,v)|(k.clone(),v.clone())));
-                if base==**parent { parent.clone() } else { CustomStyle::new(base) }
+                // Initial values of inherited registrations are already
+                // present in the parent's map. Inspect only non-inherited
+                // registrations; the common already-reset map needs no
+                // full theme clone or equality scan.
+                if !non_inherited.iter().any(|(p,r)|parent.get(*p)!=r.initial.as_ref()) {
+                    return parent.clone();
+                }
+                let mut base=(**parent).clone();
+                for (p,r) in &non_inherited {
+                    if let Some(value)=&r.initial {base.insert((*p).clone(),value.clone());}
+                    else {base.remove(*p);}
+                }
+                CustomStyle::new(base)
             }).clone(),
             None=>custom_initial.clone(),
         };
-        let changed=winners.iter().any(|(p,w)|p.starts_with("--")&&custom_base.get(p)!=Some(&w.value));
-        let custom=if changed {
-            let mut values=(*custom_base).clone();
-            values.extend(winners.iter().filter(|(p,_)|p.starts_with("--")).map(|(p,w)|(p.clone(),w.value.clone())));
-            CustomStyle::new(values)
-        } else { custom_base };
+        let mut delta:Vec<_>=winners.iter().filter(|(p,w)|p.starts_with("--")&&custom_base.get(*p)!=Some(&w.value))
+            .map(|(p,w)|(p,&w.value)).collect();
+        delta.sort_unstable_by(|(a,_),(b,_)|a.cmp(b));
+        let custom=custom_deltas.apply(&custom_base,&delta);
+        if reset_registered {
+            let any_local=delta.iter().any(|(p,_)|registered.get(*p).is_some_and(|r|!r.inherits));
+            let any_inherited=delta.iter().any(|(p,_)|registered.get(*p).is_none_or(|r|r.inherits));
+            // If every change is non-inherited, its projection for the
+            // next child is exactly the previous base. If no change is
+            // non-inherited, the new map is already projected. A mixed
+            // change takes the general reset path lazily on first use.
+            let projected=if !any_local {Some(custom.clone())}
+                else if !any_inherited {Some(custom_base.clone())} else {None};
+            if let Some(projected)=projected {
+                custom_bases.entry(CustomStyle::as_ptr(&custom) as usize).or_insert(projected);
+            }
+        }
 
         // Most properties have no author declaration. Clone a precomputed
         // initial map instead of scanning an expanding property vector and
@@ -2757,6 +2814,44 @@ mod tests {
         let expanded=shared.expanded();
         assert_eq!(expanded[&d]["--theme"],"red");
         assert_eq!(expanded[&d]["--local"],"green");
+    }
+
+    #[test]
+    fn repeated_custom_deltas_share_maps_and_preserve_registered_reset_rules() {
+        let html="<div id=root style='--theme:red;--shared:violet'>\
+            <section id=a class=local><span id=ac></span></section>\
+            <section id=b class=local><span id=bc></span></section>\
+            <section id=c class=mixed><span id=cc></span></section>\
+            <section id=d class=mixed><span id=dc></span></section>\
+            <section id=e></section></div>";
+        let css="@property --local { inherits:false; initial-value:green; }\
+            @property --optional { inherits:false; }\
+            @property --shared { inherits:true; initial-value:yellow; }\
+            .local { --local:blue; --optional:yes; }\
+            .mixed { --theme:blue; --local:blue; --optional:yes; }\
+            span { color:var(--theme); }";
+        let doc=parse_document(html);
+        let find=|name| doc.descendants(doc.root()).into_iter().find(|n|doc.attribute(*n,"id")==Some(name)).unwrap();
+        let shared=compute_document_styles_scoped_shared(&doc,vec![(None,css.to_owned())],Viewport::default());
+        let m=|name|&shared.custom[&find(name)];
+        assert!(CustomStyle::ptr_eq(m("a"),m("b")));
+        assert!(CustomStyle::ptr_eq(m("c"),m("d")));
+        assert!(CustomStyle::ptr_eq(m("root"),m("ac")));
+        assert!(CustomStyle::ptr_eq(m("ac"),m("bc")));
+        assert!(CustomStyle::ptr_eq(m("ac"),m("e")));
+        assert!(CustomStyle::ptr_eq(m("cc"),m("dc")));
+        assert!(!CustomStyle::ptr_eq(m("ac"),m("cc")));
+        for item in ["a","b","c","d"] {
+            assert_eq!(m(item)["--local"],"blue");
+            assert_eq!(m(item)["--optional"],"yes");
+        }
+        for item in ["ac","bc","cc","dc","e"] {
+            assert_eq!(m(item)["--local"],"green");
+            assert!(!m(item).contains_key("--optional"));
+            assert_eq!(m(item)["--shared"],"violet");
+        }
+        assert_eq!(shared.ordinary[&find("ac")]["color"],"rgb(255, 0, 0)");
+        assert_eq!(shared.ordinary[&find("cc")]["color"],"rgb(0, 0, 255)");
     }
 
     #[test]

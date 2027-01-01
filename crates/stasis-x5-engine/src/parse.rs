@@ -107,35 +107,63 @@ impl TransferTree {
 #[derive(Default)]
 struct StyleEncoder {
     pairs: Vec<(String,String)>,
-    pair_ids: HashMap<(String,String),usize>,
+    pair_ids: HashMap<String,HashMap<String,usize>>,
     styles: Vec<Vec<usize>>,
-    style_ids: HashMap<Vec<usize>,usize>,
-    custom_ids: HashMap<usize,Vec<usize>>,
+    style_ids: HashMap<(usize,Vec<usize>),usize>,
+    custom_ids: HashMap<usize,usize>,
+    custom_styles: Vec<Vec<usize>>,
+    custom_style_ids: HashMap<Vec<usize>,usize>,
 }
 impl StyleEncoder {
     fn pair(&mut self,p:&str,v:&str)->usize {
-        let key=(p.to_string(),v.to_string());
-        *self.pair_ids.entry(key.clone()).or_insert_with(||{
-            let id=self.pairs.len(); self.pairs.push(key); id
-        })
+        // Borrow existing strings on the frequent lookup path. Only new
+        // pairs allocate owned keys and append to the stable wire table.
+        if let Some(id)=self.pair_ids.get(p).and_then(|values|values.get(v)) {return *id;}
+        let id=self.pairs.len();
+        self.pairs.push((p.to_string(),v.to_string()));
+        self.pair_ids.entry(p.to_string()).or_default().insert(v.to_string(),id);
+        id
     }
-    fn style(&mut self,ordinary:&BTreeMap<String,String>,custom:Option<&CustomStyle>)->usize {
-        let mut ids=if let Some(custom)=custom {
-            let key=CustomStyle::as_ptr(custom) as usize;
-            if !self.custom_ids.contains_key(&key) {
-                let ids=custom.iter().map(|(p,v)|self.pair(p,v)).collect();
-                self.custom_ids.insert(key,ids);
+    fn custom_style(&mut self,custom:Option<&CustomStyle>)->usize {
+        let key=custom.map(|map|CustomStyle::as_ptr(map) as usize);
+        if let Some(id)=key.and_then(|key|self.custom_ids.get(&key)) {return *id;}
+        let pairs=custom.map(|map|map.iter().map(|(p,v)|self.pair(p,v)).collect::<Vec<_>>()).unwrap_or_default();
+        let id=*self.custom_style_ids.entry(pairs.clone()).or_insert_with(||{
+            let id=self.custom_styles.len();self.custom_styles.push(pairs);id
+        });
+        if let Some(key)=key {self.custom_ids.insert(key,id);}
+        id
+    }
+    fn style<'a>(&mut self,ordinary:impl Iterator<Item=(&'a String,&'a String)>,custom:Option<&CustomStyle>)->usize {
+        // Intern the immutable custom prefix separately from the ordinary
+        // suffix. Different map identities with identical values still
+        // deduplicate by pair IDs. Only distinct full styles concatenate
+        // the potentially very large inherited custom prefix.
+        let custom_id=self.custom_style(custom);
+        let ordinary_ids=ordinary.map(|(p,v)|self.pair(p,v)).collect::<Vec<_>>();
+        match self.style_ids.entry((custom_id,ordinary_ids)) {
+            std::collections::hash_map::Entry::Occupied(entry)=>*entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry)=>{
+                let id=self.styles.len();
+                let mut pairs=self.custom_styles[custom_id].clone();
+                pairs.extend_from_slice(&entry.key().1);
+                self.styles.push(pairs);entry.insert(id);id
             }
-            self.custom_ids[&key].clone()
-        } else { Vec::new() };
-        ids.extend(ordinary.iter().map(|(p,v)|self.pair(p,v)));
-        *self.style_ids.entry(ids.clone()).or_insert_with(||{
-            let id=self.styles.len(); self.styles.push(ids); id
-        })
+        }
     }
     fn finish(self)->Option<TransferStyleTable>{
         if self.styles.is_empty(){None}else{Some(TransferStyleTable {pairs:self.pairs,styles:self.styles})}
     }
+}
+
+/// Display is the only tag-dependent initial value and is always
+/// transferred. Build the remaining wire-elision values once per
+/// document instead of scanning CORE_PROPERTIES and allocating initial
+/// strings on every property of every element.
+fn transfer_initial_values()->BTreeMap<&'static str,String> {
+    CORE_PROPERTIES.iter().filter(|p|**p!="display")
+        .filter_map(|property|initial_value(property,"div").map(|value|(*property,value)))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -163,12 +191,13 @@ fn convert(
     layout: Option<&LayoutTree>,
     count: &mut usize,
     encoder: &mut Option<StyleEncoder>,
+    initials: &BTreeMap<&str,String>,
 ) -> Option<TransferNode> {
     *count += 1;
     let node = doc.get(id)?;
     let children: Vec<TransferNode> = doc
         .children(id).into_iter()
-        .filter_map(|child| convert(doc, child, styles, layout, count,encoder))
+        .filter_map(|child| convert(doc, child, styles, layout, count,encoder,initials))
         .collect();
     let base = TransferNode {
         kind: "element",
@@ -212,26 +241,26 @@ fn convert(
         NodeKind::Element(data) => {
             // Native computed cascade, including initial values and custom properties.
             // Do not let a second guest-side cascade override it.
-            let tag = doc.resolve(data.name);
-            let mut computed = styles.and_then(|map| map.ordinary.get(&id)).map(|style| style.iter()
-                .filter(|(prop,value)| prop.as_str()=="display" || !CORE_PROPERTIES.contains(&prop.as_str()) || initial_value(prop,tag).as_deref() != Some(value.as_str()))
-                .map(|(p,v)|(p.clone(),v.clone())).collect::<BTreeMap<_,_>>());
+            let ordinary=styles.and_then(|map|map.ordinary.get(&id));
             let custom=styles.and_then(|map|map.custom.get(&id));
-            let computed_ref=if let Some(encoder)=encoder.as_mut() {
-                computed.take().map(|ordinary|encoder.style(&ordinary,custom))
+            let included=|(prop,value):&(&String,&String)|initials.get(prop.as_str())!=Some(*value);
+            let (computed,computed_ref)=if let Some(encoder)=encoder.as_mut() {
+                (None,ordinary.map(|style|encoder.style(style.iter().filter(included),custom)))
             }else{
+                let mut computed=ordinary.map(|style|style.iter().filter(included)
+                    .map(|(p,v)|(p.clone(),v.clone())).collect::<BTreeMap<_,_>>());
                 if let (Some(ordinary),Some(custom))=(&mut computed,custom) {
                     ordinary.extend(custom.iter().map(|(p,v)|(p.clone(),v.clone())));
                 }
-                None
+                (computed,None)
             };
             let template = data
                 .template_contents
-                .and_then(|contents| convert(doc, contents, styles, layout, count,encoder))
+                .and_then(|contents| convert(doc, contents, styles, layout, count,encoder,initials))
                 .map(Box::new);
             let shadow = data
                 .shadow_contents
-                .and_then(|contents| convert(doc, contents, styles, layout, count,encoder))
+                .and_then(|contents| convert(doc, contents, styles, layout, count,encoder,initials))
                 .map(Box::new);
             let shadow_mode = data.shadow_mode.clone();
             TransferNode {
@@ -431,10 +460,11 @@ fn transfer_document(doc: &Document, options: TransferOptions, resolver: Option<
     let transfer_styles = if options.with_styles { styles.as_ref() } else { None };
     let mut count = 0usize;
     let mut encoder=compact_styles.then(StyleEncoder::default);
+    let initials=transfer_initial_values();
     let children: Vec<TransferNode> = doc
         .children(doc.root())
         .into_iter()
-        .filter_map(|child| convert(&doc, child, transfer_styles, layout.as_ref(), &mut count,&mut encoder))
+        .filter_map(|child| convert(&doc, child, transfer_styles, layout.as_ref(), &mut count,&mut encoder,&initials))
         .collect();
     TransferTree {
         quirks: match doc.quirks_mode() {
@@ -461,6 +491,45 @@ fn guest_initials_match_native_css() {
     let literal=guest.split("globalThis.__stasisStyleInitials=").nth(1).unwrap().split(';').next().unwrap();
     let actual:BTreeMap<String,String>=serde_json::from_str(literal).unwrap();
     assert_eq!(actual,expected);
+}
+
+#[cfg(test)]
+#[test]
+fn transfer_initial_elision_preserves_tag_dependent_display_and_noncore_values() {
+    let initials=transfer_initial_values();
+    for tag in ["div","span","input","table","svg","custom-element","STYLE"] {
+        for property in CORE_PROPERTIES.iter().copied().chain(["font-stretch","custom-unrecognized"]) {
+            for value in [initial_value(property,tag).unwrap_or_default(),"different".to_string()] {
+                let legacy=property=="display" || !CORE_PROPERTIES.contains(&property)
+                    || initial_value(property,tag).as_deref()!=Some(value.as_str());
+                assert_eq!(initials.get(property)!=Some(&value),legacy,"{tag} {property} {value}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn compact_encoder_preserves_pair_order_and_exact_prefix_deduplication() {
+    let first=CustomStyle::new(BTreeMap::from([("--theme".into(),"red".into()),("--x".into(),"blue".into())]));
+    let same=CustomStyle::new((*first).clone());
+    let second=CustomStyle::new(BTreeMap::from([("--theme".into(),"red".into()),("--x".into(),"green".into())]));
+    let ordinary=BTreeMap::from([("color".to_string(),"red".to_string()),("display".into(),"block".into())]);
+    let mut encoder=StyleEncoder::default();
+    assert_eq!(encoder.style(ordinary.iter(),Some(&first)),0);
+    assert_eq!(encoder.style(ordinary.iter(),Some(&same)),0);
+    assert_eq!(encoder.style(ordinary.iter(),Some(&second)),1);
+    let mut changed=ordinary.clone();changed.insert("color".into(),"blue".into());
+    assert_eq!(encoder.style(changed.iter(),Some(&first)),2);
+    assert_eq!(encoder.style(ordinary.iter(),None),3);
+    let empty=CustomStyle::new(BTreeMap::new());
+    assert_eq!(encoder.style(ordinary.iter(),Some(&empty)),3);
+    let table=encoder.finish().unwrap();
+    assert_eq!(table.pairs,vec![
+        ("--theme".into(),"red".into()),("--x".into(),"blue".into()),("color".into(),"red".into()),
+        ("display".into(),"block".into()),("--x".into(),"green".into()),("color".into(),"blue".into()),
+    ]);
+    assert_eq!(table.styles,vec![vec![0,1,2,3],vec![0,4,2,3],vec![0,1,5,3],vec![2,3]]);
 }
 
 /// Build the native arena directly from the live guest tree, never via HTML.

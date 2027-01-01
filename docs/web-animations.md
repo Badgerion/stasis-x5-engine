@@ -51,3 +51,16 @@ zero-duration callbacks, and rejection of unsupported inputs.
 
 This is not complete Web Animations API support, a compositor, CSS
 animation/transition parity, or proof of the full Mermaid workflow.
+
+### Computed opacity range
+
+The genuine deployed Mermaid Svelte transition emits opacity keyframes
+outside [0,1] when its easing overshoots. CSS Color 4 specifies that these
+are valid specified values and clamp in computed values; rejecting them
+stopped the real diagram update after the editor had accepted the keyboard
+edit. The bounded numeric parser now retains authored number/percentage
+opacity keyframes and clamps their computed numeric values, without
+relaxing any general size, property or animation budget. A focused cold
+regression preserves authored -0.2/120%, computed 0→0.5→1 and inline style
+identity. Four targeted animation tests passed. See
+https://www.w3.org/TR/css-color-4/#transparency.

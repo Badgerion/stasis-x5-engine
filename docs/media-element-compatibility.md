@@ -248,3 +248,95 @@ observation fixes, then run the stronger multiline predicate (actual
 Monaco visible range including lines 1–2, at least two rendered view lines,
 positive layout height, real SVG labels/paths/groups and another edit
 following fresh cold restoration).
+
+## Responsive multiline editor and actual SVG continuation
+
+The next packaged-portable candidate combined the real MQ4 viewport
+media range evaluator, column flex cross-size measurement, compact
+style transfer, bounded exact native layout result cache, and
+per-cascade custom-property reuse. The previous 1280×800 capture
+computed a collapsed 380×5 Monaco editor with only line 1 mounted:
+desktop `sm:flex` rules were not applied, and the mobile navigation
+grid consumed 709.64 of the available 800 pixels. The responsive
+range and flex fixes restore real Monaco geometry (378×161) and all
+seven original visible/rendered lines without an application sizing
+override. See the [native layout performance evidence](live-layout.md#exact-responsive-editor-layout-performance).
+
+A former strict edit had a genuine runtime failure in the app's
+Svelte animation transition: `Animation opacity outside bounds`
+on valid authored overshoot. Computed opacity now clamps per CSS
+Color rules while retaining authored keyframes; see
+[Web Animations](web-animations.md). With that fix, a separate apparent
+graph failure was a **test false negative**, not a missing rendered
+diagram: the actual SVG used adjacent tspan line elements, whose
+standard DOM `textContent` concatenated `Stasischeckpoint` and
+`Snapshotretained`. The strict gate now reconstructs each separate
+SVG label from its real direct tspan line groups, records raw SVG
+text and span coordinates, checks actual nonempty path data, requires
+placement in Mermaid's original preview `#container`, and preserves
+SVG/path object references and exact label/path data across a cold
+process. It never takes diagram labels from the edited model or
+merely strips whitespace across unrelated text elements.
+
+The fresh packaged run used the exact captured public Mermaid HTML
+(SHA-256 `c3f69349e1684ce552fd8ef8334713b2d91342719a2cf4fbf4f4600f96aaa003`)
+and its original 272 module requests. No app source, CSS, editor
+geometry or rendering functions were replaced. The new image boot
+mounted one Monaco editor, 62 SVGs (including icons) and one textarea:
+first actual tick 134.181 s under shared test load, full boot
+checkpoint 25,459,836 bytes from 162,856,960 bytes of guest memory,
+no step errors, network requests or unhandled rejections.
+
+The actual welcome-overlay button was clicked. The original Monaco
+keyboard command edited the two-line source to
+`flowchart TD\n A[Stasis checkpoint] --> B[Snapshot retained]` while
+preserving its CRLF convention. Both edited visual lines were
+rendered and visible. The new actual `graph-3` SVG contained two
+distinct text labels, each with real tspan lines at y=-1.75 and12.25,
+two nonempty path d attributes, and seven groups. The strict freeze
+reported `MERMAID_EDITOR_FROZEN` (PID 19, 30,101,533 bytes).
+
+A different Node process (PID 28) restored that edited image in
+13.353 s. The exact first graph's label elements, coordinates and path
+strings compared equal, its SVG and path object references remained
+identical, it was still in the real preview container, and the
+original editor, model and DOM node were identical. A second real
+multiline keyboard command produced the distinct `graph-4` SVG in
+the same preview with the new labels `Stasis restored` and
+`Cold continuation`, two nonempty paths and seven groups, while
+both new editor lines were rendered and visible at 378×161.
+The original single-edge topology produced the same path geometry
+with new SVG identity and labels. The exact result was
+`MERMAID_EDITOR_COLD_PASS`, no console errors/warnings, unhandled
+promise rejections, new module requests or network requests.
+This is an actual multiline editor/diagram generation and
+fresh-process continuation pass, not general SVG rasterization,
+media decoding or full browser parity.
+
+Reproduction from one unchanged public asset capture:
+
+```sh
+node bench/realworld/probe.mjs mermaid freeze --first-editor-checkpoint
+node bench/realworld/mermaid-editor-gate.mjs freeze
+node bench/realworld/mermaid-editor-gate.mjs restore
+```
+
+Set `STASIS_REALWORLD_TRACE=1 STASIS_REALWORLD_TRACE_LAYOUT=1` for
+actual packaged native layout timings and exact per-engine cache
+telemetry. The opt-in `--ready` first-edit retry uses only the genuine
+pre-edit checkpoint made by the exact same guest image.
+
+Exact artifact identity for the recorded run:
+
+- Guest image ABI `guest-wasm-quickjs-2`, fingerprint
+  `521294818e4aa365b6d61e0a8073af960b37ba22a8c9b07a1fc5668e5bb7eda0`.
+- Guest WASM SHA-256
+  `2710eb2318291817d8551e3bd1ac8dcc3f9171f0d95d6af7eada549db05009c3`;
+  guest bootstrap source `assets/guest.js` SHA-256
+  `039380c12853616e10ab113c1eaa004bc82d8fbc1c6e21e299742e78b4ebd05a`.
+- Packaged portable layout WASM SHA-256
+  `6fffdc8300a7591ff5e588a1fba61e9d126564449d61e19a214c670a3c829278`.
+- Edited full snapshot SHA-256
+  `d67fd0ba02a8bd43d494361b57c4253fd020ee933a68e0944a0bd2c2d65e30a0`,
+  30,101,533 serialized bytes / 321,781,760 guest linear-memory bytes.
+  This is not an aggregate process RSS or production memory certification.

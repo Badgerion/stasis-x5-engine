@@ -28,7 +28,7 @@ API is an explicit follow-up, not a silent pass.
   iframe initialization and real interactive gallery/Sandpack preview.
 - [x] Dillinger: bounded native layout transport, actual Monaco keyboard
   editing, Markdown preview update, cold restore and additional edit.
-- [ ] Mermaid Live: standards-aware media interfaces and actual editor /
+- [x] Mermaid Live: standards-aware media interfaces and actual editor /
   diagram workflow; do not claim media decoding without a decoder.
 - [x] JS Paint: window relationship and accurate drawing/geometry; preserve
   Excalidraw's strict painted-pixel regression.
@@ -66,6 +66,13 @@ optional es-module-shims capture denials (native import maps are used); no
 other logs or unhandled rejections. The Svelte gate recovered one bounded
 microtask checkpoint error per compile phase. These are feature-level proofs,
 not clean browser parity or unrestricted host access.
+
+The strict original Mermaid Live gate on the matching performance + opacity
+runtime also passed: original keyboard edit generated real SVG graph-3,
+30,101,533-byte snapshot, exact original editor/model/node and SVG/path
+identities in the deployed preview after cold restoration, second edit
+created graph-4 and actual new label elements, no logs/rejections or new
+requests. See [strict Mermaid evidence](media-element-compatibility.md).
 
 ## Production engine hardening
 
