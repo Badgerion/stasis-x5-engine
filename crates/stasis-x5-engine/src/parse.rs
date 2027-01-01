@@ -5,10 +5,10 @@
 //! The guest stays authoritative for mutation, listeners, and snapshots,
 //! so the snapshot format and dirty-page diff are unchanged.
 
-use crate::native::css::{compute_document_styles_scoped, initial_value, ComputedStyleMap, CORE_PROPERTIES};
+use crate::native::css::{compute_document_styles_scoped_with_viewport, initial_value, ComputedStyleMap, CORE_PROPERTIES};
 use crate::native::dom::{Document, Namespace, NodeId, NodeKind, QuirksMode, Doctype};
 use crate::native::html::parse_document;
-use crate::native::layout::{layout_document, ColumnRule, Geometry, LayoutTree, Viewport};
+use crate::native::layout::{layout_document, ColumnRule, Geometry, LayoutTree, TextFragment, Viewport};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -38,6 +38,8 @@ pub struct TransferNode {
     pub column_rules: Vec<ColumnRule>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub geometry: Option<Geometry>,
+    #[serde(rename = "textFragments", skip_serializing_if = "Vec::is_empty")]
+    pub text_fragments: Vec<TextFragment>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -100,6 +102,7 @@ fn convert(
             .and_then(|tree| tree.column_rules.get(&id).cloned())
             .unwrap_or_default(),
         geometry: layout.and_then(|tree| tree.get(id).copied()),
+        text_fragments: layout.and_then(|tree| tree.text_fragments.get(&id).cloned()).unwrap_or_default(),
     };
     Some(match &node.kind {
         NodeKind::Document => TransferNode { kind: "document", ..base },
@@ -296,7 +299,7 @@ fn transfer_document(doc: &Document, options: TransferOptions, resolver: Option<
             }
             sheets
         };
-        Some(compute_document_styles_scoped(doc, sheets))
+        Some(compute_document_styles_scoped_with_viewport(doc, sheets, options.viewport))
     } else {
         None
     };

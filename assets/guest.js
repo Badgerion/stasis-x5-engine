@@ -14,12 +14,20 @@ globalThis.setInterval = function (fn, ms) { return __stasisSchedule(fn, ms, tru
 globalThis.clearTimeout = function (id) { globalThis.__stasisTimers = globalThis.__stasisTimers.filter(t => t.id !== id); };
 globalThis.clearInterval = globalThis.clearTimeout;
 globalThis.__stasisRunTimers = function () {
+  // A host tick is a cooperative task checkpoint, not an unbounded
+  // event loop. Select the due work once at entry: if a callback takes
+  // a long time, its newly queued timer/RAF must not keep the same tick
+  // running indefinitely. New timers and not-yet-due timers remain in
+  // the snapshotable queue for the following checkpoint.
+  const cutoff = __stasisNow();
+  const ready = globalThis.__stasisTimers.filter(t => t.due <= cutoff)
+    .sort((a, b) => a.due - b.due || a.id - b.id);
   let fired = 0;
-  for (let guard = 0; guard < 10000; guard++) {
-    const now = __stasisNow();
-    const due = globalThis.__stasisTimers.filter(t => t.due <= now).sort((a, b) => a.due - b.due || a.id - b.id)[0];
-    if (!due) break;
-    if (due.interval) due.due = now + due.interval;
+  for (const due of ready) {
+    if (fired >= 10000) break;
+    // An earlier callback may have cancelled this timer.
+    if (!globalThis.__stasisTimers.includes(due)) continue;
+    if (due.interval) due.due = Math.max(cutoff, __stasisNow()) + due.interval;
     else globalThis.__stasisTimers = globalThis.__stasisTimers.filter(t => t.id !== due.id);
     due.fn.apply(null, due.args);
     fired++;
@@ -378,9 +386,22 @@ globalThis.dispatchEvent = function (event) { return dispatchEventImpl(globalThi
 const __stasisObservers = [];
 let __stasisSuppressMutations = 0;
 globalThis.__stasisLayoutDirty = false;
+// Only changes to the serialized active document can affect native
+// layout. Template contents have a separate owner edge: they are inert
+// in the live DOM but are carried in Stasis's structured transfer.
+function __stasisInLayoutTree(node) {
+  for (let n=node;n;n=n.parentNode || (n.nodeType===11 && (n.host || n._templateHost))) {
+    if (n===globalThis.document) return true;
+  }
+  return false;
+}
 function queueMutation(record) {
   if (__stasisSuppressMutations > 0) return;
-  __stasisInvalidateLayout();
+  const unchanged = record.type === 'attributes' &&
+    record.target.getAttribute(record.attributeName) === record.oldValue;
+  if (!unchanged && __stasisInLayoutTree(record.target)) __stasisInvalidateLayout();
+  // Same-value attribute assignments still produce MutationRecords;
+  // layout invalidation is independent of the observation contract.
   for (const observer of __stasisObservers.slice()) {
     for (const entry of observer._targets) {
       const opts = entry.options;
@@ -676,7 +697,7 @@ StasisNode.DOCUMENT_NODE = 9; StasisNode.DOCUMENT_FRAGMENT_NODE = 11;
 class StasisText extends StasisNode {
   constructor(data) { super(3); this.data = String(data); this.nodeName = '#text'; }
   get data() { return this._data; }
-  set data(v) { const old = this._data; this._data = String(v); if (old !== undefined && old !== this._data) queueMutation({type:"characterData",target:this,oldValue:old,addedNodes:[],removedNodes:[],attributeName:null}); }
+  set data(v) { const old = this._data; this._data = String(v); if (old !== undefined && old !== this._data) { this._textFragments=null; queueMutation({type:"characterData",target:this,oldValue:old,addedNodes:[],removedNodes:[],attributeName:null}); } }
   get textContent() { return this.data; }
   set textContent(v) { this.data = v == null ? "" : String(v); }
   get length() { return this.data.length; }
@@ -788,7 +809,7 @@ class StasisStyleDeclaration {
   _sync() {
     if (!this._el) return;
     const text = this.cssText;
-    const old = this._el._attrs.style || null;
+    const old = this._el.getAttribute("style");
     if (text) this._el._attrs.style = text; else delete this._el._attrs.style;
     queueMutation({ type: "attributes", target: this._el, attributeName: "style", oldValue: old, addedNodes: [], removedNodes: [] });
   }
@@ -867,6 +888,8 @@ function initElementFields(el, tag, doc) {
   if (el.tagName === 'TEMPLATE' && !el.content) {
     el.content = new StasisDocumentFragment();
     el.content.ownerDocument = doc || null;
+    // Internal ownership edge for structured-layout invalidation only.
+    el.content._templateHost = el;
   }
   if (doc) el.ownerDocument = doc;
   return el;
@@ -1016,7 +1039,7 @@ class StasisElement extends StasisNode {
     root.mode = mode;
     root.ownerDocument = this.ownerDocument;
     this._shadowRoot = root;
-    if (!__stasisSuppressMutations) __stasisInvalidateLayout();
+    if (!__stasisSuppressMutations && __stasisInLayoutTree(this)) __stasisInvalidateLayout();
     return root;
   }
   get shadowRoot() {
@@ -2224,6 +2247,105 @@ class StasisNodeIterator {
   detach() {}
 }
 
+// CSSOM Range geometry is computed from the native text run quads and UTF-16
+// cluster edges, then mapped to the viewport using the same scrolling rules
+// as element geometry. No synthetic average character widths.
+function __stasisRangeRect(x,y,width,height) {
+  const rect={x,y,left:x,top:y,right:x+width,bottom:y+height,width,height};
+  rect.toJSON=function(){return {x,y,left:x,top:y,right:x+width,bottom:y+height,width,height};};
+  return rect;
+}
+function __stasisRangeRectList(rects) {
+  Object.defineProperty(rects,'item',{value:i=>rects[i]||null,enumerable:false});
+  return rects;
+}
+function __stasisRangeScroll(node) {
+  let x=0,y=0,fixed=false;
+  for(let n=node;n;) {
+    if(n._computedStyle&&n._computedStyle.position==='fixed') fixed=true;
+    n=n.parentNode||n.host;
+    if(n&&n.nodeType===1&&n._geometry){
+      x+=Math.min(n._scrollLeft||0,Math.max(0,n._geometry.scrollWidth-n._geometry.clientWidth));
+      y+=Math.min(n._scrollTop||0,Math.max(0,n._geometry.scrollHeight-n._geometry.clientHeight));
+    }
+  }
+  if(!fixed){x+=globalThis.scrollX||0;y+=globalThis.scrollY||0;}
+  return [x,y];
+}
+function __stasisRangeTextRects(node,start,end) {
+  const fragments=node._textFragments||[];
+  if(!node.isConnected||!fragments.length) return [];
+  const scroll=__stasisRangeScroll(node), out=[];
+  let prevVertical=false;
+  const rectFor=(f,a,b)=>{
+    const q=f.quad, p=(i,t)=>[q[i][0]+(q[i+2][0]-q[i][0])*t,q[i][1]+(q[i+2][1]-q[i][1])*t];
+    const points=[p(0,a),p(1,a),p(0,b),p(1,b)];
+    const xs=points.map(v=>v[0]),ys=points.map(v=>v[1]);
+    const x=Math.min(...xs),y=Math.min(...ys);
+    return __stasisRangeRect(x-scroll[0],y-scroll[1],Math.max(...xs)-x,Math.max(...ys)-y);
+  };
+  if(start===end){
+    // At a shared boundary prefer the following run (e.g. next wrapped
+    // line); a point in omitted collapsed whitespace uses the closest
+    // rendered neighboring boundary.
+    let chosen=null,edge=null,best=Infinity;
+    for(const f of fragments){
+      for(const e of f.edges){
+        const dist=Math.abs(start-e[0]);
+        if(dist<best || (dist===best&&e[0]===start&&e===f.edges[0])){
+          chosen=f;edge=e;best=dist;
+        }
+      }
+    }
+    return chosen?[rectFor(chosen,edge[1],edge[1])]:[];
+  }
+  for(const f of fragments){
+    const edges=f.edges;
+    if(edges.length<2||start>=edges[edges.length-1][0]||end<=edges[0][0]) continue;
+    // Selection touching part of a shaped glyph cluster includes that
+    // glyph in its entirety. UTF-16 surrogate pairs are not split in two.
+    let a=0,b=edges.length-1;
+    while(a+1<edges.length&&edges[a+1][0]<=start)a++;
+    while(b>0&&edges[b-1][0]>=end)b--;
+    if(a>=b)continue;
+    const r=rectFor(f,edges[a][1],edges[b][1]);
+    const vertical=Math.abs(f.quad[2][1]-f.quad[0][1])>Math.abs(f.quad[2][0]-f.quad[0][0]);
+    // Adjacent words/spaces of a single text node form one line fragment.
+    // Do not union distinct lines or separated bidi runs.
+    const prev=out[out.length-1], near=(v,w)=>Math.abs(v-w)<0.01;
+    if(prev&&!vertical&&!prevVertical&&near(prev.top,r.top)&&near(prev.height,r.height)&&
+        (near(prev.right,r.left)||near(r.right,prev.left))) {
+      const x=Math.min(prev.left,r.left),right=Math.max(prev.right,r.right);
+      out[out.length-1]=__stasisRangeRect(x,r.top,right-x,r.height);
+    } else if(prev&&vertical&&prevVertical&&near(prev.left,r.left)&&near(prev.width,r.width)&&
+        (near(prev.bottom,r.top)||near(r.bottom,prev.top))) {
+      // Vertical text runs.
+      const y=Math.min(prev.top,r.top),bottom=Math.max(prev.bottom,r.bottom);
+      out[out.length-1]=__stasisRangeRect(r.left,y,r.width,bottom-y);
+    } else out.push(r);
+    prevVertical=vertical;
+  }
+  return out;
+}
+function __stasisRangeLength(node) { return node.nodeType===3||node.nodeType===8?node.data.length:node.childNodes.length; }
+// Compare boundary points in the same DOM tree (including ShadowRoot).
+function __stasisRangeCompare(a,ao,b,bo) {
+  if(a===b) return Math.sign(ao-bo);
+  const path=n=>{const p=[];while(n){p.push(n);n=n.parentNode;}return p.reverse();};
+  const ap=path(a),bp=path(b);
+  let i=0;
+  while(i<ap.length&&i<bp.length&&ap[i]===bp[i])i++;
+  if(!i)return NaN;
+  if(i===ap.length)return ao<=a.childNodes.indexOf(bp[i])?-1:1;
+  if(i===bp.length)return bo<=b.childNodes.indexOf(ap[i])?1:-1;
+  return Math.sign(ap[i-1].childNodes.indexOf(ap[i])-ap[i-1].childNodes.indexOf(bp[i]));
+}
+function __stasisRangeOffset(node,offset) {
+  const n=Number(offset);
+  if(!node||node.nodeType===10) throw new Error('InvalidNodeTypeError: invalid range boundary');
+  if(!Number.isInteger(n)||n<0||n>__stasisRangeLength(node)) throw new Error('IndexSizeError: invalid range offset');
+  return n;
+}
 // ---- Range and Selection (minimal, documented) ----
 // Supports setStart/setEnd/selectNode/selectNodeContents/collapse,
 // commonAncestorContainer, toString, and extract/clone/delete contents when
@@ -2231,11 +2353,21 @@ class StasisNodeIterator {
 // node. Cross-parent partial extraction throws rather than approximating.
 class StasisRange {
   constructor() {
-    this.startContainer = null; this.startOffset = 0;
-    this.endContainer = null; this.endOffset = 0;
+    this.startContainer = globalThis.document || null; this.startOffset = 0;
+    this.endContainer = this.startContainer; this.endOffset = 0;
   }
-  setStart(node, offset) { this.startContainer = node; this.startOffset = offset; }
-  setEnd(node, offset) { this.endContainer = node; this.endOffset = offset; }
+  setStart(node, offset) {
+    offset=__stasisRangeOffset(node,offset);
+    this.startContainer=node;this.startOffset=offset;
+    if(!this.endContainer||rootOf(node)!==rootOf(this.endContainer)||
+        __stasisRangeCompare(node,offset,this.endContainer,this.endOffset)>0) this.collapse(true);
+  }
+  setEnd(node, offset) {
+    offset=__stasisRangeOffset(node,offset);
+    this.endContainer=node;this.endOffset=offset;
+    if(!this.startContainer||rootOf(node)!==rootOf(this.startContainer)||
+        __stasisRangeCompare(this.startContainer,this.startOffset,node,offset)>0) this.collapse(false);
+  }
   setStartBefore(node) { this.setStart(node.parentNode, node.parentNode.childNodes.indexOf(node)); }
   setStartAfter(node) { this.setStart(node.parentNode, node.parentNode.childNodes.indexOf(node) + 1); }
   setEndBefore(node) { this.setEnd(node.parentNode, node.parentNode.childNodes.indexOf(node)); }
@@ -2243,7 +2375,7 @@ class StasisRange {
   selectNode(node) { this.setStartBefore(node); this.setEndAfter(node); }
   selectNodeContents(node) {
     this.setStart(node, 0);
-    this.setEnd(node, node.nodeType === 3 ? node.data.length : node.childNodes.length);
+    this.setEnd(node, __stasisRangeLength(node));
   }
   collapse(toStart) {
     if (toStart) { this.endContainer = this.startContainer; this.endOffset = this.startOffset; }
@@ -2299,6 +2431,41 @@ class StasisRange {
     return frag;
   }
   deleteContents() { this.extractContents(); }
+  getClientRects() {
+    __stasisEnsureLayout();
+    const start=this.startContainer,end=this.endContainer,common=this.commonAncestorContainer;
+    if(!common||!common.isConnected)return __stasisRangeRectList([]);
+    if(start===end&&start.nodeType===3)
+      return __stasisRangeRectList(__stasisRangeTextRects(start,this.startOffset,this.endOffset));
+    if(this.collapsed)return __stasisRangeRectList([]);
+    const so=this.startOffset,eo=this.endOffset,out=[];
+    const beforeEnd=(n,o)=>__stasisRangeCompare(n,o,end,eo)<0;
+    const afterStart=(n,o)=>__stasisRangeCompare(start,so,n,o)<0;
+    const visit=(node,parentSelected)=>{
+      const p=node.parentNode,i=p?p.childNodes.indexOf(node):-1;
+      if(node!==common&&(!afterStart(p,i+1)||!beforeEnd(p,i)))return;
+      const selected=node!==common&&__stasisRangeCompare(start,so,p,i)<=0&&
+        __stasisRangeCompare(p,i+1,end,eo)<=0;
+      if(node.nodeType===3){
+        const a=node===start?so:0,b=node===end?eo:node.data.length;
+        if(a<b)for(const r of __stasisRangeTextRects(node,a,b))out.push(r);
+        return;
+      }
+      if(node.nodeType===1&&selected&&!parentSelected)out.push(...node.getClientRects());
+      for(const child of node.childNodes)visit(child,parentSelected||selected);
+    };
+    visit(common,false);
+    return __stasisRangeRectList(out);
+  }
+  getBoundingClientRect() {
+    const rects=this.getClientRects();
+    if(!rects.length)return __stasisRangeRect(0,0,0,0);
+    const visible=rects.filter(r=>r.width>0&&r.height>0);
+    if(!visible.length)return rects[0];
+    let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity;
+    for(const r of visible){left=Math.min(left,r.left);top=Math.min(top,r.top);right=Math.max(right,r.right);bottom=Math.max(bottom,r.bottom);}
+    return __stasisRangeRect(left,top,right-left,bottom-top);
+  }
   cloneRange() {
     const r = new StasisRange();
     r.startContainer = this.startContainer; r.startOffset = this.startOffset;
@@ -2583,7 +2750,11 @@ globalThis.getSelection = function () { return globalThis.document.getSelection(
 globalThis.__stasisLoadTransfer = function (tree) {
   const doc = globalThis.document;
   function build(node) {
-    if (node.kind === 'text') return doc.createTextNode(node.text || '');
+    if (node.kind === 'text') {
+      const text=doc.createTextNode(node.text||'');
+      if(node.textFragments)text._textFragments=node.textFragments;
+      return text;
+    }
     if (node.kind === 'comment') return doc.createComment(node.text || '');
     if (node.kind === 'doctype') {
       const dt = new StasisNode(10);
@@ -3008,20 +3179,25 @@ globalThis.__stasisSerializeForRelayout = function () {
     stylesheets:doc._stylesheetSources||{},nativeTransferred:!!doc._nativeLayoutInitialized,dirty:!!globalThis.__stasisLayoutDirty};
 };
 // Apply a fresh transfer tree's geometry/computed styles onto the
-// existing guest nodes, matched by element-child path and tag name.
+// existing guest nodes, matched by child path, kind and element name.
 // Node identity, listeners, and application state are untouched.
 globalThis.__stasisApplyGeometry = function (tree) {
   const doc = globalThis.document;
   let applied = 0;
   let mismatches = 0;
   function applyChildren(transferNodes, guestParent) {
-    const transferEls = (transferNodes || []).filter(n => n.kind === 'element');
-    const guestEls = guestParent.children || [];
-    const count = Math.max(transferEls.length, guestEls.length);
-    for (let i = 0; i < count; i++) {
-      const t = transferEls[i];
-      const g = guestEls[i];
-      if (!t || !g || String(t.name).toLowerCase() !== g.localName) {
+    const nodes=transferNodes||[], guests=guestParent.childNodes||[];
+    const count=Math.max(nodes.length,guests.length);
+    for(let i=0;i<count;i++){
+      const t=nodes[i],g=guests[i];
+      if(!t||!g){mismatches++;continue;}
+      if(t.kind==='text'&&g.nodeType===3){
+        if(t.text!==g.data){mismatches++;g._textFragments=null;continue;}
+        g._textFragments=t.textFragments||null;
+        continue;
+      }
+      if((t.kind==='comment'&&g.nodeType===8)||(t.kind==='doctype'&&g.nodeType===10))continue;
+      if(t.kind!=='element'||g.nodeType!==1||String(t.name).toLowerCase()!==g.localName.toLowerCase()){
         mismatches++;
         continue;
       }

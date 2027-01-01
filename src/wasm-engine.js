@@ -11,7 +11,7 @@
 import { networkMethods } from './network.js';
 import { readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { nativeLayout } from './native-layout.js';
+import { createNativeLayoutProvider, nativeLayout } from './native-layout.js';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import {
@@ -84,7 +84,7 @@ async function makeInstance(slot, options = {}) {
         }
         const args = JSON.parse(Buffer.from(memory.buffer, argsPtr, argsLen).toString('utf8') || '[]');
         const names = Object.keys(slot.host || {}).sort();
-        const fn = id === -2 ? secureRandomBytes : id === -1 ? (slot.layoutProvider || nativeLayout) : slot.host[names[id]];
+        const fn = id === -2 ? secureRandomBytes : id === -1 ? (slot.layoutProvider || slot.defaultLayoutProvider || nativeLayout) : slot.host[names[id]];
         let result;
         try {
           if (typeof fn !== 'function') throw new Error(`unknown host id ${id}`);
@@ -160,6 +160,9 @@ export function baseImageInfo(bytes) {
 class Engine {
   constructor({ inst, slot, base = null, poolRecord = null }) {
     this._inst = inst; this._slot = slot; this._base = base;
+    // The default native provider never survives a tenant lifecycle.
+    // Custom host providers keep their existing caller-defined lifetime.
+    slot.defaultLayoutProvider = slot.layoutProvider ? null : createNativeLayoutProvider();
     this._poolRecord = poolRecord; this._disposed = false; this._poisoned = false; this._evaluating = false; this.lastFreezeStats = null;
   }
   get _host() { return this._slot.host; }
@@ -171,6 +174,7 @@ class Engine {
   get poisoned() { return this._poisoned; }
   _discardTrapped() {
     this._poisoned = true;
+    this._slot.defaultLayoutProvider = null;
     if (this._poolRecord) {
       const r = this._poolRecord;
       this._poolRecord = null;
@@ -209,7 +213,8 @@ class Engine {
   }
   tick() { return this.eval('__stasisRunTimers()'); }
   loadNativeDocument(html, { viewport, stylesheets = {} } = {}) {
-    const tree = (this._slot.layoutProvider || nativeLayout)(String(html), viewport, { stylesheets, nativeTransferred:false });
+    this._assertUsable();
+    const tree = (this._slot.layoutProvider || this._slot.defaultLayoutProvider || nativeLayout)(String(html), viewport, { stylesheets, nativeTransferred:false });
     return this.eval('globalThis.__stasisLoadTransfer('+JSON.stringify(tree)+')');
   }
   registerModules(sources, base) {
@@ -295,6 +300,7 @@ class Engine {
     if (this._disposed) return;
     if (this._evaluating) throw new StasisSnapshotError("guest-reentrant", "cannot dispose an executing engine");
     this._disposed = true;
+    this._slot.defaultLayoutProvider = null;
     if (this._poolRecord) { const r = this._poolRecord; this._poolRecord = null; r.pool._checkin(r.record); }
     this._inst = null;
   }
@@ -467,12 +473,14 @@ export class StasisPool {
     return record;
   }
   _discard(record) {
+    record.slot.defaultLayoutProvider = null;
     this._checkedOut.delete(record);
     if (record.timer) clearTimeout(record.timer);
     if (!record.ephemeral) this._total = Math.max(0, this._total - 1);
     this._stats.disposedInstances++;
   }
   _checkin(record) {
+    record.slot.defaultLayoutProvider = null;
     this._stats.checkins++;
     this._checkedOut.delete(record);
     if (record.inst.memory.buffer.byteLength !== this.memoryBytes) { if (!record.ephemeral) this._total--; this._stats.disposedInstances++; return; }

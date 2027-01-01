@@ -7,6 +7,7 @@
 //! core never touches the network itself.
 
 use super::dom::{Document, Namespace, NodeId, NodeKind};
+use super::layout::{resolve_css_length, Viewport};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2086,6 +2087,71 @@ pub fn compute_document_styles_with(
     }
 }
 
+/// Index on one *mandatory* simple selector in each selector's subject
+/// (rightmost compound). This is a pruning step only; matches, specificity,
+/// scope checks and cascade ranking still use the complete original rule.
+/// A selector with no exact mandatory key is always considered. Rule lists
+/// may have multiple keys; candidates are deduplicated in original order.
+#[derive(Default)]
+struct RuleIndex<'a> {
+    ids: HashMap<&'a str, Vec<usize>>,
+    classes: HashMap<&'a str, Vec<usize>>,
+    tags: HashMap<String, Vec<usize>>,
+    attrs: HashMap<&'a str, Vec<usize>>,
+    unkeyed: Vec<usize>,
+}
+
+impl<'a> RuleIndex<'a> {
+    fn new(rules: &'a [Rule]) -> Self {
+        let mut index = Self::default();
+        for (i, rule) in rules.iter().enumerate() {
+            for selector in &rule.selectors {
+                let Some(subject) = selector.compounds.last() else {
+                    index.unkeyed.push(i);
+                    continue;
+                };
+                if let Some(id) = &subject.id {
+                    index.ids.entry(id).or_default().push(i);
+                } else if let Some(class) = subject.classes.first() {
+                    index.classes.entry(class).or_default().push(i);
+                } else if let Some(tag) = &subject.tag {
+                    index.tags.entry(tag.to_ascii_lowercase()).or_default().push(i);
+                } else if let Some(attr) = subject.attributes.first() {
+                    index.attrs.entry(&attr.name).or_default().push(i);
+                } else {
+                    index.unkeyed.push(i);
+                }
+            }
+        }
+        index
+    }
+
+    fn candidates(&self, doc: &Document, id: NodeId, tag: &str) -> Vec<usize> {
+        let mut candidates = self.unkeyed.clone();
+        if let Some(value) = doc.attribute(id, "id") {
+            if let Some(rules) = self.ids.get(value) { candidates.extend_from_slice(rules); }
+        }
+        if !self.classes.is_empty() {
+            for class in doc.attribute(id, "class").unwrap_or("").split_whitespace() {
+                if let Some(rules) = self.classes.get(class) { candidates.extend_from_slice(rules); }
+            }
+        }
+        if let Some(rules) = self.tags.get(tag) { candidates.extend_from_slice(rules); }
+        if !self.attrs.is_empty() {
+            if let Some(data) = doc.element(id) {
+                for attr in &data.attributes {
+                    if let Some(rules) = self.attrs.get(doc.resolve(attr.name)) {
+                        candidates.extend_from_slice(rules);
+                    }
+                }
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        candidates
+    }
+}
+
 /// Sheets carry their shadow scope: None for document sheets,
 /// Some(host) for style elements inside that host's shadow tree.
 /// Document rules never match inside a shadow tree; shadow rules
@@ -2094,17 +2160,105 @@ pub fn compute_document_styles_scoped(
     doc: &Document,
     sheets: Vec<(Option<NodeId>, String)>,
 ) -> ComputedStyleMap {
-    let mut rules: Vec<Rule> = Vec::new();
-    let mut layers: Vec<String> = Vec::new();
-    for (scope, css) in &sheets {
-        let mut parsed = parse_stylesheet_layered(css, rules.len(), &mut layers);
-        for rule in parsed.iter_mut() {
-            rule.scope = *scope;
-        }
-        rules.extend(parsed);
+    compute_document_styles_scoped_with_viewport(doc,sheets,Viewport::default())
+}
+
+/// Resolve inherited font-relative values in the actual layout viewport.
+pub fn compute_document_styles_scoped_with_viewport(
+    doc: &Document,
+    sheets: Vec<(Option<NodeId>, String)>,
+    viewport: Viewport,
+) -> ComputedStyleMap {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // A private WASM layout instance can reuse parsed sheets during
+        // a single engine lifecycle. The key includes order, exact CSS,
+        // and shadow scope IDs (which can change when the arena changes).
+        // CSS conditions here are independent of viewport; any future
+        // viewport-dependent parsing must extend this key. No computed
+        // styles, DOM, or geometry are cached.
+        return PARSED_SHEETS.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if let Some(parsed) = cache.as_ref() {
+                if parsed.sheets == sheets {
+                    return compute_parsed_styles(doc, parsed, true, viewport);
+                }
+            }
+            // Drop old entry before parsing so repeated replacements
+            // don't retain a sequence of large parsed sheets.
+            *cache = None;
+            let parsed = ParsedStyles::new(sheets);
+            let result = compute_parsed_styles(doc, &parsed, true, viewport);
+            if parsed.sheets.len() <= 256 &&
+                parsed.sheets.iter().fold(0usize, |len, (_, css)| len.saturating_add(css.len())) <= 2 * 1024 * 1024 &&
+                parsed.rules.len() <= 16_384
+            {
+                *cache = Some(parsed);
+            }
+            result
+        });
     }
-    let registered = parse_property_registrations(&sheets);
+    #[cfg(not(target_arch = "wasm32"))]
+    compute_styles_scoped_impl(doc, sheets, true, viewport)
+}
+
+struct ParsedStyles {
+    #[cfg(target_arch = "wasm32")]
+    sheets: Vec<(Option<NodeId>, String)>,
+    rules: Vec<Rule>,
+    registered: BTreeMap<String, PropertyRegistration>,
+}
+
+impl ParsedStyles {
+    fn new(sheets: Vec<(Option<NodeId>, String)>) -> Self {
+        let mut rules = Vec::new();
+        let mut layers = Vec::new();
+        for (scope, css) in &sheets {
+            let mut parsed = parse_stylesheet_layered(css, rules.len(), &mut layers);
+            for rule in parsed.iter_mut() {
+                rule.scope = *scope;
+            }
+            rules.extend(parsed);
+        }
+        let registered = parse_property_registrations(&sheets);
+        Self {
+            #[cfg(target_arch = "wasm32")]
+            sheets,
+            rules,
+            registered,
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static PARSED_SHEETS: std::cell::RefCell<Option<ParsedStyles>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn compute_styles_scoped_impl(
+    doc: &Document,
+    sheets: Vec<(Option<NodeId>, String)>,
+    indexed: bool,
+    viewport: Viewport,
+) -> ComputedStyleMap {
+    compute_parsed_styles(doc, &ParsedStyles::new(sheets), indexed, viewport)
+}
+
+fn compute_parsed_styles(
+    doc: &Document,
+    parsed: &ParsedStyles,
+    indexed: bool,
+    viewport: Viewport,
+) -> ComputedStyleMap {
+    let rules = &parsed.rules;
+    let registered = &parsed.registered;
+    let rule_index = RuleIndex::new(rules);
     let mut computed: ComputedStyleMap = HashMap::new();
+    // Initial styles are independent of document state except for the tag.
+    // Cache only within this layout call. Do not retain tenant DOM/CSS.
+    let mut initial_by_tag: HashMap<String, BTreeMap<String, String>> = HashMap::new();
+    let mut root_font_size = 16.0;
     // Descendants are in document order, parents before children, which
     // is what inheritance needs.
     for id in doc.descendants(doc.root()) {
@@ -2185,14 +2339,18 @@ pub fn compute_document_styles_scoped(
                 (0, 0, 0, 0, 0, 0),
             );
         }
-        for rule in &rules {
+        let shadow_host = doc.shadow_host(id);
+        let parent_id = doc.parent(id);
+        let candidates = if indexed {
+            rule_index.candidates(doc, id, &tag)
+        } else {
+            (0..rules.len()).collect()
+        };
+        for i in candidates {
+            let rule = &rules[i];
             let applicable = match rule.scope {
-                None => doc.shadow_host(id).is_none(),
-                Some(host) => {
-                    id == host
-                        || doc.shadow_host(id) == Some(host)
-                        || doc.parent(id) == Some(host)
-                }
+                None => shadow_host.is_none(),
+                Some(host) => id == host || shadow_host == Some(host) || parent_id == Some(host),
             };
             if !applicable {
                 continue;
@@ -2239,8 +2397,8 @@ pub fn compute_document_styles_scoped(
                         if id == host && !has_host {
                             return false;
                         }
-                        if doc.parent(id) == Some(host)
-                            && doc.shadow_host(id).is_none() && !has_slotted
+                        if parent_id == Some(host)
+                            && shadow_host.is_none() && !has_slotted
                         {
                             return false;
                         }
@@ -2287,7 +2445,7 @@ pub fn compute_document_styles_scoped(
             let mut found = None;
             while let Some(parent) = current {
                 if let Some(style) = computed.get(&parent) {
-                    found = Some(style.clone());
+                    found = Some(style);
                     break;
                 }
                 current = doc.parent(parent);
@@ -2298,12 +2456,12 @@ pub fn compute_document_styles_scoped(
         // Custom properties first: registered initial values,
         // inherited (unless @property inherits: false), own winners.
         let mut custom: BTreeMap<String, String> = BTreeMap::new();
-        for (property, registration) in &registered {
+        for (property, registration) in registered {
             if let Some(initial) = &registration.initial {
                 custom.insert(property.clone(), initial.clone());
             }
         }
-        if let Some(parent) = &parent_style {
+        if let Some(parent) = parent_style {
             for (property, value) in parent {
                 if property.starts_with("--")
                     && registered.get(property).map(|r| r.inherits).unwrap_or(true)
@@ -2318,48 +2476,59 @@ pub fn compute_document_styles_scoped(
             }
         }
 
-        let mut style: BTreeMap<String, String> = BTreeMap::new();
-        for (property, value) in &custom {
-            style.insert(property.clone(), value.clone());
-        }
-        let mut properties: Vec<String> = winners.keys().cloned().collect();
-        for inherited in INHERITED {
-            if !properties.iter().any(|property| property == inherited) {
-                properties.push(inherited.to_string());
-            }
-        }
-        for core in CORE_PROPERTIES {
-            if !properties.iter().any(|property| property == core) {
-                properties.push((*core).to_string());
-            }
-        }
-        for property in properties {
-            if property.starts_with("--") {
-                continue;
-            }
-            let resolved = match winners.get(&property) {
-                Some(winner) => {
-                    let substituted = substitute_vars(&winner.value, &custom, 0);
-                    resolve_keyword(
-                        &property,
-                        &substituted,
-                        parent_style.as_ref(),
-                        &tag,
-                    )
+        // Most properties have no author declaration. Clone a precomputed
+        // initial map instead of scanning an expanding property vector and
+        // normalizing the same initial value hundreds of times per element.
+        // Inheritance and all winners are still evaluated for every node.
+        let mut style = initial_by_tag.entry(tag.clone()).or_insert_with(|| {
+            INHERITED.iter().chain(CORE_PROPERTIES).filter_map(|property|
+                initial_value(property, &tag).map(|v|
+                    ((*property).to_string(), normalize_value(property, &v))))
+                .collect()
+        }).clone();
+        if let Some(parent) = parent_style {
+            for property in INHERITED {
+                if let Some(value) = parent.get(*property) {
+                    style.insert((*property).to_string(), normalize_value(property, value));
                 }
-                None => {
-                    if INHERITED.contains(&property.as_str()) {
-                        parent_style
-                            .as_ref()
-                            .and_then(|parent| parent.get(&property).cloned())
-                            .or_else(|| initial_value(&property, &tag))
-                    } else {
-                        initial_value(&property, &tag)
-                    }
-                }
-            };
+            }
+        }
+        style.extend(custom.iter().map(|(property, value)| (property.clone(), value.clone())));
+        for (property, winner) in &winners {
+            if property.starts_with("--") { continue; }
+            let substituted = substitute_vars(&winner.value, &custom, 0);
+            let resolved = resolve_keyword(property, &substituted, parent_style, &tag);
             if let Some(value) = resolved {
-                style.insert(property.clone(), normalize_value(&property, &value));
+                style.insert(property.clone(), normalize_value(property, &value));
+            } else {
+                style.remove(property);
+            }
+        }
+        // CSS font-size computes to an absolute length. Inheriting the raw
+        // authored percentage or em repeats scaling on every descendant:
+        // html{font-size:62.5%} must yield 10px at every inheriting depth,
+        // not 10px, 6.25px, 3.9px, ... . Resolve relative lengths exactly
+        // once here, before this map becomes a child's inherited style.
+        let parent_fs = parent_style.as_ref().and_then(|p| p.get("font-size"))
+            .and_then(|v| v.strip_suffix("px"))
+            .and_then(|v| v.parse::<f64>().ok()).unwrap_or(16.0);
+        let fs = match style.get("font-size").map(|s| s.trim().to_ascii_lowercase()).as_deref().unwrap_or("medium") {
+            "xx-small"=>9.0, "x-small"=>10.0, "small"=>13.0, "medium"=>16.0,
+            "large"=>18.0, "x-large"=>24.0,"xx-large"=>32.0,"xxx-large"=>48.0,
+            "smaller"=>parent_fs/1.2,"larger"=>parent_fs*1.2,
+            raw=>resolve_css_length(raw,Some(parent_fs),parent_fs,root_font_size,viewport)
+                .filter(|v|v.is_finite()&&*v>=0.0).unwrap_or(parent_fs),
+        };
+        style.insert("font-size".into(),format!("{fs}px"));
+        if doc.parent(id)==Some(doc.root()) { root_font_size=fs; }
+        // Unitless line-height is inherited as a multiplier, while a length
+        // or percentage is inherited as the computed absolute length.
+        if let Some(raw)=style.get("line-height") {
+            if raw!="normal"&&raw.parse::<f64>().is_err() {
+                if let Some(px)=resolve_css_length(raw,Some(fs),fs,root_font_size,viewport)
+                    .filter(|v| v.is_finite()&&*v>=0.0) {
+                    style.insert("line-height".into(),format!("{px}px"));
+                }
             }
         }
         // Box shorthand reads back as the four sides joined when uniform.
@@ -2541,6 +2710,70 @@ mod tests {
             .find(|node| doc.attribute(*node, "id") == Some(id_attr))
             .unwrap();
         styles.get(&node).unwrap().clone()
+    }
+
+    #[test]
+    fn indexed_rule_candidates_equal_full_cascade() {
+        // Every mandatory-key kind, grouped selectors (including an
+        // unkeyed alternative), structural dependency and cascade rank.
+        let css = r#"
+            * { opacity: .9; }
+            #target, .other, :is(.more, [data-flag]) { width: 40px; }
+            DIV, .both, #target { height: 10px; }
+            #target { height: 15px; }
+            :not(.excluded) { visibility: visible; }
+            section:has(.flag) > div + [data-kind="hero" i] { width: 60px; }
+            section > .both:nth-child(2 of .both) { width: 80px; }
+            [data-kind] { --size: 30px; }
+            .both ~ .item { padding: var(--size, 2px); }
+            @layer base, theme;
+            @layer base { .both { color: red !important; } }
+            @layer theme { .both { color: blue !important; } }
+            @scope (.outer) to (.inner) { .item { height: 24px; } }
+            .outer { font-weight: bold; }
+            .outer .item { font-weight: inherit; }
+            @property --registered { inherits: false; initial-value: 5px; }
+            .flag { --registered: 6px; }
+            .item { margin: var(--registered); }
+        "#;
+        let doc = parse_document(r#"<section class=outer><div class="both flag">A</div>
+          <div class="both item" id=target data-kind=HERO>B<span class=more>text</span></div>
+          <div class="item inner" data-flag><span class=other>text</span></div>
+          <svg><linearGradient id="gradient"></linearGradient></svg>
+          <div id=host><span slot=a class=item>light</span>
+          <template shadowrootmode=open><slot name=a></slot><p class=item>shadow</p></template></div>
+          </section>"#);
+        let host = doc.descendants(doc.root()).into_iter()
+            .find(|id| doc.attribute(*id,"id")==Some("host")).unwrap();
+        let sheets = vec![(None, css.to_string()),
+            (Some(host), ":host { color: green; } :host-context(section) { width: 45px; } ::slotted(.item) { color: purple; } .item { height: 9px; }".to_string())];
+        assert_eq!(compute_styles_scoped_impl(&doc, sheets.clone(), true, Viewport::default()),
+            compute_styles_scoped_impl(&doc, sheets, false, Viewport::default()));
+        // Prove that the common sparse class workload is actually pruned:
+        // full selector matching and dependency checks still run for all
+        // candidates returned by this index.
+        let many=(0..4000).map(|i|format!(".item{i} {{ color: red; }}")).collect::<String>();
+        let rules=parse_stylesheet(&many,0);
+        let index=RuleIndex::new(&rules);
+        let small=parse_document("<div class=item11 id=item11></div>");
+        let id=small.descendants(small.root()).into_iter()
+            .find(|id|small.attribute(*id,"id")==Some("item11")).unwrap();
+        assert_eq!(index.candidates(&small,id,"div"),vec![11]);
+    }
+
+    #[test]
+    fn font_size_and_line_height_are_computed_before_inheritance() {
+        let html="<style>html{font-size:62.5%;line-height:140%} #a{font-size:2rem} #b{font-size:.8em} #c{font-size:5vw}</style><div><div id=a><div id=b><span id=d>x</span></div></div><div id=c></div></div>";
+        let doc=parse_document(html);
+        let styles=compute_document_styles_scoped_with_viewport(&doc,
+            doc.descendants(doc.root()).iter().filter(|n|doc.tag_name(**n)==Some("style"))
+                .map(|n|(None,doc.text_content(*n))).collect(),Viewport{width:400.0,height:200.0});
+        let node=|name|doc.descendants(doc.root()).into_iter().find(|n|doc.attribute(*n,"id")==Some(name)).unwrap();
+        assert_eq!(styles[&node("a")]["font-size"],"20px");
+        assert_eq!(styles[&node("b")]["font-size"],"16px");
+        assert_eq!(styles[&node("d")]["font-size"],"16px");
+        assert_eq!(styles[&node("c")]["font-size"],"20px");
+        assert_eq!(styles[&node("d")]["line-height"],"14px");
     }
 
     #[test]

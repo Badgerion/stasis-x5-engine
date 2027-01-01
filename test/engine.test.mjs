@@ -216,3 +216,37 @@ test('cross-process restore', async () => {
   assert.equal(out.after, 3);
   assert.equal(out.identity, true);
 });
+
+test('cooperative tick does not chase nested animation frames or intervals as wall time advances', async () => {
+  let now=1000;
+  const clock=()=>now;
+  const host={advance:ms=>{now+=ms}};
+  const e=await createEngine({host,clock,pool:false});
+  let r;
+  try{
+    e.eval(`globalThis.events=[];
+      globalThis.interval=setInterval(()=>{events.push('interval');advance(100)},16);
+      globalThis.frame=()=>{events.push('frame');advance(100);requestAnimationFrame(frame)};
+      requestAnimationFrame(frame);
+      let cancelled;
+      setTimeout(()=>{events.push('first');clearTimeout(cancelled);
+        setTimeout(()=>events.push('nested zero'),0);Promise.resolve().then(()=>events.push('promise'));
+        advance(100)},5);
+      cancelled=setTimeout(()=>events.push('cancelled'),10);
+      setTimeout(()=>events.push('later'),50);
+    `);
+    now=1020;
+    assert.equal(e.tick(),3);
+    assert.deepEqual(e.eval('events'),['first','interval','frame','promise']);
+    const bytes=e.snapshotFull();e.dispose();r=await restoreEngine(bytes,{host,clock,pool:false});
+    // Clock advanced to 1320 in the three expensive callbacks. All
+    // deferred work remains queued after cross-engine restoration.
+    now+=16;
+    assert.equal(r.tick(),4);
+    assert.deepEqual(r.eval('events'),['first','interval','frame','promise','nested zero','later','interval','frame']);
+    r.eval('clearInterval(interval)');
+    now+=16;
+    assert.equal(r.tick(),1);
+    assert.equal(r.eval('events.at(-1)'),'frame');
+  }finally{r?.dispose();e.dispose()}
+});

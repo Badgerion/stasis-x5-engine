@@ -44,3 +44,23 @@ test('controlled stylesheet text and malformed live tree errors',()=>{
   assert.equal(result.v.stylesheet_sources['x.css'],'#a{width:70px;height:30px}');
   assert.match(layout([{children:[{kind:'bad'}]}]).e,/invalid live node kind/);
 });
+
+test('private parsed stylesheet provider is equivalent to fresh layout across CSS, order, scope and error changes',async()=>{
+  const {createNativeLayoutProvider,nativeLayout}=await import('../src/native-layout.js');
+  const cached=createNativeLayoutProvider();
+  const viewport={width:800,height:500},link='<link rel=stylesheet href=x.css>',dom='<section id=a><span class=x>one</span></section>';
+  const css={stylesheets:{'x.css':'#a { display:flex;width:120px; color:red } .x {width:30px}'}};
+  const combinations=[
+    [link+dom,viewport,css],
+    [link+dom.replace('one','two'),viewport,css],
+    [link+dom,{width:500,height:400},css],
+    [link+dom,viewport,{stylesheets:{'x.css':'#a {display:grid;width:90px} .x {color:blue}'}}],
+    ['<style>.x{color:green}</style>'+link+dom,viewport,css],
+    [link+'<style>.x{color:purple}</style>'+dom,viewport,css],
+    ['<div><template shadowrootmode=open><style>.x{width:40px}</style><span class=x>shadow</span></template></div>'+dom,viewport,{}],
+    [dom+'<div><template shadowrootmode=open><style>.x{width:40px}</style><span class=x>shadow</span></template></div>',viewport,{}]
+  ];
+  for(const args of combinations)assert.deepEqual(cached(...args),nativeLayout(...args));
+  assert.throws(()=>cached({children:[{kind:'bad'}]},viewport,{}),/invalid live node kind/);
+  assert.deepEqual(cached(...combinations[0]),nativeLayout(...combinations[0]));
+});

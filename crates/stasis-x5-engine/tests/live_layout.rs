@@ -48,3 +48,16 @@ fn viewport_scroll_and_intersection_threshold() {
     e.eval("scrollTo(0,1000)").unwrap();
     assert_eq!(e.eval("[hits,scrollY,a.getBoundingClientRect().top]").unwrap(),json!([[false,true],500,400]));
 }
+
+#[test]
+fn native_utf16_range_geometry_survives_restore_and_reflow() {
+    let mut e=create_engine(vec![],system_clock()).unwrap();
+    let html="<!doctype html><style>body{margin:0}p{margin:0;width:60px;font-family:monospace;font-size:20px;line-height:24px;font-variant-ligatures:none}</style><p id=a>abcd efgh</p>";
+    e.eval(&load_transfer_js(&parse_html_transfer(html,true))).unwrap();
+    let original=e.eval("globalThis.a=document.getElementById('a');globalThis.t=a.firstChild;globalThis.r=document.createRange();r.setStart(t,5);r.collapse(true);(()=>{const b=r.getBoundingClientRect();return [b.x,b.y,b.width,b.height]})()").unwrap();
+    assert_eq!(original,json!([0,24,0,24]));
+    let snap=e.snapshot();
+    let mut restored=restore_engine(&[&snap],None,vec![],system_clock()).unwrap();
+    assert_eq!(restored.eval("(()=>{const b=r.getBoundingClientRect();return [b.x,b.y,b.width,b.height]})()").unwrap(),original);
+    assert_eq!(restored.eval("a.style.width='200px';(()=>{const b=r.getBoundingClientRect();return [b.x,b.y,b.width,b.height,t===a.firstChild,r.startContainer===t]})()").unwrap(),json!([60,0,0,24,true,true]));
+}

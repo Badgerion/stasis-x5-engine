@@ -250,7 +250,13 @@ revive: form state, custom element state, shadow trees, storage, cookies.
 
 Timers: `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval` on a
 guest queue. The host injects the clock and calls `engine.tick()` to fire
-due timers. Pending timers and promises survive snapshot and restore.
+due timers. Each tick processes the timer/animation-frame callbacks that
+were already due at the start (in due-time then registration order), up
+to the existing task guard; callbacks queued during a tick run on a
+later tick, and an overdue interval fires at most once per checkpoint.
+Pending timers and promises survive snapshot and restore. Promise jobs
+are drained at the outer guest evaluation checkpoint; this is not a
+browser compositor or a real-time wall-clock guarantee.
 
 ## Host parse transfer (native)
 

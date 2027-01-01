@@ -1,11 +1,13 @@
 // Standalone native Stasis CSS/layout module. The same Rust code powers
-// Wasmtime and Node. Cache the compiled module, never a tenant's layout
-// instance or output; every call instantiates a fresh memory.
+// Wasmtime and Node. Only the compiled module is shared. An active engine
+// may reuse its own bounded WASM instance to cache parsed stylesheets;
+// no instance or output is shared across engine lifecycles.
 import { readFileSync } from 'node:fs';
 import { StasisSnapshotError } from './format.js';
 
 const MAX_INPUT = 16 * 1024 * 1024;
 const MAX_OUTPUT = 64 * 1024 * 1024;
+const MAX_RETAINED_MEMORY = 64 * 1024 * 1024;
 let compiled;
 function moduleForLayout() {
   if (!compiled) {
@@ -23,9 +25,34 @@ function moduleForLayout() {
 /** Pure, synchronous native layout of HTML or a structured live DOM tree.
  * No implicit resource/network access. Stylesheets are supplied explicitly. */
 export function nativeLayout(tree, viewport, extras = {}) {
+  return callLayout(new WebAssembly.Instance(moduleForLayout()).exports, tree, viewport, extras);
+}
+
+/** One active engine's private, disposable optimization. The function
+ * owns no host callbacks or network access. Its output is identical to
+ * the one-shot nativeLayout API; restored engines start with no cache. */
+export function createNativeLayoutProvider() {
+  let instance = null;
+  return function layout(tree, viewport, extras = {}) {
+    try {
+      if (!instance) instance = new WebAssembly.Instance(moduleForLayout());
+      return callLayout(instance.exports, tree, viewport, extras);
+    } catch (error) {
+      // Traps may leave native stack, allocation, or RefCell state invalid.
+      instance = null;
+      throw error;
+    } finally {
+      // WASM pages cannot shrink; discard a large high-water instance
+      // rather than retain its temporary working memory for the engine.
+      if (instance && instance.exports.memory.buffer.byteLength > MAX_RETAINED_MEMORY)
+        instance = null;
+    }
+  };
+}
+
+function callLayout(e, tree, viewport, extras) {
   const input = Buffer.from(JSON.stringify([tree, viewport ?? null, extras]), 'utf8');
   if (input.length > MAX_INPUT) throw new StasisSnapshotError('layout-input-limit', 'native layout input exceeds 16 MiB');
-  const { exports: e } = new WebAssembly.Instance(moduleForLayout());
   const ptr = e.stasis_layout_alloc(input.length) >>> 0;
   if (!ptr) throw new StasisSnapshotError('layout-allocation', 'native layout input allocation failed');
   try {
@@ -44,5 +71,6 @@ export function nativeLayout(tree, viewport, extras = {}) {
     return envelope.v;
   } finally {
     e.stasis_layout_free(ptr, input.length);
+    e.stasis_layout_clear_result?.();
   }
 }

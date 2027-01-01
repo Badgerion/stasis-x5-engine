@@ -19,6 +19,10 @@ for (const name of sites) {
  // Excalidraw must change its actual saved scene AND draw pixels; scene-only
  // progress is reported honestly as partial, not a canvas rendering pass.
  let partial=false;
+ if(differentProcess && name==='desmos'){
+  const expression=(state,id,latex)=>state?.expressions?.some(x=>x.id===id&&x.latex===latex);
+  partial=!!(r.calculatorIdentity&&f.action?.stored&&r.action?.stored&&expression(f.appState,'stasis-first-expression','y=x^2')&&expression(r.preActionState,'stasis-first-expression','y=x^2')&&expression(r.appState,'stasis-first-expression','y=x^2')&&expression(r.appState,'stasis-second-expression','y=x+1'));
+ }
  if(differentProcess && name==='excalidraw'){
    const count=x=>x?.scenes?.find(s=>s.key==='excalidraw')?.elements;
    const sceneProgress=count(f.action?.before)===0&&count(f.appState)===1&&count(r.preActionState)===1&&count(r.appState)===2;
@@ -26,7 +30,7 @@ for (const name of sites) {
    partial=sceneProgress&&!pass;
  }
  // No geometry-only or boot-only success for other canvas/editor sites.
- outcome.result=pass?'FEATURE_PASS':partial?'PARTIAL_SCENE_PASS':differentProcess?'NOT_PROVEN':'BOOT_OR_RESTORE_FAIL';
+ outcome.result=pass?'FEATURE_PASS':partial?(name==='desmos'?'PARTIAL_EXPRESSION_MODEL_PASS':'PARTIAL_SCENE_PASS'):differentProcess?'NOT_PROVEN':'BOOT_OR_RESTORE_FAIL';
  if(!pass)incomplete=true;
  console.log(JSON.stringify(outcome));
 }
