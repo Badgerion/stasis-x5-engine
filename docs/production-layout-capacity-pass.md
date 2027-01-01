@@ -77,3 +77,24 @@ separate dedicated-worker inbox count-pressure failure, not layout wire
 capacity. That separate scheduler regression is tracked in the worker
 pressure tests; a strict full editor pass also requires the final pumps
 to complete.
+
+The next directional pressure diagnostic confirmed one owned worker's
+inbox/outbox counts of (128,1), (120,9), (112,17), (104,25), (96,33),
+(88,41), (80,49), (72,57), (66,63), and (65,63) across bounded turns.
+The actual delayed Monaco exception still arrived after counts fell to
+(61,63), supporting a rejected `postMessage` in the earlier Promise-job
+producer burst, rather than a new failure at that later count. The app
+did save the real second edited body and retain model/DOM identities; the
+complete gate is not proven until such deferred errors disappear.
+
+The next bounded checkpoint implementation services an independently
+ready dedicated worker's pressured inbox at the outer native Promise-job
+boundary, without dispatching parent events. It drains that worker's own
+pending jobs in first-in-first-out order, delivers at most one incoming
+message, and drains its own microtasks again. Main jobs retain their
+relative order. The existing global job/interrupt allowance, an additional
+128-attempt pressure limit and a 500,000-entry job scan allowance bound
+this work; no queue capacities are raised. It never executes this
+relief during a nested parser/classic checkpoint or a clone transaction.
+Unready workers and an over-quota synchronous producer still retain
+normal quota behavior.

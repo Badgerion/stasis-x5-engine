@@ -128,3 +128,67 @@ test('pooled restore does not inherit another tenant nested-memory policy',async
   await assert.rejects(restoreEngine(ordinary,{pool,nestedWasmMemoryBytes:limit}),x=>x.code==='nested-wasm-memory-policy-mismatch');
  }finally{pool.dispose()}
 });
+
+const adapterModuleBytes=[0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,7,1,1,101,1,102,0,0,7,5,1,1,102,0,0];
+function testTableCode(){
+ const section=(id,payload)=>[id,payload.length,...payload];
+ const name=s=>[s.length,...Buffer.from(s)];
+ // A real exported funcref table and call_indirect in the destination
+ // Wasmi store, plus memory/regular Wasm export to test callback reentry.
+ return [0,97,115,109,1,0,0,0,
+  ...section(1,[2,96,1,127,1,127,96,2,127,127,1,127]),
+  ...section(3,[2,0,1]),
+  ...section(4,[1,112,1,2,4]),
+  ...section(5,[1,0,1]),
+  ...section(7,[4,...name('plus'),0,0,...name('dispatch'),0,1,...name('refs'),1,0,...name('memory'),2,0]),
+  ...section(10,[2,7,0,32,0,65,1,106,11,9,0,32,1,32,0,17,0,0,11])];
+}
+test('validated stateless import re-export adapters create genuine typed destination-store table functions and restore callback identity',async()=>{
+ const tableBytes=testTableCode();
+ const native=new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(tableBytes)));
+ const nativeAdapter=new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(adapterModuleBytes)),{e:{f:x=>x+3}}).exports.f;
+ native.exports.refs.set(0,nativeAdapter);assert.equal(native.exports.dispatch(0,9),12);
+ const e=await createEngine({pool:false}),dir=fs.mkdtempSync(path.join(os.tmpdir(),'stasis-adapter-'));
+ try{
+  e.eval('globalThis.targetModule=new WebAssembly.Module(Uint8Array.from('+JSON.stringify(tableBytes)+'));globalThis.target=new WebAssembly.Instance(targetModule);globalThis.other=new WebAssembly.Instance(targetModule);globalThis.refs=target.exports.refs;globalThis.calls=0;globalThis.adapterBytes=Uint8Array.from('+JSON.stringify(adapterModuleBytes)+');');
+  e.eval('globalThis.callback=function(n){calls++;new Uint8Array(target.exports.memory.buffer)[0]=n;return target.exports.plus(n)+calls};globalThis.adapter=(new WebAssembly.Instance(new WebAssembly.Module(adapterBytes),{e:{f:callback}})).exports.f;');
+  assert.deepEqual(e.eval('[adapter.length,adapter.prototype===undefined,adapter(2),calls]'),[1,true,4,1]);
+  assert.throws(()=>e.eval('new adapter(1)'),/TypeError/);
+  e.eval('refs.set(0,adapter);refs.set(1,adapter)');
+  assert.deepEqual(e.eval('[refs.get(0)===adapter,refs.get(1)===adapter,target.exports.dispatch(0,8),new Uint8Array(target.exports.memory.buffer)[0],calls]'),[true,true,11,8,2]);
+  e.eval('globalThis.shared=(new WebAssembly.Instance(new WebAssembly.Module(adapterBytes),{e:{f:n=>n*3}})).exports.f;other.exports.refs.set(0,shared);refs.grow(1,shared)');
+  assert.deepEqual(e.eval('[refs.get(2)===shared,other.exports.refs.get(0)===shared,target.exports.dispatch(2,7),other.exports.dispatch(0,5)]'),[true,true,21,15]);
+  assert.throws(()=>e.eval('refs.set(0,other.exports.plus)'),/same-instance/);
+  e.eval('globalThis.badAdapter=(new WebAssembly.Instance(new WebAssembly.Module(adapterBytes),{e:{f:()=>{throw new Error("adapter callback exception")}}})).exports.f;refs.set(0,badAdapter)');
+  assert.throws(()=>e.eval('target.exports.dispatch(0,1)'),/adapter callback exception/);
+  e.eval('globalThis.wideAdapter=(new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(adapterBytes,x=>x===127?126:x)),{e:{f:x=>x+1n}})).exports.f;refs.set(0,wideAdapter)');
+  assert.equal(e.eval('String(wideAdapter(7n))'),'8');
+  assert.throws(()=>e.eval('target.exports.dispatch(0,7)'),/RuntimeError:.*(signature|type)/i);
+  e.eval('refs.set(0,adapter)');
+  const snap=path.join(dir,'adapter.bin');fs.writeFileSync(snap,e.snapshotFull());
+  const script='import fs from "node:fs";import assert from "node:assert/strict";import {restoreEngine} from '+JSON.stringify(new URL('../src/index.js',import.meta.url).href)+';const e=await restoreEngine(fs.readFileSync('+JSON.stringify(snap)+'),{pool:false});assert.deepEqual(e.eval("[refs.get(0)===adapter,target.exports.dispatch(0,9),calls,new Uint8Array(target.exports.memory.buffer)[0],refs.get(2)===shared,other.exports.dispatch(0,6)]"),[true,13,3,9,true,18]);e.dispose();';
+  const p=spawnSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8',timeout:60000});assert.equal(p.status,0,p.stderr);
+ }finally{e.dispose();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('memoryless adapters have their own bounded quotas without relaxing normal instance memory reservation',async()=>{
+ const e=await createEngine({pool:false,nestedWasmMemoryBytes:64*1024*1024});
+ try{
+  const tableBytes=testTableCode();
+  e.eval('globalThis.targetModule=new WebAssembly.Module(Uint8Array.from('+JSON.stringify(tableBytes)+'));globalThis.target=new WebAssembly.Instance(targetModule);globalThis.adapterBytes=Uint8Array.from('+JSON.stringify(adapterModuleBytes)+');globalThis.a=[];for(let i=0;i<20;i++)a.push(new WebAssembly.Instance(new WebAssembly.Module(adapterBytes),{e:{f:x=>x+i}}).exports.f)');
+  assert.deepEqual(e.eval('[a[0](7),a[19](7),a.length]'),[7,26,20]);
+  e.eval('target.exports.refs.set(0,a[19])');assert.equal(e.eval('target.exports.dispatch(0,4)'),23);
+  assert.throws(()=>e.eval('new WebAssembly.Instance(targetModule)'),/memory reservation quota/);
+ }finally{e.dispose();}
+});
+
+test('general multi-import re-export modules retain regular Wasmi instance behavior',async()=>{
+ const bytes=[0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,
+   2,13,2,1,101,1,102,0,0,1,101,1,103,0,0,7,9,2,1,102,0,0,1,103,0,1];
+ const actual=new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(bytes)),{e:{f:x=>x+1,g:x=>x*2}});
+ assert.equal(actual.exports.g(7),14);
+ const e=await createEngine({pool:false});
+ try {
+  assert.deepEqual(e.eval('globalThis.multi=new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from('+JSON.stringify(bytes)+')),{e:{f:x=>x+1,g:x=>x*2}}).exports;[multi.f(7),multi.g(7)]'),[8,14]);
+ }finally{e.dispose();}
+});

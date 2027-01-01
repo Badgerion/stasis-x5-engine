@@ -1839,21 +1839,12 @@ BOOL JS_IsJobPending(JSRuntime *rt)
    if pctx != NULL. It may be NULL if the context was already
    destroyed or if no job was pending. The 'pctx' parameter is now
    absolete. */
-int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
+static int js_execute_job_entry(JSRuntime *rt, JSJobEntry *e, JSContext **pctx)
 {
     JSContext *ctx;
-    JSJobEntry *e;
     JSValue res;
     int i, ret;
 
-    if (list_empty(&rt->job_list)) {
-        if (pctx)
-            *pctx = NULL;
-        return 0;
-    }
-
-    /* get the first pending job and execute it */
-    e = list_entry(rt->job_list.next, JSJobEntry, link);
     list_del(&e->link);
     ctx = e->realm;
     res = e->job_func(ctx, e->argc, (JSValueConst *)e->argv);
@@ -1873,6 +1864,30 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     }
     JS_FreeContext(ctx);
     return ret;
+}
+
+int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
+{
+    if (list_empty(&rt->job_list)) {
+        if (pctx) *pctx = NULL;
+        return 0;
+    }
+    return js_execute_job_entry(rt,list_entry(rt->job_list.next,JSJobEntry,link),pctx);
+}
+
+/* Stasis worker realms model independent event loops. Select the first job
+   belonging to this context without reordering any other context's jobs.
+   A bounded scan cannot claim the target queue is empty if not completed. */
+int JS_ExecutePendingJobForContext(JSRuntime *rt, JSContext *target, unsigned *scan_budget)
+{
+    struct list_head *el;
+    list_for_each(el,&rt->job_list) {
+        if (!*scan_budget) return -2;
+        (*scan_budget)--;
+        JSJobEntry *e=list_entry(el,JSJobEntry,link);
+        if(e->realm==target) return js_execute_job_entry(rt,e,NULL);
+    }
+    return 0;
 }
 
 static inline uint32_t atom_get_free(const JSAtomStruct *p)

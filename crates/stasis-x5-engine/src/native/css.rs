@@ -1845,7 +1845,7 @@ impl CascadedStyles {
 
 const INHERITED: &[&str] = &[
     "color", "font-family", "font-size", "font-style", "font-weight",
-    "font-variant", "font-stretch", "line-height", "visibility",
+    "font-variant", "font-stretch", "line-height", "visibility", "pointer-events",
     "text-align", "text-indent", "text-transform", "letter-spacing",
     "word-spacing", "white-space", "cursor", "direction", "list-style-type",
     "list-style-position", "list-style-image", "border-collapse",
@@ -2845,6 +2845,14 @@ mod tests {
         assert_eq!(style["color"], "rgb(1, 2, 3)");
         assert_eq!(style["font-weight"], "700");
         assert_eq!(style["visibility"], "hidden");
+    }
+
+    #[test]
+    fn pointer_events_inherits_and_supports_explicit_override() {
+        let html = "<style>#parent{pointer-events:none} #on{pointer-events:auto}</style>\
+                    <div id=parent><span id=off>off</span><span id=on>on</span></div>";
+        assert_eq!(style_for(html, "off")["pointer-events"], "none");
+        assert_eq!(style_for(html, "on")["pointer-events"], "auto");
     }
 
     #[test]

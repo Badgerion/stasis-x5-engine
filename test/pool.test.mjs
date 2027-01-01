@@ -276,3 +276,49 @@ test('pool: concurrent/repeated warmup and retained cap while a lease is active'
   assert.equal(zero.stats().totalInstances,0);
   zero.dispose();
 });
+
+test('pool: a checked host table is immutable for one lease despite caller map changes',async()=>{
+  const original={z:()=> 'original-z',a:()=> 'original-a'};
+  const base=await createBaseImage({host:original});
+  const pool=createPool({size:1,base,host:original});await pool.warmup();
+  let a,b,restored;
+  try {
+    const map={...original};
+    a=await pool.fork({host:map});
+    a.eval('globalThis.saved=z');
+    delete map.a;map.z=()=> 'later-z';map.zz=()=> 'wrong-id';
+    assert.deepEqual(a.eval('[a(),z(),saved()]'),['original-a','original-z','original-z']);
+    const snap=a.snapshot();a.dispose();
+    const next={a:()=> 'tenant-B-a',z:()=> 'tenant-B-z'};
+    const pending=pool.restore(snap,{host:next});
+    delete next.a;next.zz=()=> 'wrong-id';next.z=()=> 'after-check-z';
+    b=await pending;
+    assert.deepEqual(b.eval('[a(),z(),saved()]'),['tenant-B-a','tenant-B-z','tenant-B-z']);
+    assert.throws(()=>a.eval('saved()'),/disposed/);
+    assert.throws(()=>a.snapshotIncremental(base),/disposed/);
+    b.dispose();
+    restored=await pool.restore(snap,{host:original});
+    assert.equal(restored.eval('saved()'),'original-z');
+    assert.equal(pool.stats().totalInstances,1);
+    assert.ok(pool.stats().hits>=3);
+  }finally{a?.dispose();b?.dispose();restored?.dispose();pool.dispose()}
+});
+
+test('host table: cold create and restore bind the checked own functions before awaiting guest compilation',async()=>{
+  let a,b;
+  try {
+    const map={a:()=> 'first-a',z:()=> 'first-z'};
+    const pending=createEngine({host:map,pool:false});
+    delete map.a;map.zz=()=> 'wrong-id';map.z=()=> 'later-z';
+    a=await pending;
+    assert.deepEqual(a.eval('[a(),z()]'),['first-a','first-z']);
+    const snap=a.snapshotFull();
+    const next={a:()=> 'second-a',z:()=> 'second-z'};
+    const restore=restoreEngine(snap,{host:next,pool:false});
+    delete next.a;next.zz=()=> 'wrong-id';next.z=()=> 'later-z';
+    b=await restore;
+    assert.deepEqual(b.eval('[a(),z()]'),['second-a','second-z']);
+    for(const name of ['bad\0name','\ud800','__stasisNow','__stasisNativeLayout','__stasisRandomBytes'])
+      await assert.rejects(createEngine({host:{[name]:()=>1},pool:false}),/invalid or reserved/);
+  }finally{a?.dispose();b?.dispose()}
+});

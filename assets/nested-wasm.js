@@ -4,6 +4,7 @@ function __stasisInstallNestedWasmRealm() {
   const compileNative=globalThis.__stasisWasmCompile,metadataNative=globalThis.__stasisWasmMetadata,instantiateNative=globalThis.__stasisWasmInstantiate;
   const call=globalThis.__stasisWasmCall,buffer=globalThis.__stasisWasmBuffer,grow=globalThis.__stasisWasmGrow,globalValue=globalThis.__stasisWasmGlobal;
   const funcRef=globalThis.__stasisWasmFuncRef,funcArity=globalThis.__stasisWasmFuncArity,tableNative=globalThis.__stasisWasmTable;
+  const adapterArity=globalThis.__stasisWasmAdapterArity,adapterCall=globalThis.__stasisWasmAdapterCall,bindAdapter=globalThis.__stasisWasmBindAdapter;
   if(typeof compileNative!=='function')return;
   const modules=new WeakMap(),instances=new WeakMap(),memoryHandles=new WeakMap(),globalHandles=new WeakMap(),tableHandles=new WeakMap(),functionHandles=new WeakMap(),functionCaches=new WeakMap(),token={};
   class CompileError extends Error {constructor(m){super(m);this.name='CompileError';}}
@@ -43,11 +44,27 @@ function __stasisInstallNestedWasmRealm() {
     }
     return cache.get(ref);
   }
+  function wrapAdapter(handle){
+    const fn=(...args)=>{try{return adapterCall(handle,args);}catch(err){throw translateError(err);}};
+    Object.defineProperty(fn,'length',{value:adapterArity(handle),configurable:true});
+    functionHandles.set(fn,{adapter:handle});
+    return fn;
+  }
   function tableIndex(value){const n=Number(value);if(!Number.isInteger(n)||n<0||n>0xffffffff)throw new TypeError('Invalid Wasm table index');return n;}
   function tableValue(handle,value){
     if(value===null||value===undefined)return -1;
     const state=functionHandles.get(value);
-    if(!state||state.handle!==handle)throw new TypeError('Only same-instance WebAssembly function references are supported');
+    if(!state)throw new TypeError('Only same-instance WebAssembly function references or pure import adapters are supported');
+    if(state.adapter){
+      // Allocate a genuine typed Wasmi host function in the destination
+      // store. The native adapter owns the imported callback and signature;
+      // no Wasmi Func from a different store is ever inserted.
+      const ref=bindAdapter(handle,state.adapter);
+      let cache=functionCaches.get(handle);if(!cache)functionCaches.set(handle,cache=new Map());
+      cache.set(ref,value);
+      return ref;
+    }
+    if(state.handle!==handle)throw new TypeError('Only same-instance WebAssembly function references or pure import adapters are supported');
     return state.ref;
   }
   class Table {
@@ -70,7 +87,7 @@ function __stasisInstallNestedWasmRealm() {
       const exports=Object.create(null);
       for(let i=0;i<s.meta.exports.length;i++){
         const e=s.meta.exports[i];let v;
-        if(e.kind==='function')v=wrapFunc(handle,funcRef(handle,i));
+        if(e.kind==='function')v=s.meta.functionAdapter?wrapAdapter(handle):wrapFunc(handle,funcRef(handle,i));
         else if(e.kind==='memory')v=new Memory(token,handle);
         else if(e.kind==='global')v=new Global(token,handle,i);
         else if(e.kind==='table')v=new Table(token,handle,i);

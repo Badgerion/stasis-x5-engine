@@ -351,3 +351,78 @@ test('full inbox gets headroom before outgoing callbacks and due main timer prod
   assert.equal(e._inst.ex.stasis_worker_pressure(),0);
  }finally{e.dispose()}
 });
+
+test('worker microtask scheduling remains native after replacing its public Promise',async()=>{
+  const e=await tab({clock:()=>0,pool:false});
+  register(e,{'microtask.js':`
+    const Native=Promise;
+    Native.prototype.then=function(){throw Error('public then replaced')};
+    globalThis.Promise=class Replacement{static resolve(){throw Error('public Promise replaced')}};
+    queueMicrotask(()=>postMessage('initial'));
+    onmessage=e=>queueMicrotask(()=>postMessage('resumed:'+e.data));
+  `});
+  e.eval("globalThis.events=[];globalThis.w=new Worker('microtask.js');w.onmessage=e=>events.push(e.data)");
+  tick(e,3);
+  assert.deepEqual(diagnostics(e),['initial']);
+  const snap=e.snapshotFull();e.dispose();
+  const r=await restoreEngine(snap,{clock:()=>0,pool:false});
+  r.eval("w.postMessage('next')");tick(r,3);
+  assert.deepEqual(diagnostics(r),['initial','resumed:next']);
+  r.dispose();
+});
+
+test('heavy Promise producer checkpoints service independent worker inbox without parent callback reentry',async()=>{
+ let e=await tab({clock:()=>0,pool:false});
+ try{
+  register(e,{'jobs.js':"onmessage=({data:x,ports})=>{postMessage([x.i,'direct',x.b[0],typeof mainSecret]);Promise.resolve().then(()=>postMessage([x.i,'microtask']));if(ports.length)ports[0].postMessage('owned');}"});
+  e.eval("globalThis.mainSecret=99;globalThis.events=[];globalThis.jobs=[];globalThis.ports=[];globalThis.buffers=[];globalThis.w=new Worker('jobs.js');w.onmessage=e=>events.push(e.data);globalThis.channel=new MessageChannel;channel.port1.onmessage=e=>ports.push(e.data)");
+  e.tick();
+  // Each message is sent by a different main Promise job. An independently
+  // progressing browser worker can consume while the producer continues.
+  // No main worker event may run inside this outer eval checkpoint.
+  e.eval("for(let i=0;i<140;i++){const b=new Uint8Array([i]);buffers.push(b);Promise.resolve().then(()=>{jobs.push(i);w.postMessage({i,b},i===0?[b.buffer,channel.port2]:[b.buffer]);});}");
+  assert.deepEqual(e.eval('jobs'),Array.from({length:140},(_,i)=>i));
+  assert.equal(e.eval('buffers.every(b=>b.byteLength===0)'),true);
+  assert.equal(e.eval('events.length'),0,'outgoing parent callbacks never execute in producer microtask checkpoint');
+  assert.equal(e.eval('ports.length'),0,'transferred port callback remains a later main task');
+  assert.ok(e._inst.ex.stasis_worker_pressure()<=128);
+  const image=e.snapshotFull();e.dispose();e=await restoreEngine(image,{clock:()=>0,pool:false});
+  for(let i=0;i<350&&e.eval('events.length')<280;i++)e.tick();
+  const expected=Array.from({length:140},(_,i)=>[[i,'direct',i,'undefined'],[i,'microtask']]).flat();
+  assert.deepEqual(e.eval('events'),expected);
+  for(let i=0;i<4&&e.eval('ports.length')===0;i++)e.tick();
+  assert.deepEqual(e.eval('ports'),['owned']);
+  assert.equal(e._inst.ex.stasis_worker_pressure(),0);
+  assert.throws(()=>e.eval("for(let i=0;i<129;i++)w.postMessage(null)"),/worker message queue limit exceeded/,'single synchronous over-quota burst remains denied');
+ }finally{e.dispose()}
+});
+
+test('not-ready worker pressure cannot start a child callback inside a parent Promise burst',async()=>{
+ const e=await tab({clock:()=>0,pool:false});
+ try{
+  register(e,{'wait.js':"onmessage=({data})=>postMessage(data);"});
+  e.eval("globalThis.events=[];globalThis.errors=[];globalThis.w=new Worker('wait.js');w.onmessage=e=>events.push(e.data);for(let i=0;i<129;i++)Promise.resolve().then(()=>{try{w.postMessage(i)}catch(e){errors.push(e.name)}});");
+  assert.deepEqual(e.eval('errors'),['DataCloneError']);
+  assert.equal(e.eval('events.length'),0);
+  for(let i=0;i<180&&e.eval('events.length')<128;i++)e.tick();
+  assert.deepEqual(e.eval('events'),Array.from({length:128},(_,i)=>i));
+  assert.equal(e._inst.ex.stasis_worker_pressure(),0);
+ }finally{e.dispose()}
+});
+
+test('worker exception during producer-pressure relief is a later owned error event, not a main job failure',async()=>{
+ const e=await tab({clock:()=>0,pool:false});
+ try{
+  register(e,{'error-pressure.js':"onmessage=({data:i})=>{if(i===2)throw Error('pressure fixture');postMessage(i);}"});
+  e.eval("globalThis.events=[];globalThis.jobs=[];globalThis.w=new Worker('error-pressure.js');w.onmessage=e=>events.push(e.data);w.onerror=e=>events.push(e.message)");
+  e.tick();
+  e.eval("for(let i=0;i<140;i++)Promise.resolve().then(()=>{jobs.push(i);w.postMessage(i)})");
+  assert.equal(e.eval('jobs.length'),140);
+  assert.equal(e.eval('events.length'),0);
+  for(let i=0;i<300&&e.eval('events.length')<140;i++)e.tick();
+  const events=e.eval('events');
+  assert.match(events[2],/pressure fixture/);
+  assert.deepEqual(events.filter(x=>typeof x==='number'),Array.from({length:140},(_,i)=>i).filter(i=>i!==2));
+  assert.deepEqual(e.eval('__stasisTakeUnhandledRejections().rejections'),[]);
+ }finally{e.dispose()}
+});

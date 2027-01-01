@@ -125,3 +125,21 @@ export interface FrameDocumentCapture {
   responseResources?: Record<string, {url:string; status:200; headers:[string,string][]; bodyBase64:string}>;
 }
 export declare function frameResolverHostEntry(allowedDocumentUrls: string[], resolver: (url:string)=>FrameDocumentCapture|null|undefined): Record<string,(...args:any[])=>unknown>;
+/** Public captured module sources for an exact embedding page. The
+ * resulting sandboxed srcdoc has an isolated opaque origin and no DOM alias. */
+export declare function inlineFrameCaptureHostEntry(parentDocumentUrl:string, capture: {
+ allowScripts?:boolean; allowSameOriginAsIsolated?:boolean;
+ /** Write-only documentElement.className on an explicitly isolated same-origin srcdoc. */
+ allowParentRootClass?:boolean;
+ resources?:Record<string,string>; stylesheets?:Record<string,string>;
+}): Record<string,(...args:any[])=>unknown>;
+
+/** Host-only supported PNG subset: non-interlaced <=2048x2048, <=1Mi pixels and 1MiB source. */
+export declare function decodeCapturedPng(bytes: Uint8Array): {width:number;height:number;pixels:Uint8Array};
+export interface CapturedPngStore {
+  add(url:string,bytes:Uint8Array):{url:string;width:number;height:number;hash:string};
+  /** Only dimensions and exact authorized URL enter the guest, never pixels. */
+  host: Record<string,(...args: unknown[])=>unknown>;
+  paintLayer(viewport:{x:number;y:number;width:number;height:number}, placements:{url:string;x:number;y:number;width:number;height:number;opacity?:number}[]):{width:number;height:number;pixels:Uint8Array;paintedPixels:number};
+}
+export declare function createCapturedPngStore():CapturedPngStore;

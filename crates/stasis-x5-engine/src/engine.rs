@@ -323,6 +323,16 @@ fn wrap_err(e: impl std::fmt::Display) -> StasisSnapshotError {
 }
 
 fn register_host(inst: &mut Instance) -> Result<()> {
+    // The native registration API accepts C strings; reject aliases and
+    // reserved IDs before registration, including duplicate Rust entries.
+    let mut names_seen=std::collections::HashSet::new();
+    for (name,_) in &inst.store.data().host {
+        if name.is_empty() || name.len()>255 || name.contains('\0') ||
+            ["__stasisNow","__stasisNativeLayout","__stasisRandomBytes"].contains(&name.as_str()) ||
+            !names_seen.insert(name.as_str()) {
+            return Err(StasisSnapshotError::new("guest-init", "invalid, duplicate or reserved host function name"));
+        }
+    }
     let mut names: Vec<(i32, String)> = inst.store.data().host.iter().enumerate().map(|(i, (n, _))| (i as i32,n.clone())).collect();
     #[cfg(feature = "host-parse")]
     names.push((-1, "__stasisNativeLayout".into()));
@@ -347,6 +357,7 @@ fn bootstrap_code() -> String {
         .chain(include_str!("../../../assets/network.js").lines())
         .chain(include_str!("../../../assets/crypto.js").lines())
         .chain(include_str!("../../../assets/timing.js").lines())
+        .chain(include_str!("../../../assets/image.js").lines())
         .chain(include_str!("../../../assets/blob.js").lines())
         .chain(include_str!("../../../assets/regexp-legacy.js").lines())
         .chain(include_str!("../../../assets/canvas.js").lines())
@@ -363,6 +374,7 @@ fn bootstrap_code() -> String {
     let frame=GUEST_BOOTSTRAP.lines()
         .chain(include_str!("../../../assets/crypto.js").lines())
         .chain(include_str!("../../../assets/timing.js").lines())
+        .chain(include_str!("../../../assets/image.js").lines())
         .chain(include_str!("../../../assets/regexp-legacy.js").lines())
         .chain(include_str!("../../../assets/canvas.js").lines())
         .chain(include_str!("../../../assets/input.js").lines())

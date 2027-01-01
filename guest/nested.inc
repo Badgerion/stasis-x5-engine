@@ -7,7 +7,11 @@
 typedef struct {uint32_t tag,pad;uint64_t bits;} SnValue;
 typedef struct {uint32_t argc,results;uint8_t args[64],result[16];} SnSig;
 typedef struct {uint8_t *ptr;size_t len;} SnMem;
+extern int sn_adapter_candidate(const uint8_t*,size_t);
 extern void *sn_compile(const uint8_t*,size_t);
+extern int sn_is_adapter(void*);
+extern int sn_adapter_signature(void*,SnSig*);
+extern int sn_adapter_ref(void*,void*,const SnSig*,size_t);
 extern const char *sn_meta(void*);
 extern void sn_module_free(void*);
 extern void *sn_instantiate(void*,uintptr_t,uint64_t*,size_t);
@@ -23,8 +27,14 @@ extern int sn_memory(void*,void*,SnMem*);
 extern int sn_grow(void*,void*,uint32_t);
 extern int sn_global(void*,size_t,void*,int,SnValue*);
 extern const char *sn_error(void);
-static JSClassID nested_module_class,nested_live_class;
+static JSClassID nested_module_class,nested_live_class,nested_adapter_class;
 static unsigned nested_modules,nested_instances,nested_compile_turn;
+static unsigned nested_adapter_modules,nested_adapter_compile_turn,nested_adapters,nested_adapter_depth;
+#define NESTED_ADAPTER_MODULES_MAX 256u
+#define NESTED_ADAPTER_COMPILE_MAX 128u
+#define NESTED_ADAPTERS_MAX 1024u
+#define NESTED_BINDINGS_MAX 1024u
+#define NESTED_ADAPTER_BIT 0x80000000u
 static uint64_t nested_fuel;
 #define NESTED_DEFAULT_MEMORY (16u*1024u*1024u)
 #define NESTED_TOTAL_MEMORY (64u*1024u*1024u)
@@ -42,25 +52,44 @@ __attribute__((export_name("stasis_nested_wasm_memory_limit")))
 uint32_t stasis_nested_wasm_memory_limit(void){return nested_memory_limit;}
 
 typedef struct {
+    JSContext *context;
+    JSValue callback;
+    SnSig signature;
+} NestedAdapter;
+typedef struct {JSValue adapter;int ref;} NestedBinding;
+
+typedef struct {
     void *live,*caller;
     JSContext *context;
     JSValue imports,buffer,error;
-    unsigned in_callback;
+    unsigned in_callback,binding_count,binding_capacity;
+    NestedBinding *bindings;
 } Nested;
 static Nested *nested_active;
-static void nested_reset_budget(void){nested_fuel=1000000000;nested_compile_turn=0;}
+static void nested_reset_budget(void){nested_fuel=1000000000;nested_compile_turn=0;nested_adapter_compile_turn=0;}
 
 /* GC traces all JS references held in native interpreter owners. */
-static void nested_module_finalizer(JSRuntime *r,JSValue val){(void)r;void *m=JS_GetOpaque(val,nested_module_class);if(m){sn_module_free(m);nested_modules--;}}
+static void nested_module_finalizer(JSRuntime *r,JSValue val){(void)r;void *m=JS_GetOpaque(val,nested_module_class);if(m){if(sn_is_adapter(m))nested_adapter_modules--;else nested_modules--;sn_module_free(m);}}
 static void nested_live_finalizer(JSRuntime *r,JSValue val){Nested *n=JS_GetOpaque(val,nested_live_class);if(!n)return;
     if(n->live)sn_instance_free(n->live);
-    JS_FreeValueRT(r,n->imports);JS_FreeValueRT(r,n->buffer);JS_FreeValueRT(r,n->error);free(n);nested_instances--;}
-static void nested_live_mark(JSRuntime *r,JSValueConst val,JS_MarkFunc *mark){Nested *n=JS_GetOpaque(val,nested_live_class);if(n){JS_MarkValue(r,n->imports,mark);JS_MarkValue(r,n->buffer,mark);JS_MarkValue(r,n->error,mark);}}
+    JS_FreeValueRT(r,n->imports);JS_FreeValueRT(r,n->buffer);JS_FreeValueRT(r,n->error);
+    for(unsigned i=0;i<n->binding_count;i++)JS_FreeValueRT(r,n->bindings[i].adapter);
+    free(n->bindings);free(n);nested_instances--;}
+static void nested_live_mark(JSRuntime *r,JSValueConst val,JS_MarkFunc *mark){Nested *n=JS_GetOpaque(val,nested_live_class);if(n){JS_MarkValue(r,n->imports,mark);JS_MarkValue(r,n->buffer,mark);JS_MarkValue(r,n->error,mark);for(unsigned i=0;i<n->binding_count;i++)JS_MarkValue(r,n->bindings[i].adapter,mark);}}
+static void nested_adapter_finalizer(JSRuntime *r,JSValue val){
+    NestedAdapter *a=JS_GetOpaque(val,nested_adapter_class);
+    if(a){JS_FreeValueRT(r,a->callback);free(a);nested_adapters--;}
+}
+static void nested_adapter_mark(JSRuntime *r,JSValueConst val,JS_MarkFunc *mark){
+    NestedAdapter *a=JS_GetOpaque(val,nested_adapter_class);if(a)JS_MarkValue(r,a->callback,mark);
+}
 static int nested_init_classes(JSRuntime *r){
     JSClassDef mod={.class_name="StasisWasmModule",.finalizer=nested_module_finalizer};
     JSClassDef live={.class_name="StasisWasmInstance",.finalizer=nested_live_finalizer,.gc_mark=nested_live_mark};
-    JS_NewClassID(&nested_module_class);JS_NewClassID(&nested_live_class);
-    if(JS_NewClass(r,nested_module_class,&mod)<0||JS_NewClass(r,nested_live_class,&live)<0)return -1;
+    JSClassDef adapter={.class_name="StasisWasmFunctionAdapter",.finalizer=nested_adapter_finalizer,.gc_mark=nested_adapter_mark};
+    JS_NewClassID(&nested_module_class);JS_NewClassID(&nested_live_class);JS_NewClassID(&nested_adapter_class);
+    if(JS_NewClass(r,nested_module_class,&mod)<0||JS_NewClass(r,nested_live_class,&live)<0||
+       JS_NewClass(r,nested_adapter_class,&adapter)<0)return -1;
     return 0;
 }
 static JSValue nested_throw(JSContext *c,const char *name,const char *message){
@@ -114,7 +143,19 @@ int stasis_nested_js_import(uintptr_t owner,size_t idx,void *caller,const SnValu
     void *old=n->caller;n->caller=caller;n->in_callback++;
     int rc=-1;JSValue av[64],value=JS_UNDEFINED,fn=JS_UNDEFINED;size_t i=0;
     if(nested_sync_out(c,n)<0)goto fail;
-    fn=JS_GetPropertyUint32(c,n->imports,idx);if(JS_IsException(fn))goto fail;
+    if(idx&NESTED_ADAPTER_BIT){
+        size_t binding=idx&~(size_t)NESTED_ADAPTER_BIT;
+        if(binding>=n->binding_count){JS_ThrowTypeError(c,"Invalid Wasm adapter binding");goto fail;}
+        NestedAdapter *a=JS_GetOpaque(n->bindings[binding].adapter,nested_adapter_class);
+        if(!a||a->context!=c||a->signature.argc!=argc||a->signature.results!=result_count){
+            JS_ThrowTypeError(c,"Invalid Wasm adapter callback");goto fail;
+        }
+        for(size_t j=0;j<argc;j++)if(args[j].tag!=a->signature.args[j]){JS_ThrowTypeError(c,"Invalid Wasm adapter parameter");goto fail;}
+        for(size_t j=0;j<result_count;j++)if(results[j].tag!=a->signature.result[j]){JS_ThrowTypeError(c,"Invalid Wasm adapter result");goto fail;}
+        fn=JS_DupValue(c,a->callback);
+    }else{
+        fn=JS_GetPropertyUint32(c,n->imports,idx);if(JS_IsException(fn))goto fail;
+    }
     for(;i<argc;i++){av[i]=nested_from_value(c,&args[i]);if(JS_IsException(av[i]))goto fail;}
     value=JS_Call(c,fn,JS_UNDEFINED,(int)argc,av);if(JS_IsException(value))goto fail;
     if(result_count==1){if(nested_to_value(c,value,results[0].tag,&results[0])<0)goto fail;}
@@ -131,24 +172,96 @@ done:
 }
 static JSValue nested_compile(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
     (void)self;if(argc!=1)return JS_ThrowTypeError(c,"Wasm module bytes required");
-    if(nested_modules>=8||nested_compile_turn>=4)return JS_ThrowRangeError(c,"Nested Wasm module quota");
     size_t len=0;uint8_t *p=JS_GetArrayBuffer(c,&len,argv[0]);if(!p)return JS_EXCEPTION;
     if(len>2*1024*1024)return JS_ThrowRangeError(c,"Nested Wasm module exceeds 2 MiB");
-    nested_compile_turn++;
+    int candidate=sn_adapter_candidate(p,len);
+    if(candidate){
+        if(nested_adapter_modules>=NESTED_ADAPTER_MODULES_MAX||nested_adapter_compile_turn>=NESTED_ADAPTER_COMPILE_MAX)
+            return JS_ThrowRangeError(c,"Nested Wasm function adapter module quota");
+        nested_adapter_compile_turn++;
+    }else{
+        if(nested_modules>=8||nested_compile_turn>=4)return JS_ThrowRangeError(c,"Nested Wasm module quota");
+        nested_compile_turn++;
+    }
     void *m=sn_compile(p,len);if(!m)return nested_throw(c,"CompileError",sn_error());
+    if(sn_is_adapter(m)!=candidate){sn_module_free(m);return nested_throw(c,"CompileError","Invalid function adapter classification");}
     JSValue obj=JS_NewObjectClass(c,nested_module_class);if(JS_IsException(obj)){sn_module_free(m);return obj;}
-    JS_SetOpaque(obj,m);nested_modules++;return obj;
+    JS_SetOpaque(obj,m);if(candidate)nested_adapter_modules++;else nested_modules++;return obj;
 }
 static JSValue nested_metadata(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
     (void)self;if(argc!=1)return JS_ThrowTypeError(c,"Wasm module required");
     void *m=JS_GetOpaque2(c,argv[0],nested_module_class);if(!m)return JS_EXCEPTION;
     const char *meta=sn_meta(m);return JS_ParseJSON(c,meta,strlen(meta),"<wasm module>");
 }
+static JSValue nested_instantiate_adapter(JSContext *c,void *m,JSValueConst imports){
+    if(nested_adapters>=NESTED_ADAPTERS_MAX)return JS_ThrowRangeError(c,"Nested Wasm function adapter quota");
+    if(!JS_IsArray(c,imports))return JS_ThrowTypeError(c,"Wasm import array required");
+    JSValue lenv=JS_GetPropertyStr(c,imports,"length");uint32_t len=0;
+    int bad=JS_ToUint32(c,&len,lenv);JS_FreeValue(c,lenv);if(bad<0)return JS_EXCEPTION;
+    if(len!=1)return nested_throw(c,"LinkError","Wasm function adapter requires one import");
+    JSValue fn=JS_GetPropertyUint32(c,imports,0);
+    if(JS_IsException(fn))return fn;
+    if(!JS_IsFunction(c,fn)){JS_FreeValue(c,fn);return nested_throw(c,"LinkError","Wasm adapter import is not callable");}
+    NestedAdapter *a=calloc(1,sizeof(*a));if(!a){JS_FreeValue(c,fn);return JS_ThrowOutOfMemory(c);}
+    if(sn_adapter_signature(m,&a->signature)<0){free(a);JS_FreeValue(c,fn);return nested_throw(c,"LinkError",sn_error());}
+    a->context=c;a->callback=fn;
+    JSValue obj=JS_NewObjectClass(c,nested_adapter_class);
+    if(JS_IsException(obj)){JS_FreeValue(c,fn);free(a);return obj;}
+    JS_SetOpaque(obj,a);nested_adapters++;return obj;
+}
+static JSValue nested_adapter_arity(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
+    (void)self;if(argc!=1)return JS_ThrowTypeError(c,"Wasm adapter required");
+    NestedAdapter *a=JS_GetOpaque2(c,argv[0],nested_adapter_class);if(!a)return JS_EXCEPTION;
+    if(a->context!=c)return JS_ThrowTypeError(c,"Cross-realm Wasm adapter");
+    return JS_NewUint32(c,a->signature.argc);
+}
+static JSValue nested_adapter_call(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
+    (void)self;if(argc!=2||!JS_IsArray(c,argv[1]))return JS_ThrowTypeError(c,"Invalid Wasm adapter call");
+    NestedAdapter *a=JS_GetOpaque2(c,argv[0],nested_adapter_class);if(!a)return JS_EXCEPTION;
+    if(a->context!=c||nested_adapter_depth>=16)return JS_ThrowTypeError(c,"Cross-realm or recursive Wasm adapter call");
+    nested_adapter_depth++;
+    JSValue av[64],raw=JS_UNDEFINED,ret=JS_EXCEPTION;size_t i=0;
+    SnValue convert={0};
+    // Numeric coercion of the actual validated Wasm ABI. This exact
+    // stateless re-export has no Wasm instructions to interpret before
+    // or after the one imported JS call.
+    for(;i<a->signature.argc;i++){
+        JSValue v=JS_GetPropertyUint32(c,argv[1],i);
+        if(JS_IsException(v))goto done;
+        int ok=nested_to_value(c,v,a->signature.args[i],&convert);JS_FreeValue(c,v);
+        if(ok<0)goto done;
+        av[i]=nested_from_value(c,&convert);if(JS_IsException(av[i]))goto done;
+    }
+    raw=JS_Call(c,a->callback,JS_UNDEFINED,(int)a->signature.argc,av);if(JS_IsException(raw))goto done;
+    if(!a->signature.results)ret=JS_UNDEFINED;
+    else if(a->signature.results==1){
+        if(nested_to_value(c,raw,a->signature.result[0],&convert)<0)goto done;
+        ret=nested_from_value(c,&convert);
+    }else{
+        JSValue list=JS_NewArray(c);if(JS_IsException(list))goto done;
+        for(unsigned j=0;j<a->signature.results;j++){
+            JSValue v=JS_GetPropertyUint32(c,raw,j);
+            if(JS_IsException(v)){JS_FreeValue(c,list);goto done;}
+            int ok=nested_to_value(c,v,a->signature.result[j],&convert);JS_FreeValue(c,v);
+            if(ok<0){JS_FreeValue(c,list);goto done;}
+            JSValue x=nested_from_value(c,&convert);if(JS_IsException(x)||JS_SetPropertyUint32(c,list,j,x)<0){JS_FreeValue(c,list);goto done;}
+        }
+        ret=list;
+    }
+done:
+    for(size_t j=0;j<i;j++)JS_FreeValue(c,av[j]);
+    if(!JS_IsException(raw))JS_FreeValue(c,raw);
+    nested_adapter_depth--;return ret;
+}
 static JSValue nested_instantiate(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
     (void)self;if(argc!=2)return JS_ThrowTypeError(c,"Wasm module and imports required");
+    void *m=JS_GetOpaque2(c,argv[0],nested_module_class);if(!m)return JS_EXCEPTION;
+    if(sn_is_adapter(m)){
+        if(nested_active&&nested_active->context!=c)return JS_ThrowTypeError(c,"Cross-realm Wasm adapter");
+        return nested_instantiate_adapter(c,m,argv[1]);
+    }
     if(nested_active)return JS_ThrowTypeError(c,"Nested Wasm instantiation during a call is unsupported");
     if(nested_instances>=4||nested_instances>=NESTED_TOTAL_MEMORY/nested_memory_limit)return JS_ThrowRangeError(c,"Nested Wasm instance memory reservation quota");
-    void *m=JS_GetOpaque2(c,argv[0],nested_module_class);if(!m)return JS_EXCEPTION;
     if(!JS_IsArray(c,argv[1]))return JS_ThrowTypeError(c,"Wasm import array required");
     // Snapshot the import function list; arbitrary mutation of the input
     // array must not change a linked instance.
@@ -221,6 +334,27 @@ static Nested *nested_checked(JSContext *c,JSValueConst val){
     if(n->context!=c||!n->live||(nested_active&&nested_active!=n)){JS_ThrowTypeError(c,"Cross-instance Wasm reference");return NULL;}
     return n;
 }
+static JSValue nested_bind_adapter(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
+    (void)self;if(argc!=2)return JS_ThrowTypeError(c,"Wasm instance and adapter required");
+    Nested *n=nested_checked(c,argv[0]);if(!n)return JS_EXCEPTION;
+    NestedAdapter *a=JS_GetOpaque2(c,argv[1],nested_adapter_class);if(!a)return JS_EXCEPTION;
+    if(a->context!=c)return JS_ThrowTypeError(c,"Cross-realm Wasm adapter");
+    for(unsigned i=0;i<n->binding_count;i++)
+        if(JS_VALUE_GET_PTR(n->bindings[i].adapter)==JS_VALUE_GET_PTR(argv[1]))return JS_NewInt32(c,n->bindings[i].ref);
+    if(n->binding_count>=NESTED_BINDINGS_MAX)return JS_ThrowRangeError(c,"Nested Wasm adapter binding quota");
+    if(n->binding_count==n->binding_capacity){
+        unsigned capacity=n->binding_capacity?n->binding_capacity*2:16;
+        NestedBinding *bindings=realloc(n->bindings,capacity*sizeof(*bindings));
+        if(!bindings)return JS_ThrowOutOfMemory(c);
+        n->bindings=bindings;n->binding_capacity=capacity;
+    }
+    unsigned index=n->binding_count;
+    int ref=sn_adapter_ref(n->live,n->caller,&a->signature,index);
+    if(ref<0)return nested_failure(c,n,"RuntimeError");
+    n->bindings[index].adapter=JS_DupValue(c,argv[1]);
+    n->bindings[index].ref=ref;n->binding_count++;
+    return JS_NewInt32(c,ref);
+}
 static JSValue nested_func_ref(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
     (void)self;if(argc!=2)return JS_ThrowTypeError(c,"Wasm function arguments required");
     Nested *n=nested_checked(c,argv[0]);if(!n)return JS_EXCEPTION;
@@ -253,6 +387,8 @@ static void install_nested_api(JSContext *c,JSValue global){
     NESTED_DEF("__stasisWasmCompile",nested_compile,1);NESTED_DEF("__stasisWasmMetadata",nested_metadata,1);
     NESTED_DEF("__stasisWasmInstantiate",nested_instantiate,2);NESTED_DEF("__stasisWasmCall",nested_call,3);
     NESTED_DEF("__stasisWasmFuncRef",nested_func_ref,2);NESTED_DEF("__stasisWasmFuncArity",nested_func_arity,2);NESTED_DEF("__stasisWasmTable",nested_table,2);
+    NESTED_DEF("__stasisWasmAdapterArity",nested_adapter_arity,1);NESTED_DEF("__stasisWasmAdapterCall",nested_adapter_call,2);
+    NESTED_DEF("__stasisWasmBindAdapter",nested_bind_adapter,2);
     NESTED_DEF("__stasisWasmBuffer",nested_buffer,1);NESTED_DEF("__stasisWasmGrow",nested_grow,2);NESTED_DEF("__stasisWasmGlobal",nested_global,3);
 #undef NESTED_DEF
 }

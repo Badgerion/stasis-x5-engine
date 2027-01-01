@@ -153,11 +153,96 @@ The signature metadata and same-instance reference identity survive cold
 restoration and the Node/Rust host boundary. This does not relax numeric
 call signatures, table limits, memory or fuel policy.
 
-The actual SQLite Fiddle worker now gets past its exported-function arity
+The earlier SQLite Fiddle worker gate got past its exported-function arity
 check. A disposable diagnostic of its unmodified worker code traced the
 next failure to its Emscripten function-table setup: it attempts to insert
 a function not owned by the same nested Wasm instance. That is explicitly
-rejected by the existing safe table boundary. SQLite Fiddle itself has not
-passed a query/resumption gate; SQL.js still does. Full cross-instance
+rejected by the existing safe table boundary. At that stage SQLite Fiddle itself had not
+passed a query/resumption gate; SQL.js still did. Full cross-instance
 function/JS callback table integration requires an additional safe
-interpreter boundary design, not simply deleting the check.
+interpreter boundary design, not simply deleting the check. The narrower
+stateless adapter solution and subsequent real Fiddle gate are below.
+
+## Stateless, validated direct import function adapters
+
+A narrow cross-instance capability covers the actual stateless adapter
+shape used by SQLite's unmodified jsFuncToWasm glue: an input no larger
+than 512 bytes, with exactly one numeric function type, one function
+import of that type, and one direct export of function index zero.
+Only the type/import/export sections are permitted; Wasmi validates the
+entire module before the exact signature is retained. The classifier
+does not treat modules with code, memory, globals, tables, start,
+multiple imports/exports, or other section types as adapters.
+
+This module has no executable instructions or independent runtime state;
+its only exported operation is that exact typed imported JS callback.
+Stasis therefore retains a branded native function adapter (callback
+and numeric ABI), instead of reserving a separate interpreter store.
+Direct calls perform Wasm numeric argument/result conversion, including
+i64 BigInt and f32 rounding, and remain nonconstructible. An adapter
+inserted into an exported funcref table is linked as a genuine typed
+Wasmi host Func *inside that destination store*. The interpreter handles
+indirect-call type checking and dispatch. Its native owner tracks and
+marks the adapter callback, while a snapshot-local reference cache
+preserves table.get identity across cold restoration. The normal
+synchronous Wasmi Caller boundary synchronizes destination memory
+and permits existing same-instance reentry into its actual exports.
+No Func handle from a foreign store is inserted, and arbitrary
+cross-instance Wasm exports or cross-instance reentry remain refused.
+
+Tiny validated adapter modules and callback objects have separate
+bounds (256 live adapter module handles, 128 adapter compilations
+per outer checkpoint, 1024 live callback adapters, and 1024 bindings
+per destination instance). The existing 8 ordinary module handles,
+4 ordinary compilations per checkpoint, 4 instances, full per-instance
+memory reservation and total 64 MiB memory ceiling are unchanged.
+The existing Wasmi reference, table, execution fuel and recursion
+limits still apply. A module with actual Wasm state continues to
+reserve ordinary instance memory; no quota is inferred from an
+exported-memory-only view. This subset is intended for real
+Emscripten/SQLite import-reexport callback wrappers, not arbitrary
+cross-store function/table aliasing.
+
+
+### Actual SQLite Fiddle shell query and cold database continuity
+
+The current public sqlite.org/fiddle deployment's original
+fiddle-module.wasm is 1,474,517 bytes, SHA-256
+b32041d1570ee5f1af44e82aa8876d8dd14e3e1d1aa32fe06236902c4313a293.
+Its original fiddle-worker.js and fiddle-module.js (853,913 bytes)
+load the genuine SQLite shell version 3.55.0. Its own jsFuncToWasm
+constructs the validated direct-import-reexport shape described above;
+actual Wasmi destination-store callbacks now support this without
+additional memory-reserving Wasm instances. The next real UI check,
+jquery-terminal's keyboard feature detection, is supported by
+KeyboardEvent WebIDL attributes on the prototype, with realm-local
+branded values retained across restore.
+
+The strict gate uses the original UI's Toggle view and Run controls
+and actual SQL commands, not a replacement database or output:
+
+\`\`\`sh
+python3 bench/realworld/prepare.py sqlite
+node bench/realworld/sqlite-fiddle.mjs freeze
+node bench/realworld/sqlite-fiddle.mjs restore
+\`\`\`
+
+In the branch-proven run, the actual worker was ready in 10 turns.
+Run created a table, inserted 20 and rendered the native SQLite shell
+box result SUM(n) = 20 in 8 turns. The 10,135,086-byte snapshot held
+the database, callback references, worker, input, output and original
+Run button. The distinct-process restore took 3,519 ms under concurrent
+load. The original worker and DOM objects were identical; another
+real Run inserted 22 and rendered SUM(n) = 42 in 8 turns while keeping
+the old result 20. Zero worker/UI errors, zero bounded checkpoint
+errors, and zero source-resolver or network calls occurred during
+restore. The ordinary default nested-memory authorization remained
+unchanged. These are measured branch observations, not general
+performance claims. The test asserts actual SQL database continuity
+and does not claim arbitrary native extensions or all SQLite UI APIs.
+
+The typed adapter regressions exercise real call_indirect, genuine
+signature-trap behavior, callback exceptions, same-store reentry and
+memory synchronization, two distinct destination stores, table.get
+identity, and cold closure preservation. A Node/Rust/Node test uses
+the same guest snapshot through both native host implementations.

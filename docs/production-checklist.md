@@ -21,30 +21,49 @@ API is an explicit follow-up, not a silent pass.
 
 ## Remaining application gates
 
-- [ ] Dedicated workers owned by isolated external frames: native ownership,
+- [x] Dedicated workers owned by isolated external frames: native ownership,
   bounded queues/transfer, termination, source authorization, cold restore;
   actual Sandpack compile, rendered preview and subsequent edit.
 - [ ] React docs: genuine selective hydration of nested Suspense, original
   iframe initialization and real interactive gallery/Sandpack preview.
-- [ ] Dillinger: bounded native layout transport, actual Monaco keyboard
+- [x] Dillinger: bounded native layout transport, actual Monaco keyboard
   editing, Markdown preview update, cold restore and additional edit.
 - [ ] Mermaid Live: standards-aware media interfaces and actual editor /
   diagram workflow; do not claim media decoding without a decoder.
-- [ ] JS Paint: window relationship and accurate drawing/geometry; preserve
+- [x] JS Paint: window relationship and accurate drawing/geometry; preserve
   Excalidraw's strict painted-pixel regression.
 - [ ] Modern 2048: actual gameplay and rendering (WebGL path); distinguish
   legacy 2048 from current deployment.
 - [ ] OpenStreetMap: graphical tile rendering and interaction, beyond state
   and tile URL selection.
-- [ ] SQLite Fiddle: actual API/function table compatibility and durable
+- [x] SQLite Fiddle: actual API/function table compatibility and durable
   database interaction, beyond the passing SQL.js GUI gate.
-- [ ] Vue examples and iframe REPL: real example interactions and resumption.
-- [ ] JSON Editor Online: actual Astro app hydration and edit.
-- [ ] Hacker News Algolia: bounded actual search and continued operation.
-- [ ] Timeanddate stopwatch: actual Start/Stop and restored elapsed state.
-- [ ] Backbone TodoMVC: find a working official or verified deployment
+- [x] Vue examples and iframe REPL: real example interactions and resumption.
+- [x] JSON Editor Online: actual Astro app hydration and edit.
+- [x] Hacker News Algolia: bounded actual search and continued operation.
+- [x] Timeanddate stopwatch: actual Start/Stop and restored elapsed state.
+- [x] Backbone TodoMVC: find a working official or verified deployment
   (the previous live page referenced missing assets), then test; report
   an upstream failure separately if no valid deployment is available.
+
+## Verified PR #21 and #23 application gates
+
+PR #21 verified the original deployed Sandpack compile and HMR, actual JSON
+Editor Astro controls, HN search, JS Paint Line and Excalidraw pixels, and the
+full deployed Svelte compiler across cold process restore. React selective
+hydration and original iframe initialization passed; full doc-gallery compile
+is still not proven. JS Paint's default Pencil requires separately scoped
+experimental WebGL support.
+
+PR #23 exact runtime: 216 JavaScript and 134 Rust tests pass. Genuine cold
+checks pass on Dillinger editor/preview, SQLite Fiddle (SUM 20 -> 42),
+Timeanddate stopwatch, official Backbone distribution, actual Vue counter (0 ->
+1 -> 2, preserving editor, iframe, proxy and button identity), and deployed
+Svelte compiler/recompile. The Vue gate accepts only up to two explicit
+optional es-module-shims capture denials (native import maps are used); no
+other logs or unhandled rejections. The Svelte gate recovered one bounded
+microtask checkpoint error per compile phase. These are feature-level proofs,
+not clean browser parity or unrestricted host access.
 
 ## Production engine hardening
 

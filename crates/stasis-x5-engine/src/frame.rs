@@ -203,3 +203,50 @@ pub fn frame_resolver_host_entry(
     });
     Ok(("__stasisResolveFrameDocument".into(), entry))
 }
+
+/// Opt-in module sources for generated sandboxed srcdoc documents of one
+/// exact HTTPS embedding page. A requested same-origin sandbox is still
+/// an opaque isolated realm, and no DOM alias or ambient I/O is granted.
+pub fn inline_frame_capture_host_entry(parent_document_url:&str,capture:Value)->Result<(String,HostFn),String>{
+    let parent=checked_url(parent_document_url,false)?.to_string();
+    if !capture.is_object(){return Err("invalid inline frame capture".into());}
+    let modules=resources(capture.get("resources"))?;
+    let styles=resources(capture.get("stylesheets"))?;
+    if modules.len()>32 || modules.values().any(|v|v.as_str().unwrap_or("").len()>8*1024*1024) ||
+        serde_json::to_vec(&modules).map_err(|_|"invalid inline module capture")?.len()>8*1024*1024{
+        return Err("inline frame module capture exceeds capacity".into());
+    }
+    if serde_json::to_vec(&styles).map_err(|_|"invalid inline stylesheet capture")?.len()>CAPTURE_LIMIT{
+        return Err("inline frame stylesheet capture exceeds capacity".into());
+    }
+    let result=json!({"parentUrl":parent,"allowScripts":capture.get("allowScripts").and_then(Value::as_bool)==Some(true),
+        "allowSameOriginAsIsolated":capture.get("allowSameOriginAsIsolated").and_then(Value::as_bool)==Some(true),
+        "allowParentRootClass":capture.get("allowSameOriginAsIsolated").and_then(Value::as_bool)==Some(true)&&capture.get("allowParentRootClass").and_then(Value::as_bool)==Some(true),
+        "resources":modules,"stylesheets":styles});
+    let entry:HostFn=Arc::new(move |args:&[Value]|{
+        if args.len()!=1{return Err("invalid inline frame resolver arguments".into());}
+        let mut u=checked_url(args[0].as_str().ok_or("inline frame parent URL required")?,true)?;
+        u.set_fragment(None);
+        Ok(if u.as_str()==parent {result.clone()}else{Value::Null})
+    });
+    Ok(("__stasisResolveInlineFrameResources".into(),entry))
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+    #[test]
+    fn inline_module_capture_is_exact_parent_and_bounded() {
+        let (_,entry)=inline_frame_capture_host_entry("https://parent.example/app",json!({
+            "allowScripts":true,"allowSameOriginAsIsolated":true,
+            "resources":{"https://cdn.example/entry.js":"export const x=1"}
+        })).unwrap();
+        assert!(entry(&[json!("https://other.example/app")]).unwrap().is_null());
+        let accepted=entry(&[json!("https://parent.example/app#preview")]).unwrap();
+        assert_eq!(accepted["parentUrl"],"https://parent.example/app");
+        assert_eq!(accepted["resources"]["https://cdn.example/entry.js"],"export const x=1");
+        assert!(inline_frame_capture_host_entry("https://parent.example/app",json!({
+            "resources":{"https://user:pass@cdn.example/entry.js":"x"}
+        })).is_err());
+    }
+}

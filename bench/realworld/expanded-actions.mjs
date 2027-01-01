@@ -4,7 +4,7 @@ export const expanded = new Set(['2048','backbone','lit','jquery','codemirror','
 export function state(e,name){
  const expr={
  sqljs:`({editor:typeof editor!=='undefined'&&!!editor?.getValue,rows:Array.from(document.querySelectorAll('.tab-panel .results-content table tr')).map(n=>n.textContent.trim()),resultSets:Array.from(document.querySelectorAll('.tab-panel')).map(n=>({id:n.id,rows:Array.from(n.querySelectorAll('.results-content table tr')).map(r=>r.textContent.trim())})),output:document.querySelector('.tab-panel .results-content')?.textContent.trim().slice(0,1000),error:document.querySelector('#error')?.textContent})`,
- sqlite:`({output:document.querySelector('#output')?.value,disabled:document.querySelector('#btn-shell-exec')?.disabled})`,
+ sqlite:`({output:document.querySelector('#output')?.value,disabled:document.querySelector('#btn-shell-exec')?.disabled,ready:!!globalThis.SqliteFiddle&&!Object.hasOwn(SqliteFiddle._msgMap,'fiddle-ready')&&!!document.querySelector('#sqlite-version-link')?.innerText})`,
  play2048:`({canvas:document.querySelectorAll('canvas').length,root:document.querySelector('#root')?.textContent.slice(0,200)})`,
  '2048':`({game:JSON.parse(localStorage.getItem('gameState')||'null'),tiles:Array.from(document.querySelectorAll('.tile-container .tile')).map(t=>[t.className,t.textContent]),score:document.querySelector('.score-container')?.textContent})`,
  backbone:`({items:Array.from(document.querySelectorAll('.todo-list li')).map(n=>n.textContent.trim()),checkboxes:Array.from(document.querySelectorAll('.todo-list input[type=checkbox]')).map(n=>n.checked)})`,
@@ -38,8 +38,9 @@ export function action(e,name,second,pump){
    if(!state(e,name).editor)return {why:'SQL editor did not initialize'};
    e.eval(`editor.setValue(${JSON.stringify(sql)});document.querySelector('#execute').click()`);
   }else{
-   if(state(e,name).disabled)return {why:'native SQL worker not ready'};
-   e.eval(`document.querySelector('#input').value=${JSON.stringify(sql)};document.querySelector('#btn-shell-exec').click()`);
+   for(let i=0;i<30;i++){const ready=state(e,name);if(ready.ready&&!ready.disabled)break;pump(1);}
+   const ready=state(e,name);if(!ready.ready||ready.disabled)return {why:'native SQL worker not ready',ready};
+   e.eval(`if(document.body.classList.contains('terminal-mode'))document.querySelector('#terminal-button-placeholder button')?.click();document.querySelector('#input').value=${JSON.stringify(sql)};document.querySelector('#input').selectionStart=document.querySelector('#input').selectionEnd=0;document.querySelector('#btn-shell-exec').click()`);
   }
   pump(15);return {sql,after:state(e,name)};
  }
@@ -129,7 +130,7 @@ export function outcome(name,f,r){
  const a=f.appState,b=r.preActionState,c=r.appState;
  if(!a||!b||!c||JSON.stringify(a)!==JSON.stringify(b))return false;
  if(name==='sqljs')return !!(r.editorIdentity&&a.resultSets?.some(t=>JSON.stringify(t.rows)==='["stasis_total","20"]')&&c.resultSets?.some(t=>!a.resultSets.some(old=>old.id===t.id)&&JSON.stringify(t.rows)==='["stasis_total","42"]')&&!a.error&&!c.error);
- if(name==='sqlite')return !!(a.output?.split(/\r?\n/).some(l=>l.trim()==='20')&&c.output?.split(/\r?\n/).some(l=>l.trim()==='42')&&f.action?.sql&&r.action?.sql);
+ if(name==='sqlite'){const has=(o,n)=>o?.split(/\r?\n/).some(l=>l.trim()===n||l.replace(/^\s*│\s*|\s*│\s*$/g,'').trim()===n);return !!(has(a.output,'20')&&has(c.output,'42')&&f.action?.sql&&r.action?.sql);}
  if(name==='osm'){
    const matchingTiles=x=>x?.tileUrls?.length>=4&&x.tileUrls.every(u=>{try{return new URL(u).pathname.startsWith('/'+x.zoom+'/')}catch(_){return false}});
    const first=f.action?.before;
