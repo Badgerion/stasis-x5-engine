@@ -3,7 +3,7 @@
   "version": "0.7.0",
   "description": "Stasis X5 Engine: freeze a running JavaScript runtime and revive it in another process. Own QuickJS guest in WebAssembly, JS host for Node and Vercel serverless, snapshotable linear memory, guest DOM.",
   "scripts": {
-    "test": "node --test test/engine.test.mjs test/dom.test.mjs test/base.test.mjs test/pool.test.mjs test/wasm-package.test.mjs test/network-guest.test.mjs test/layout-wasm.test.mjs test/live-layout-package.test.mjs test/framework-resume.test.mjs test/crypto-resume.test.mjs test/timing-resume.test.mjs test/browser-compat.test.mjs test/blob-resume.test.mjs test/pointer-resume.test.mjs test/canvas-resume.test.mjs test/offscreen-transfer-resume.test.mjs test/image-bitmap-resume.test.mjs test/canvas-raster-fast.test.mjs test/fonts-resume.test.mjs test/worker-resume.test.mjs test/worker-raf-resume.test.mjs test/message-channel-resume.test.mjs test/regexp-legacy.test.mjs test/template-anchor-resume.test.mjs test/worker-network.test.mjs test/indexeddb-resume.test.mjs test/intl-resume.test.mjs test/dom-observer-inference.test.mjs test/range-layout.test.mjs test/gzip-stream-resume.test.mjs test/iframe-resume.test.mjs test/external-iframe-resume.test.mjs test/frame-workers-resume.test.mjs test/frame-data-resume.test.mjs test/svelte-preview-resume.test.mjs test/nested-wasm-resume.test.mjs test/detached-documents.test.mjs test/script-lifecycle.test.mjs test/cssom-resume.test.mjs test/dom-parser-resume.test.mjs test/text-codec-resume.test.mjs test/media-element-resume.test.mjs test/broadcast-channel-resume.test.mjs test/hit-testing-resume.test.mjs test/captured-raster.test.mjs test/host-session.test.mjs test/animation-resume.test.mjs test/svg-geometry-resume.test.mjs",
+    "test": "node --test test/engine.test.mjs test/dom.test.mjs test/base.test.mjs test/pool.test.mjs test/wasm-package.test.mjs test/network-guest.test.mjs test/layout-wasm.test.mjs test/live-layout-package.test.mjs test/framework-resume.test.mjs test/crypto-resume.test.mjs test/timing-resume.test.mjs test/browser-compat.test.mjs test/blob-resume.test.mjs test/pointer-resume.test.mjs test/canvas-resume.test.mjs test/offscreen-transfer-resume.test.mjs test/image-bitmap-resume.test.mjs test/canvas-raster-fast.test.mjs test/fonts-resume.test.mjs test/worker-resume.test.mjs test/worker-raf-resume.test.mjs test/message-channel-resume.test.mjs test/regexp-legacy.test.mjs test/template-anchor-resume.test.mjs test/worker-network.test.mjs test/indexeddb-resume.test.mjs test/intl-resume.test.mjs test/dom-observer-inference.test.mjs test/range-layout.test.mjs test/gzip-stream-resume.test.mjs test/iframe-resume.test.mjs test/external-iframe-resume.test.mjs test/frame-workers-resume.test.mjs test/frame-data-resume.test.mjs test/svelte-preview-resume.test.mjs test/nested-wasm-resume.test.mjs test/detached-documents.test.mjs test/script-lifecycle.test.mjs test/cssom-resume.test.mjs test/dom-parser-resume.test.mjs test/text-codec-resume.test.mjs test/media-element-resume.test.mjs test/broadcast-channel-resume.test.mjs test/hit-testing-resume.test.mjs test/captured-raster.test.mjs test/host-session.test.mjs test/animation-resume.test.mjs test/svg-geometry-resume.test.mjs test/software-shader-stage.test.mjs test/software-webgl2.test.mjs test/software-webgl2-worker.test.mjs",
     "bench": "node bench/benchmark.mjs",
     "bench:pagesize": "node bench/pagesize.mjs",
     "bench:pool": "node bench/pool.mjs",
@@ -64,6 +64,9 @@
     "src/raster.js",
     "assets/blob.js",
     "assets/canvas.js",
+    "assets/software-shader-stage.js",
+    "assets/software-webgl2.js",
+    "src/software-webgl.js",
     "assets/svg-raster.js",
     "assets/input.js",
     "assets/nested-wasm.js",

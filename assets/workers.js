@@ -2,6 +2,13 @@
 // runtime. All queued work is guest-owned and checkpointed. The native
 // bridge transfers data-only graph encodings, never callable/realm objects.
 (() => {
+  // Optional source comes only from the host-selected immutable bootstrap
+  // variant, is captured before application scripts, and never exposed to
+  // page/frame code as a worker bootstrap injection API.
+  const experimentalGraphicsBootstrap=typeof globalThis.__stasisDedicatedGraphicsBootstrap==='string'?globalThis.__stasisDedicatedGraphicsBootstrap:'';
+  delete globalThis.__stasisDedicatedGraphicsBootstrap;
+  const traceGraphics=globalThis.__stasisGraphicsTraceEnabled===true;
+  if(traceGraphics)globalThis.__stasisGraphicsTraceLog=[];
   function makeCloneCodec(canvasHooks) {
     const cls=globalThis.__stasisNativeCloneClass;
     const cloneNative=globalThis.__stasisNativeClone;
@@ -623,7 +630,7 @@
     return delivered;
   }
 
-  function installDedicatedWorkers(codec,bootstrapCode,canonical,docAddress,verifyEntry,sourceGateway,allowed=()=>true) {
+  function installDedicatedWorkers(codec,bootstrapCode,canonical,docAddress,verifyEntry,sourceGateway,allowed=()=>true,diagnostic=false) {
     const create=globalThis.__stasisNativeWorkerCreate,send=globalThis.__stasisNativeWorkerSend;
     const step=globalThis.__stasisNativeWorkerStep,take=globalThis.__stasisNativeWorkerTake;
     const counts=globalThis.__stasisNativeWorkerQueueCounts;
@@ -679,7 +686,7 @@
           if(item.kind===1)worker.dispatchEvent(new ErrorEvent('error',{message:item.data,filename:brands.get(worker)?.url,cancelable:true}));
           else {
             let received;try{received=codec.readPacket(item.data);}catch(error){}
-            worker.dispatchEvent(received?new MessageEvent('message',received):new MessageEvent('messageerror'));
+            if(diagnostic&&received?.data?.__stasisGraphicsTrace){if(globalThis.__stasisGraphicsTraceLog.length<200)globalThis.__stasisGraphicsTraceLog.push(received.data.__stasisGraphicsTrace);}else worker.dispatchEvent(received?new MessageEvent('message',received):new MessageEvent('messageerror'));
           }
         }
         if(!exists(id))workerList.delete(id);
@@ -689,7 +696,7 @@
   }
   return pump;
   }
-  const pump=installDedicatedWorkers(codec,bootstrapCode,canonical,docAddress,url=>sameOrigin(url,docAddress()),sourceGateway);
+  const pump=installDedicatedWorkers(codec,bootstrapCode+experimentalGraphicsBootstrap,canonical,docAddress,url=>sameOrigin(url,docAddress()),sourceGateway,()=>true,traceGraphics);
   Object.defineProperty(globalThis,'__stasisPumpWorkers',{value:()=>pump()});
   // No timer flood and no concurrent callbacks: host only invokes this
   // through a fresh eval/checkpoint when native queues are under pressure.

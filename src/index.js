@@ -25,3 +25,5 @@ export { decodeCapturedPng, createCapturedPngStore } from './raster.js';
 export {createHostSessionManager,StasisHostSessionManager} from './host-session.js';
 
 export { verifyNormalizedFontCapture, installNormalizedFontCapture } from './font-capture.js';
+
+export {enableExperimentalSoftwareWebGL2} from './software-webgl.js';
