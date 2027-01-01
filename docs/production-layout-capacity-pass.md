@@ -98,3 +98,56 @@ this work; no queue capacities are raised. It never executes this
 relief during a nested parser/classic checkpoint or a clone transaction.
 Unready workers and an over-quota synchronous producer still retain
 normal quota behavior.
+
+## Exact subsequent packaged Dillinger readiness regression
+
+The later combined guest/layout build exposed an independent *application
+readiness* race in the public Dillinger benchmark. The original gate
+considered Monaco ready from its mounted model, geometry, rendered line,
+and initial Markdown heading alone. On that build a genuine keyboard edit
+changed the Monaco model and rendered seven editor lines, but after 60
+checkpoints the application store, saved draft and Markdown preview still
+contained the original 2,507-character Welcome document. There were no
+unhandled rejections. This is a failed prior-gate attempt, not a rendering
+pass.
+
+Inspection of the actual captured Dillinger app wrapper shows its
+`onDidChangeModelContent` callback is attached in a React passive effect
+following editor creation. The corrected gate observes the original
+application callback in the pinned Monaco event-emitter listener records;
+it does not attach, fire or replace a listener. At the old readiness gate
+there were 21 internal listeners, the app's content-change callback was
+absent, 22 timers were due, and worker queue pressure was only 2. After two
+genuine native checkpoints the original callback appeared (22 total
+listeners, 7 due timers, pressure still 2). This directly distinguishes
+application listener readiness from worker backpressure or the Markdown
+renderer. Neither the guest nor app logic was modified, and the previous
+strict keyboard, store, sanitization, save and identity assertions remain.
+
+The original public captures were reused without changing their bytes:
+Monaco 0.55.1's `editor.api-CalNCsUg.js` SHA-256
+`c10d0058fe0ee5d2c46c3b6cbb28474407be5d45ada35973f3230561f82c4de5`,
+editor worker SHA-256
+`816b0b9a5aa5626cbd29b19cf74a792829badeb8292316b88b1046dc0ecf2b4c`,
+and captured Dillinger wrapper chunk SHA-256
+`cb9efceee9df0ee59e6cf97f1e713745e799e0c3bf7cd512896986aefb791869`.
+The exact portable guest/layout SHA-256 fingerprints for this repeat were
+`2710eb2318291817d8551e3bd1ac8dcc3f9171f0d95d6af7eada549db05009c3` and
+`6c5d3ab2d4a9dce05d0679560bec72bfdcc0a2b13a83db2523a7a36a576e78f6`.
+
+The corrected `dillinger-drafts.mjs freeze --editor` produced the actual
+heading Stasis editor checkpoint, bold text, seven rendered lines and
+139-character model/current-store/saved-draft values. The live sanitized
+preview preserved the image and link elements while removing the unsafe
+handler and URL. The 23,369,621-byte checkpoint restored in a distinct
+Node process (PID 5 to 13; 11,254 ms under shared compute load), preserved
+the exact model/editor/DOM/preview identity and original attached app
+callback, and accepted a fresh keyboard edit. The actual new heading
+Stasis editor restored, strong again text, seven rendered lines and
+147-character persisted values passed the same sanitization assertions.
+No unsafe script ran and there were zero unhandled rejections in either
+phase. The expected unrelated ad script remained denied; no resolver or
+network call occurred during restore. The gate is a real application
+interaction and cold continuation, not general readiness for all React
+apps or a claim that pre-subscription input is captured by the upstream
+application.
