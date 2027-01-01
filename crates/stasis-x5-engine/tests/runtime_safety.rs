@@ -1,0 +1,58 @@
+use serde_json::json;
+use stasis_x5_engine::*;
+use std::sync::Arc;
+
+#[test]
+fn deep_recursion_and_interrupted_execution_are_recoverable() {
+    let clock: Clock = Arc::new(|| 0.0);
+    let mut e = create_engine(host_table(vec![]), clock.clone()).unwrap();
+    e.eval("globalThis.retained=17; function descend(n){return n===0?1:descend(n-1)+1}").unwrap();
+    assert_eq!(e.eval("descend(256)").unwrap(), json!(257));
+    let overflow = e.eval("descend(100000)").unwrap_err();
+    assert_eq!(overflow.code, "guest-error");
+    assert!(overflow.message.contains("stack overflow"), "{overflow}");
+    assert!(!e.poisoned());
+    assert_eq!(e.eval("retained").unwrap(), json!(17));
+    let snapshot=e.snapshot_full();
+    let mut r=restore_engine(&[&snapshot], None, host_table(vec![]), clock).unwrap();
+    assert_eq!(r.eval("descend(320)").unwrap(),json!(321));
+    assert!(r.eval("descend(100000)").unwrap_err().message.contains("stack overflow"));
+    assert!(r.eval("while(true){}").unwrap_err().message.contains("interrupted"));
+    assert_eq!(r.eval("++retained").unwrap(), json!(18));
+}
+
+#[test]
+fn host_trap_drops_pooled_instance() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fail=Arc::new(AtomicBool::new(false));
+    let f=fail.clone();
+    let clock: Clock=Arc::new(move || if f.load(Ordering::SeqCst) {
+        panic!("clock trap fixture")
+    } else { 12.0 });
+    let pool=Pool::new(1, host_table(vec![]), clock, None);
+    pool.warmup(1).unwrap();
+    let mut e=pool.fork().unwrap();
+    fail.store(true,Ordering::SeqCst);
+    assert_eq!(e.eval("__stasisNow()").unwrap_err().code, "guest-trap");
+    assert!(e.poisoned());
+    assert_eq!(e.eval("1").unwrap_err().code, "guest-trap");
+    assert_eq!(e.snapshot_incremental(&[]).unwrap_err().code, "guest-trap");
+    assert_eq!(e.try_snapshot_full().unwrap_err().code,"guest-trap");
+    assert_eq!(e.try_snapshot().unwrap_err().code,"guest-trap");
+    e.dispose();
+    fail.store(false,Ordering::SeqCst);
+    let mut healthy=pool.fork().unwrap();
+    assert_eq!(healthy.eval("__stasisNow()").unwrap(),json!(12));
+    assert!(!healthy.poisoned());
+    assert_eq!(pool.stats().fallbacks,1, "poisoned instance must not return to checkout pool");
+}
+
+#[test]
+fn rejection_diagnostics_survive_snapshot_and_exclude_handled_promises() {
+    let mut e=create_engine(host_table(vec![]),system_clock()).unwrap();
+    e.eval("globalThis.p=Promise.reject(new Error('persist')); Promise.reject('handled').catch(()=>{})").unwrap();
+    let snapshot=e.snapshot_full();
+    let mut r=restore_engine(&[&snapshot],None,host_table(vec![]),system_clock()).unwrap();
+    assert_eq!(r.eval("__stasisTakeUnhandledRejections().rejections.map(x=>[x.promise===p,x.reason.message])").unwrap(),json!([[true,"persist"]]));
+    assert_eq!(r.eval("__stasisTakeUnhandledRejections().rejections.length").unwrap(),json!(0));
+}

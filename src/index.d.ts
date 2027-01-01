@@ -2,6 +2,7 @@ export type NativeViewport = { width: number; height: number };
 export type NativeLayoutProvider = (tree: unknown, viewport?: NativeViewport, extras?: {stylesheets?: Record<string,string>;nativeTransferred?: boolean}) => Record<string,unknown>;
 export declare const nativeLayout: NativeLayoutProvider;
 export interface StasisEngine {
+  readonly poisoned: boolean;
   loadNativeDocument(html: string, options?: {viewport?: NativeViewport; stylesheets?: Record<string,string>}): unknown;
   eval(code: string): unknown;
   tick(): unknown;

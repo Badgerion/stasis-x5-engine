@@ -1,0 +1,81 @@
+# Release-blocker stabilization
+
+This increment improves Stasis as a portable, snapshotable browser runtime.
+It does not replace a full browser engine or assert production-wide parity.
+
+## Shipped
+
+* [Runtime safety](runtime-safety.md): a bounded WASM/QuickJS stack, interrupt
+  and microtask budgets, real error diagnostics, native classic-script source
+  URLs, and trap poisoning/disposal in both hosts. No invalid trapped instance
+  is reused in the pool. The original 256-call reproducer passes; excessive
+  recursion becomes a recoverable guest error in both Node and Rust.
+* [Browser compatibility](browser-compatibility.md): actual framework-required
+  DOM types, input reflection, SVG, adoption/import, inline handlers, URL
+  identity and explicitly authorized dynamic script loading. This fixes the
+  original framework startup failures without injecting application state.
+* Secure Web Crypto randomness: the Node and Rust hosts register a reserved
+  entropy capability backed by the OS. Integer typed-array views and the
+  65,536-byte quota are enforced; fresh entropy is obtained after restoration
+  and forks. `crypto.getRandomValues` and v4 `crypto.randomUUID` are supported.
+  SubtleCrypto is not implemented, and this does not supply browser secure
+  context/CSP enforcement.
+* Guest Performance timing with a persistent time origin, monotonic elapsed
+  time on the explicit host clock, user marks and measures. New document
+  transfer resets the origin; restore retains it. The entry buffer is bounded.
+  Resource/navigation timing and PerformanceObserver are not implemented.
+
+All capabilities are guest-resident or explicit host functions. No Chromium,
+remote browser, or runtime npm dependency is added. New test-only dependencies
+are pinned in package-lock. The changed host table and guest image fingerprint
+intentionally reject snapshots from the previous incompatible guest build.
+
+## Release gates and real public applications
+
+`npm test` includes real production React, Vue, and Svelte packages. Each
+fixture updates reactive state, leases a pending fetch, freezes to disk, exits
+the process, restores in a different process without boot replay, delivers the
+leased response exactly once, and performs another UI action. Its native
+geometry changes from 120 to 130 pixels, while the previously existing element
+remains identical. The fixture uses a controlled response, independently of
+the public-site HTTP checks.
+
+`sh bench/realworld/run.sh w3 todo todo-vue todo-svelte calc` exercises the
+publicly deployed sites' own assets. Observed feature passes during this
+increment:
+
+* React, Vue, Svelte TodoMVC: add a task via the actual input and Enter events;
+  freeze, restore without script replay, mark the prior task complete and add a
+  second task. Both items and checkbox state survive.
+* W3C ARIA tab example: active tab and event listener survive, then next
+  selection works.
+* Calculator.net: real inline button handlers retain an unfinished expression
+  and complete it to the displayed result 23 after process restoration.
+* TodoMVC's actual `learn.json` public XHR lease is an independent test via
+  `bench/realworld/pending-network.mjs`: complete the originally pending
+  callback after restore; no automatic replay and duplicate completion refused.
+
+These are feature-level passes, not a claim that every widget or site feature
+is implemented. Captures may drift as sites deploy; the harness stores source
+hashes, uses isolated processes and explicit read-only HTTP authorization,
+and intentionally does not publish downloaded website code or snapshots.
+It exits nonzero for unproven features instead of treating encoding a snapshot
+as success.
+
+## Remaining release blockers
+
+Public app boot remains incomplete on complex sites. The newer WASM runtime
+moves Desmos past the original trap, but browser API and graphics coverage
+remain incomplete; Excalidraw requires additional browser/graphics support.
+Hacker News Search and React docs may exceed shell/layout time budgets;
+Vue docs' iframe-based REPL and the Svelte playground still need live
+resource/lifecycle coverage and actual editor interaction tests. Real
+production application coverage must be widened beyond the passing task,
+tab and calculator flows before declaring full browser reliability.
+
+The execution poll budget is cooperative, not a hard wall-clock SLA:
+parsing, host callbacks, native layout, and some native operations need
+separate external limits. The next gate is successful real search and complex
+application resumption (including editor/canvas), bounded external resources
+and a conventional-browser comparison. Keep Hollow's existing fallback for
+unproven sites.

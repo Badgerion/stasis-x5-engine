@@ -10,6 +10,7 @@
 // host (Rust/wasmtime or JS/V8) froze it.
 import { networkMethods } from './network.js';
 import { readFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { nativeLayout } from './native-layout.js';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -25,7 +26,7 @@ export { NetworkPolicy } from './network.js';
 export const HOST_TABLE_VERSION = 2;
 export const BASE_VERSION = 2;
 export const ENGINE_ABI = 'guest-wasm-quickjs-2';
-const INTERNAL_HOST = ['__stasisNow', '__stasisNativeLayout'];
+const INTERNAL_HOST = ['__stasisNow', '__stasisNativeLayout', '__stasisRandomBytes'];
 const here = dirname(fileURLToPath(import.meta.url));
 
 let cachedWasm = null;
@@ -38,7 +39,7 @@ function guestWasmBytes(options = {}) {
 }
 function bootstrapCode() {
   if (!cachedBootstrap) {
-    cachedBootstrap = ['guest.js', 'network.js'].flatMap(name =>
+    cachedBootstrap = ['guest.js', 'network.js', 'crypto.js', 'timing.js'].flatMap(name =>
       readFileSync(join(here, '..', 'assets', name), 'utf8').replace(/\r?\n$/, '').split(/\r?\n/))
       .filter(l => !l.trimStart().startsWith('//')).map(l => l.trimStart()).join('\n');
   }
@@ -60,6 +61,11 @@ export function hostTableHash(host) {
   return sha256Hex(Buffer.from(canonical, 'utf8'));
 }
 
+function secureRandomBytes(length, ...extra) {
+  if (extra.length || !Number.isInteger(length) || length < 0 || length > 65536) throw new RangeError('invalid entropy request');
+  return Array.from(randomBytes(length));
+}
+
 async function makeInstance(slot, options = {}) {
   let memory = null;
   let cache = null;
@@ -78,7 +84,7 @@ async function makeInstance(slot, options = {}) {
         }
         const args = JSON.parse(Buffer.from(memory.buffer, argsPtr, argsLen).toString('utf8') || '[]');
         const names = Object.keys(slot.host || {}).sort();
-        const fn = id === -1 ? (slot.layoutProvider || nativeLayout) : slot.host[names[id]];
+        const fn = id === -2 ? secureRandomBytes : id === -1 ? (slot.layoutProvider || nativeLayout) : slot.host[names[id]];
         let result;
         try {
           if (typeof fn !== 'function') throw new Error(`unknown host id ${id}`);
@@ -105,15 +111,18 @@ async function makeInstance(slot, options = {}) {
   memory = instance.exports.memory;
   const ex = instance.exports;
   if (ex._initialize) ex._initialize();
-  ex.stasis_init();
+  if (ex.stasis_init() !== 0) throw new StasisSnapshotError("guest-init", "guest initialization failed");
   // Register host functions in deterministic sorted order; guest heap
   // stores ids, so order is part of the snapshot format.
   function register(name, id) {
     const bytes = Buffer.from(name, 'utf8');
+    if (bytes.length === 0 || bytes.length > 255) throw new TypeError("invalid host function name");
     const ptr = ex.stasis_alloc(bytes.length);
+    if (!ptr) throw new StasisSnapshotError("guest-out-of-memory", "cannot register host function");
     new Uint8Array(memory.buffer).set(bytes, ptr);
-    ex.stasis_register_host(id, ptr, bytes.length);
+    const status = ex.stasis_register_host(id, ptr, bytes.length);
     ex.stasis_free(ptr);
+    if (status !== 0) throw new StasisSnapshotError("guest-init", "host registration failed");
   }
   Object.keys(slot.host || {}).sort().forEach((name, id) => {
     if (typeof slot.host[name] !== 'function') throw new TypeError(`host.${name} is not a function`);
@@ -121,6 +130,7 @@ async function makeInstance(slot, options = {}) {
   });
   // Same reserved host name, ID and registration order as native Rust.
   register('__stasisNativeLayout', -1);
+  register('__stasisRandomBytes', -2);
   return { instance, memory, ex, fingerprint: guestFingerprint(options), wasmBytes: guestWasmBytes(options) };
 }
 
@@ -150,22 +160,51 @@ export function baseImageInfo(bytes) {
 class Engine {
   constructor({ inst, slot, base = null, poolRecord = null }) {
     this._inst = inst; this._slot = slot; this._base = base;
-    this._poolRecord = poolRecord; this._disposed = false; this.lastFreezeStats = null;
+    this._poolRecord = poolRecord; this._disposed = false; this._poisoned = false; this._evaluating = false; this.lastFreezeStats = null;
   }
   get _host() { return this._slot.host; }
-  eval(code) {
+  _assertUsable() {
+    if (this._poisoned) throw new StasisSnapshotError('guest-trap', 'guest trapped; restore an earlier checkpoint or create a new engine');
     if (this._disposed) throw new Error('engine disposed');
+    if (this._evaluating) throw new StasisSnapshotError('guest-reentrant', 'guest is already executing; nested host entry or snapshot is unsafe');
+  }
+  get poisoned() { return this._poisoned; }
+  _discardTrapped() {
+    this._poisoned = true;
+    if (this._poolRecord) {
+      const r = this._poolRecord;
+      this._poolRecord = null;
+      r.pool._discard(r.record);
+    }
+    this._inst = null;
+  }
+  eval(code) {
+    this._assertUsable();
     const { ex, memory } = this._inst;
     const bytes = Buffer.from(String(code), 'utf8');
-    const ptr = ex.stasis_alloc(bytes.length + 1);
-    const heap = new Uint8Array(memory.buffer);
-    heap.set(bytes, ptr); heap[ptr + bytes.length] = 0;
-    const status = ex.stasis_eval(ptr, bytes.length);
-    ex.stasis_free(ptr);
-    const rptr = ex.stasis_result_ptr(); const rlen = ex.stasis_result_len();
-    let envelope = { u: 1 };
-    try { envelope = JSON.parse(Buffer.from(memory.buffer, rptr, rlen).toString('utf8')); } catch { /* keep u */ }
-    if (status !== 0) throw new Error(`guest error: ${envelope.e || 'guest error'}`);
+    if (bytes.length >= 0x7fffffff) throw new RangeError('guest input exceeds ABI length');
+    let status, envelope;
+    this._evaluating = true;
+    try {
+      const ptr = ex.stasis_alloc(bytes.length + 1);
+      if (!ptr) throw new StasisSnapshotError('guest-out-of-memory', 'cannot allocate guest input');
+      const heap = new Uint8Array(memory.buffer);
+      if (ptr < 0 || ptr + bytes.length + 1 > heap.length) throw new Error('invalid guest allocation');
+      heap.set(bytes, ptr); heap[ptr + bytes.length] = 0;
+      status = ex.stasis_eval(ptr, bytes.length);
+      ex.stasis_free(ptr);
+      const rptr = ex.stasis_result_ptr(); const rlen = ex.stasis_result_len();
+      if (rptr <= 0 || rlen < 0 || rptr + rlen > memory.buffer.byteLength) throw new Error('invalid guest result');
+      envelope = JSON.parse(Buffer.from(memory.buffer, rptr, rlen).toString('utf8'));
+    } catch (error) {
+      // A trap or uncaught host exception aborts Wasm before C/QuickJS can
+      // unwind. Linear memory alone cannot repair the native stack global.
+      // Never freeze or reuse that instance, even after a pool overwrite.
+      if (error?.code === 'guest-out-of-memory') throw error;
+      this._discardTrapped();
+      throw new StasisSnapshotError('guest-trap', 'guest trapped; instance discarded: ' + String(error?.message || error));
+    } finally { this._evaluating = false; }
+    if (status !== 0 || envelope.e) throw new Error(`guest error: ${envelope.e || 'guest error'}`);
     return envelope.u ? undefined : envelope.v;
   }
   tick() { return this.eval('__stasisRunTimers()'); }
@@ -179,8 +218,8 @@ class Engine {
   runScripts(entries, documentUrl) {
     return this.eval('globalThis.__stasisRunScripts(' + JSON.stringify(entries) + ',' + JSON.stringify(documentUrl ?? null) + ')');
   }
-  memoryImage() { return Buffer.from(this._inst.memory.buffer.slice(0)); }
-  _memoryView() { return Buffer.from(this._inst.memory.buffer); }
+  memoryImage() { this._assertUsable(); return Buffer.from(this._inst.memory.buffer.slice(0)); }
+  _memoryView() { this._assertUsable(); return Buffer.from(this._inst.memory.buffer); }
   dirtyPages() {
     const memory = this._memoryView();
     if (!this._base) { const t = Math.ceil(memory.length / PAGE_SIZE); return { dirtyCount: t, totalPages: t, against: 'none' }; }
@@ -249,10 +288,12 @@ class Engine {
     });
   }
   async restore(bytesOrChain, options = {}) {
+    this._assertUsable();
     return restoreEngine(bytesOrChain, { host: this._host, clock: this._slot.clock, layoutProvider: this._slot.layoutProvider, wasmBytes: this._inst.wasmBytes, ...options });
   }
   dispose() {
     if (this._disposed) return;
+    if (this._evaluating) throw new StasisSnapshotError("guest-reentrant", "cannot dispose an executing engine");
     this._disposed = true;
     if (this._poolRecord) { const r = this._poolRecord; this._poolRecord = null; r.pool._checkin(r.record); }
     this._inst = null;
@@ -424,6 +465,12 @@ export class StasisPool {
     this._checkedOut.add(record);
     this._stats.checkoutSamplesMs.push(performance.now() - started);
     return record;
+  }
+  _discard(record) {
+    this._checkedOut.delete(record);
+    if (record.timer) clearTimeout(record.timer);
+    if (!record.ephemeral) this._total = Math.max(0, this._total - 1);
+    this._stats.disposedInstances++;
   }
   _checkin(record) {
     this._stats.checkins++;

@@ -72,7 +72,7 @@
 #define CONFIG_ATOMICS
 #endif
 
-#if !defined(EMSCRIPTEN)
+#if !defined(EMSCRIPTEN) || defined(STASIS_WASM_STACK_CHECK)
 /* enable stack limitation */
 #define CONFIG_STACK_CHECK
 #endif
@@ -1586,8 +1586,11 @@ static inline uintptr_t js_get_stack_pointer(void)
 static inline BOOL js_check_stack_overflow(JSRuntime *rt, size_t alloca_size)
 {
     uintptr_t sp;
-    sp = js_get_stack_pointer() - alloca_size;
-    return unlikely(sp < rt->stack_limit);
+    sp = js_get_stack_pointer();
+    /* Do not let a large alloca request underflow the unsigned stack
+       pointer and appear to have unlimited space. */
+    return unlikely(rt->stack_limit != 0 &&
+                    (sp < rt->stack_limit || alloca_size > sp - rt->stack_limit));
 }
 #endif
 
@@ -16851,6 +16854,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #define BREAK           SWITCH(pc)
 #endif
 
+#ifdef STASIS_WASM_STACK_CHECK
+    /* Non-bytecode functions and suspended generator resumes bypass
+       the bytecode allocation check below. Guard every entry. */
+    if (js_check_stack_overflow(rt, 0))
+        return JS_ThrowStackOverflow(caller_ctx);
+#endif
     if (js_poll_interrupts(caller_ctx))
         return JS_EXCEPTION;
     if (unlikely(JS_VALUE_GET_TAG(func_obj) != JS_TAG_OBJECT)) {

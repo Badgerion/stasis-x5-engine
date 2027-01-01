@@ -1,0 +1,1 @@
+import {createEngine} from '../../src/index.js';for(let n of [32,128,256,512,1024,2048]){const e=await createEngine();try{console.log(n,e.eval('function recurse(n){return n?1+recurse(n-1):0};recurse('+n+')'))}catch(e){console.log(n,String(e),e.stack?.split('\n')[1]);}e.dispose()}

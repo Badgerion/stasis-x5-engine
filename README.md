@@ -93,6 +93,21 @@ remains only as a reference. See the WASM package section below. Native ESM and 
 are available from both hosts; a tested Node → Rust → Node transfer preserves
 module bindings, a pending request, DOM and event listeners.
 
+## Release-blocker stabilization
+
+The engine now includes bounded QuickJS/WASM execution, trap-safe pool
+disposal, native framework-compatible DOM APIs and classic-script filenames,
+OS-backed Web Crypto randomness, and snapshotable Performance timing.
+Actual React, Vue and Svelte production bundles are regression-tested through
+fresh-process restoration with pending network and live geometry.
+
+See [release readiness](docs/release-readiness.md), [runtime safety](docs/runtime-safety.md)
+and [browser compatibility](docs/browser-compatibility.md). Run
+`npm run test:frameworks` for deterministic framework restoration and
+`npm run bench:realworld -- w3 todo todo-vue todo-svelte calc` for the
+opt-in public-site smoke suite. Complex editor/canvas sites and hard host
+resource deadlines are still incomplete; this is not full browser parity.
+
 ## Architecture (reference JavaScript host)
 
 - **Engine (`src/engine.js`)**: guest runtime lifecycle. `createEngine`,

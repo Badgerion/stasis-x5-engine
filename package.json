@@ -3,12 +3,14 @@
   "version": "0.7.0",
   "description": "Stasis X5 Engine: freeze a running JavaScript runtime and revive it in another process. Own QuickJS guest in WebAssembly, JS host for Node and Vercel serverless, snapshotable linear memory, guest DOM.",
   "scripts": {
-    "test": "node --test test/engine.test.mjs test/dom.test.mjs test/base.test.mjs test/pool.test.mjs test/wasm-package.test.mjs test/network-guest.test.mjs test/layout-wasm.test.mjs test/live-layout-package.test.mjs",
+    "test": "node --test test/engine.test.mjs test/dom.test.mjs test/base.test.mjs test/pool.test.mjs test/wasm-package.test.mjs test/network-guest.test.mjs test/layout-wasm.test.mjs test/live-layout-package.test.mjs test/framework-resume.test.mjs test/crypto-resume.test.mjs test/timing-resume.test.mjs test/browser-compat.test.mjs",
     "bench": "node bench/benchmark.mjs",
     "bench:pagesize": "node bench/pagesize.mjs",
     "bench:pool": "node bench/pool.mjs",
     "test:wasm": "node --test test/wasm-package.test.mjs",
-    "pack:check": "npm pack --dry-run"
+    "pack:check": "npm pack --dry-run",
+    "test:frameworks": "node --test test/framework-resume.test.mjs",
+    "bench:realworld": "sh bench/realworld/run.sh"
   },
   "keywords": [
     "javascript",
@@ -30,7 +32,12 @@
     "./package.json": "./package.json"
   },
   "devDependencies": {
-    "preact": "^10.29.8"
+    "esbuild": "0.28.2",
+    "preact": "^10.29.8",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "svelte": "5.64.0",
+    "vue": "3.5.48"
   },
   "types": "src/index.d.ts",
   "files": [
@@ -45,7 +52,9 @@
     "assets/network.js",
     "src/network.js",
     "src/native-layout.js",
-    "assets/layout.wasm"
+    "assets/layout.wasm",
+    "assets/crypto.js",
+    "assets/timing.js"
   ],
   "engines": {
     "node": ">=18"
