@@ -19,6 +19,7 @@ const FUNC_REF_BIT: usize = 0x8000_0000;
 #[derive(Clone, Copy, Default)]
 pub struct Value { tag: u32, _padding: u32, bits: u64 }
 #[repr(C)]
+#[derive(Clone,Copy)]
 pub struct Signature { argc: u32, results: u32, args: [u8; MAX_ARGS], result: [u8; MAX_RESULTS] }
 #[repr(C)]
 pub struct MemoryView { ptr: *mut u8, len: usize }
@@ -47,10 +48,62 @@ fn from_abi(v:&Value,ty:ValType)->Result<Val,Error>{
     Ok(match ty{ValType::I32=>Val::I32(v.bits as i32),ValType::I64=>Val::I64(v.bits as i64),ValType::F32=>Val::F32(f32::from_bits(v.bits as u32).into()),ValType::F64=>Val::F64(f64::from_bits(v.bits).into()),_=>return Err(Error::new("unsupported Wasm value"))})
 }
 fn kind(t:&ExternType)->&'static str{match t {ExternType::Func(_)=>"function",ExternType::Memory(_)=>"memory",ExternType::Global(_)=>"global",ExternType::Table(_)=>"table"}}
-pub struct Compiled { engine:Engine, module:Module, names:Vec<String>, meta:CString, memory_name:Option<String> }
+pub struct Compiled { executable:Option<(Engine,Module)>, alias:Option<Signature>, names:Vec<String>, meta:CString, memory_name:Option<String> }
 struct State { owner:usize, limits:StoreLimits, memory_name:Option<String> }
 pub struct Live { store:Store<State>, instance:Instance, names:Vec<String>, memory:Option<Memory>, refs:Vec<Func>, ref_ids:BTreeMap<String,usize> }
 
+// A stateless direct re-export may be represented by a typed host function
+// rather than retaining an independent Wasmi store. Only the type, import
+// and export sections are allowed; Wasmi still validates the complete module
+// and its single imported and exported numeric function below.
+fn adapter_candidate(bytes:&[u8])->bool{
+    if bytes.len()>512||!bytes.starts_with(b"\x00asm\x01\x00\x00\x00"){return false;}
+    fn leb(bytes:&[u8],i:&mut usize)->Option<usize>{
+        let mut n=0;
+        for shift in (0..35).step_by(7){
+            let b=*bytes.get(*i)?;*i+=1;
+            // The entire candidate is <=512 bytes and its counts are tiny.
+            if shift>=14&&(b&127)!=0{return None;}
+            if shift<14{n|=((b&127) as usize)<<shift;}
+            if b&128==0{return Some(n);}
+        }
+        None
+    }
+    fn byte(bytes:&[u8],i:&mut usize)->Option<u8>{let b=*bytes.get(*i)?;*i+=1;Some(b)}
+    fn name(bytes:&[u8],i:&mut usize)->Option<()>{
+        let len=leb(bytes,i)?;if len>bytes.len().saturating_sub(*i){return None;}*i+=len;Some(())
+    }
+    fn numeric_types(bytes:&[u8],i:&mut usize,max:usize)->Option<()>{
+        let n=leb(bytes,i)?;
+        if n>max{return None;}
+        for _ in 0..n{if !matches!(byte(bytes,i)?,0x7c..=0x7f){return None;}}
+        Some(())
+    }
+    fn section_is_adapter(id:u8,payload:&[u8])->Option<()>{
+        let mut i=0;
+        if leb(payload,&mut i)?!=1{return None;}
+        match id{
+            1=>{if byte(payload,&mut i)?!=0x60{return None;}numeric_types(payload,&mut i,MAX_ARGS)?;numeric_types(payload,&mut i,MAX_RESULTS)?;}
+            2=>{name(payload,&mut i)?;name(payload,&mut i)?;if byte(payload,&mut i)?!=0||leb(payload,&mut i)?!=0{return None;}}
+            7=>{name(payload,&mut i)?;if byte(payload,&mut i)?!=0||leb(payload,&mut i)?!=0{return None;}}
+            _=>return None,
+        }
+        (i==payload.len()).then_some(())
+    }
+    let mut i=8;
+    for section in [1u8,2,7] {
+        if byte(bytes,&mut i)!=Some(section){return false;}
+        let Some(len)=leb(bytes,&mut i)else{return false;};
+        if len==0||len>bytes.len().saturating_sub(i){return false;}
+        if section_is_adapter(section,&bytes[i..i+len]).is_none(){return false;}
+        i+=len;
+    }
+    i==bytes.len()
+}
+#[no_mangle] pub unsafe extern "C" fn sn_adapter_candidate(bytes:*const u8,len:usize)->i32{
+    if bytes.is_null()||len>512{return 0;}
+    adapter_candidate(slice::from_raw_parts(bytes,len)) as i32
+}
 #[no_mangle] pub unsafe extern "C" fn sn_compile(bytes:*const u8,len:usize)->*mut Compiled {
     let result=(|| -> Result<Compiled,Error>{
         if bytes.is_null()||len>MAX_BYTES{return Err(Error::new("nested WebAssembly module exceeds 2 MiB"))}
@@ -58,7 +111,9 @@ pub struct Live { store:Store<State>, instance:Instance, names:Vec<String>, memo
         config.enforced_limits(EnforcedLimits::strict());
         config.consume_fuel(true).set_max_recursion_depth(512).set_max_stack_height(512*1024).set_max_cached_stacks(0);
         let engine=Engine::new(&config);
-        let module=Module::new(&engine,slice::from_raw_parts(bytes,len))?;
+        let source=slice::from_raw_parts(bytes,len);
+        let candidate=adapter_candidate(source);
+        let module=Module::new(&engine,source)?;
         let mut imports=Vec::new();let mut exports=Vec::new();let mut names=Vec::new();let mut memory_name=None;
         for i in module.imports(){
             if imports.len()>=MAX_IMPORTS{return Err(Error::new("nested Wasm import limit"))}
@@ -70,22 +125,44 @@ pub struct Live { store:Store<State>, instance:Instance, names:Vec<String>, memo
             names.push(e.name().to_owned());
             exports.push(json!({"name":e.name(),"kind":kind(e.ty())}));
         }
-        let meta=CString::new(json!({"imports":imports,"exports":exports}).to_string()).map_err(|_|Error::new("invalid module metadata"))?;
-        Ok(Compiled{engine,module,names,meta,memory_name})
+        let alias=if candidate {
+            // Validation already guarantees that with no function/code
+            // section this export is the sole directly imported function.
+            if imports.len()!=1||exports.len()!=1{return Err(Error::new("not a single function adapter"))}
+            let imported=module.imports().next().ok_or_else(||Error::new("missing function adapter import"))?;
+            let exported=module.exports().next().ok_or_else(||Error::new("missing function adapter export"))?;
+            let ty=match (imported.ty(),exported.ty()){
+                (ExternType::Func(a),ExternType::Func(b)) if a==b=>a.clone(),
+                _=>return Err(Error::new("unsupported function adapter signature")),
+            };
+            let mut sig=Signature{argc:0,results:0,args:[0;MAX_ARGS],result:[0;MAX_RESULTS]};
+            signature(ty,&mut sig)?;
+            Some(sig)
+        }else{None};
+        let meta=CString::new(json!({"imports":imports,"exports":exports,"functionAdapter":alias.is_some()}).to_string()).map_err(|_|Error::new("invalid module metadata"))?;
+        // A validated pure import-only adapter has no interpreter state to
+        // retain. Drop its validation engine/module immediately.
+        let executable=if alias.is_some(){None}else{Some((engine,module))};
+        Ok(Compiled{executable,alias,names,meta,memory_name})
     })();
     match result{Ok(m)=>Box::into_raw(Box::new(m)),Err(e)=>{error(e);std::ptr::null_mut()}}
 }
 #[no_mangle] pub unsafe extern "C" fn sn_meta(m:*const Compiled)->*const std::ffi::c_char { (*m).meta.as_ptr() }
+#[no_mangle] pub unsafe extern "C" fn sn_is_adapter(m:*const Compiled)->i32{(*m).alias.is_some() as i32}
+#[no_mangle] pub unsafe extern "C" fn sn_adapter_signature(m:*const Compiled,out:*mut Signature)->i32{
+    match (*m).alias{Some(sig)=>{*out=sig;0},None=>error("not a pure function adapter")}
+}
 #[no_mangle] pub unsafe extern "C" fn sn_module_free(m:*mut Compiled){if !m.is_null(){drop(Box::from_raw(m));}}
 
 #[no_mangle] pub unsafe extern "C" fn sn_instantiate(m:*const Compiled,owner:usize,budget:*mut u64,memory_limit:usize)->*mut Live{
     let m=&*m;
     let result=(||->Result<Live,Error>{
         if !(MIN_MEMORY..=MAX_MEMORY).contains(&memory_limit)||memory_limit%65536!=0{return Err(Error::new("invalid nested Wasm memory policy"))}
-        let mut store=Store::new(&m.engine,State{owner,limits:StoreLimitsBuilder::new().memory_size(memory_limit).table_elements(16384).instances(1).memories(1).tables(2).build(),memory_name:m.memory_name.clone()});
+        let (engine,module)=m.executable.as_ref().ok_or_else(||Error::new("pure adapter has no interpreter instance"))?;
+        let mut store=Store::new(engine,State{owner,limits:StoreLimitsBuilder::new().memory_size(memory_limit).table_elements(16384).instances(1).memories(1).tables(2).build(),memory_name:m.memory_name.clone()});
         store.limiter(|s|&mut s.limits);let fuel=(*budget).min(MAX_FUEL);*budget-=fuel;store.set_fuel(fuel)?;
-        let mut linker=Linker::<State>::new(&m.engine);let mut seen=BTreeSet::new();
-        for (index,i) in m.module.imports().enumerate(){
+        let mut linker=Linker::<State>::new(engine);let mut seen=BTreeSet::new();
+        for (index,i) in module.imports().enumerate(){
             let ty=match i.ty(){ExternType::Func(t)=>t.clone(),_=>return Err(Error::new("only numeric function imports are supported"))};
             let params=ty.params();let returns=ty.results();
             if params.len()>MAX_ARGS||returns.len()>MAX_RESULTS||params.iter().chain(returns).any(|t|tag(*t).is_none()){return Err(Error::new("unsupported nested Wasm import signature"))}
@@ -104,7 +181,7 @@ pub struct Live { store:Store<State>, instance:Instance, names:Vec<String>, memo
                 Ok(())
             }).map_err(|e|Error::new(e.to_string()))?;
         }
-        let instantiated=linker.instantiate_and_start(&mut store,&m.module);*budget+=store.get_fuel().unwrap_or(0);let instance=instantiated?;
+        let instantiated=linker.instantiate_and_start(&mut store,module);*budget+=store.get_fuel().unwrap_or(0);let instance=instantiated?;
         let memory=m.memory_name.as_ref().and_then(|name|instance.get_memory(&store,name));
         Ok(Live{store,instance,names:m.names.clone(),memory,refs:Vec::new(),ref_ids:BTreeMap::new()})
     })();
@@ -136,6 +213,38 @@ unsafe fn function(v:*mut Live,index:usize,caller:*mut std::ffi::c_void)->Result
     let name=(&(*v).names).get(index).ok_or_else(||Error::new("invalid Wasm export index"))?;
     if caller.is_null(){(*v).instance.get_func(&(*v).store,name)}
     else{(&*caller.cast::<Caller<'_,State>>()).get_export(name).and_then(|e|e.into_func())}.ok_or_else(||Error::new("not a Wasm function"))
+}
+#[no_mangle] pub unsafe extern "C" fn sn_adapter_ref(v:*mut Live,caller:*mut std::ffi::c_void,sig:*const Signature,index:usize)->i32{
+    let result=(||->Result<i32,Error>{
+        if v.is_null()||sig.is_null()||index>=1024{return Err(Error::new("invalid adapter reference"))}
+        let sig=&*sig;
+        if sig.argc as usize>MAX_ARGS||sig.results as usize>MAX_RESULTS||(*v).refs.len()>=MAX_FUNC_REFS{
+            return Err(Error::new("adapter reference signature or quota"))
+        }
+        fn ty(tag:u8)->Result<ValType,Error>{
+            match tag{1=>Ok(ValType::I32),2=>Ok(ValType::I64),3=>Ok(ValType::F32),4=>Ok(ValType::F64),_=>Err(Error::new("non-numeric adapter type"))}
+        }
+        let args=sig.args[..sig.argc as usize].iter().map(|t|ty(*t)).collect::<Result<Vec<_>,_>>()?;
+        let results=sig.result[..sig.results as usize].iter().map(|t|ty(*t)).collect::<Result<Vec<_>,_>>()?;
+        let ty=wasmi::FuncType::new(args,results.iter().copied());
+        fn make(ctx:impl AsContextMut<Data=State>,ty:wasmi::FuncType,result_types:Vec<ValType>,index:usize)->Func{
+            Func::new(ctx,ty,move|mut caller,args,results|{
+                let owner=caller.data().owner;
+                let args=args.iter().map(to_abi).collect::<Result<Vec<_>,_>>()?;
+                let mut out=result_types.iter().map(|t|Value{tag:tag(*t).unwrap() as u32,_padding:0,bits:0}).collect::<Vec<_>>();
+                let ptr=(&mut caller as *mut Caller<'_,State>).cast();
+                // High bit selects the C owner's marked adapter binding,
+                // never a raw external store handle or JS-provided pointer.
+                let rc=unsafe{stasis_nested_js_import(owner,0x8000_0000|index,ptr,args.as_ptr(),args.len(),out.as_mut_ptr(),out.len())};
+                if rc!=0{return Err(Error::new("nested Wasm adapter threw"))}
+                for ((value,ty),result) in out.iter().zip(&result_types).zip(results){*result=from_abi(value,*ty)?;}
+                Ok(())
+            })
+        }
+        let f=if caller.is_null(){make(&mut (*v).store,ty,results,index)}
+        else{make(&mut *caller.cast::<Caller<'_,State>>(),ty,results,index)};
+        func_index(v,f)
+    })();match result{Ok(i)=>i,Err(e)=>error(e)}
 }
 #[no_mangle] pub unsafe extern "C" fn sn_func_ref(v:*mut Live,index:usize,caller:*mut std::ffi::c_void)->i32{
     match function(v,index,caller).and_then(|f|func_index(v,f)){Ok(i)=>i,Err(e)=>error(e)}

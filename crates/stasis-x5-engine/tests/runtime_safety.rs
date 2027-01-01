@@ -73,3 +73,14 @@ fn host_response_limit_rejects_oversized_json_and_preserves_engine() {
     assert!(!engine.poisoned());
     assert_eq!(engine.eval("small()").unwrap(),serde_json::json!(42));
 }
+
+#[test]
+fn host_registration_rejects_ambiguous_names_and_reserved_native_capabilities(){
+    let f:HostFn=Arc::new(|_|Ok(json!(1)));
+    for name in ["bad\0name","__stasisNow","__stasisNativeLayout","__stasisRandomBytes"]{
+        let result=create_engine(host_table(vec![(name.into(),f.clone())]),system_clock());
+        assert!(matches!(result,Err(e) if e.code=="guest-init"),"accepted forbidden name {name:?}");
+    }
+    let result=create_engine(host_table(vec![("duplicate".into(),f.clone()),("duplicate".into(),f)]),system_clock());
+    assert!(matches!(result,Err(e) if e.code=="guest-init"));
+}

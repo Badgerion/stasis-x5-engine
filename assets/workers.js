@@ -672,13 +672,15 @@
     // cannot call it directly to bypass the snapshot-owned navigation cap.
     const suppliedResolver=globalThis.__stasisResolveFrameDocument;
     const resolveDocument=typeof suppliedResolver==='function'&&Reflect.deleteProperty(globalThis,'__stasisResolveFrameDocument')?suppliedResolver:null;
+    const suppliedInlineResolver=globalThis.__stasisResolveInlineFrameResources;
+    const resolveInline=typeof suppliedInlineResolver==='function'&&Reflect.deleteProperty(globalThis,'__stasisResolveInlineFrameResources')?suppliedInlineResolver:null;
     const maxFrames=8,maxExternalNavigations=128;
     let externalNavigations=0;
     const origin=()=>{try{return new URL(location.href).origin;}catch(_){return 'null';}};
     function sandbox(el){return el.hasAttribute('sandbox')?el.getAttribute('sandbox').toLowerCase().split(/\s+/):null;}
     function supported(el) {
       if(!el.isConnected||el.ownerDocument!==document||navigationOverrides.get(el)?.blank)return false;
-      if(el.hasAttribute('srcdoc'))return el.hasAttribute('sandbox')&&!sandbox(el).includes('allow-same-origin');
+      if(el.hasAttribute('srcdoc'))return el.hasAttribute('sandbox')&&(!sandbox(el).includes('allow-same-origin')||!!resolveInline);
       return typeof resolveDocument==='function'&&el.hasAttribute('src')&&!!el.getAttribute('src').trim();
     }
     function signature(el) {return JSON.stringify([el.getAttribute('srcdoc'),el.getAttribute('sandbox'),el.getAttribute('src')]);}
@@ -721,10 +723,12 @@
       Object.defineProperties(globalThis,{
         parent:{value:parentProxy},top:{value:parentProxy},frameElement:{value:null},origin:{value:frameOrigin}
       });
-      if(capture){
+      const inlineBase=capture?.inlineBase||null,moduleBase=inlineBase||frameURL;
+      if(capture&&!inlineBase){
         const u=new URL(frameURL);
-        Object.assign(location,{href:frameURL,protocol:u.protocol,host:u.host,hostname:u.hostname,port:u.port,pathname:u.pathname,search:u.search,hash:u.hash,origin:u.origin});
+        Object.assign(location,{href:frameURL,protocol:u.protocol,host:u.host,hostname:u.hostname,port:u.port,pathname:u.pathname,search:u.search,origin:u.origin});
       }else Object.assign(location,{href:'about:srcdoc',protocol:'about:',pathname:'srcdoc',origin:'null'});
+      if(inlineBase)Object.defineProperty(document,'_stasisInheritedBaseURL',{value:inlineBase});
       const deny=()=>{throw new DOMException('This isolated frame has no ambient external I/O','SecurityError');};
       location.assign=location.replace=location.reload=deny;
       // A distinct, opaque-origin storage namespace must not accidentally
@@ -771,8 +775,8 @@
       // closure is local to this context; no user host callback is copied.
       let parserResults=null,immediateResults=[],finished=false,allowContentScript=scriptAllowed,startupTurns=0;
       Object.defineProperty(globalThis,'__stasisFrameScriptAllowed',{get:()=>allowContentScript});
-      const assets=Object.freeze(Object.assign(Object.create(null),capture?.resources||{}));
       const extraCapture=globalThis.__stasisFrameWorkerResources||{};
+      const assets=Object.freeze(Object.assign(Object.create(null),capture?.resources||{},inlineBase?extraCapture.modules||{}:{}));
       const workerAssets=Object.freeze(Object.assign(Object.create(null),extraCapture.workers||{}));
       const dataAssets=Object.freeze(Object.assign(Object.create(null),extraCapture.data||{}));
       if(!Reflect.deleteProperty(globalThis,'__stasisFrameWorkerResources'))throw new Error('frame worker source initialization failed');
@@ -797,7 +801,7 @@
       }
       function approvedWorkerSource(url){
         return Object.prototype.hasOwnProperty.call(workerAssets,url)?workerAssets[url]:
-               Object.prototype.hasOwnProperty.call(assets,url)?assets[url]:null;
+               !inlineBase&&Object.prototype.hasOwnProperty.call(assets,url)?assets[url]:null;
       }
       const frameCanonical=(value,base)=>String(value).startsWith('blob:')?String(value):__stasisModuleAddress(value,base);
       const tupleOrigin=capture?new URL(frameURL).origin:'null';
@@ -874,9 +878,9 @@
         // than relying on the parent realm's resource cache.
         const stylesheetSources=Object.assign(Object.create(null),styles);
         const elements=[];(function walk(n){if(n.kind==='element')elements.push(n);for(const c of n.children||[])walk(c);})(inertTree);
-        let base=frameURL;
+        let base=moduleBase;
         const baseNode=elements.find(n=>n.name.toLowerCase()==='base'&&(n.attributes||[]).some(([k])=>k.toLowerCase()==='href'));
-        if(baseNode)try{base=__stasisModuleAddress(baseNode.attributes.find(([k])=>k.toLowerCase()==='href')[1],frameURL);}catch(_){}
+        if(baseNode)try{base=__stasisModuleAddress(baseNode.attributes.find(([k])=>k.toLowerCase()==='href')[1],moduleBase);}catch(_){}
         const blockedStyles=new Set(),links=[];
         for(const node of elements)if(node.name.toLowerCase()==='link'){
           const attrs=Object.fromEntries((node.attributes||[]).map(([k,v])=>[k.toLowerCase(),v]));
@@ -891,10 +895,10 @@
         document.readyState='loading';globalThis.__stasisLoadTransfer(tree);
         // Marking a parser script prevents on-connect rerun; initialize
         // document base/import map before installing the href setter.
-        globalThis.__stasisRunScripts([],frameURL);
-        installExternalLocation();
+        globalThis.__stasisRunScripts([],moduleBase);
+        if(!inlineBase)installExternalLocation();
         if(!allowContentScript){parserResults=[];finishExternal();return;}
-        globalThis.__stasisRegisterModules(assets,frameURL);
+        globalThis.__stasisRegisterModules(assets,moduleBase);
         const immediate=[],deferred=[];
         for(const [index,script] of document.scripts.entries()){
           const type=(script.getAttribute('type')||'').trim().toLowerCase(),module=type==='module';
@@ -914,6 +918,18 @@
       Object.defineProperties(globalThis,{
         __stasisWorkerDeliver:{value:graph=>{
           let received;try{received=codec.readPacket(graph);}catch(_){dispatchEvent(new MessageEvent('messageerror'));return;}
+          if(capture?.parentRootClass){
+            const packet=received.data;
+            // Parent facade writes are data-only control packets, not
+            // alias JS objects. Normal author messages are wrapped on send.
+            if(packet?.kind==='rootClass'){
+              if(typeof packet.value==='string'&&packet.value.length<=4096&&document.documentElement)
+                document.documentElement.className=packet.value;
+              return;
+            }
+            if(packet?.kind!=='message')return;
+            received.data=packet.data;
+          }
           dispatchEvent(new MessageEvent('message',{...received,origin:parentOrigin,source:parentProxy}));
         }},
         __stasisWorkerPressureTick:{value:()=>pumpWorkers(true)>0},
@@ -957,8 +973,28 @@
       const inline=el.hasAttribute('srcdoc'),tokens=sandbox(el);
       let html=el.getAttribute('srcdoc'),capture=null,workerResources='{"workers":{},"data":{}}' ,frameURL='about:srcdoc',frameOrigin='null',viewport=null;
       let hasScript=tokens===null||tokens.includes('allow-scripts');
-      if(inline){if(html.length>512*1024)throw new DOMException('Inline frame exceeds source limit','QuotaExceededError');}
-      else{
+      if(inline){
+        if(html.length>512*1024)throw new DOMException('Inline frame exceeds source limit','QuotaExceededError');
+        const sameOrigin=tokens.includes('allow-same-origin');
+        if(resolveInline&&hasScript){
+          if(++externalNavigations>maxExternalNavigations)throw new DOMException('Inline frame capture limit exceeded','QuotaExceededError');
+          const parentURL=externalURL(location.href,document.baseURI).replace(/#.*$/,'');
+          const approved=resolveInline(parentURL);
+          if(approved){
+            if(approved.parentUrl!==parentURL||sameOrigin&&approved.allowSameOriginAsIsolated!==true)
+              throw new DOMException('Inline frame capture not approved','SecurityError');
+            const modules=approved.resources||{},stylesheets=approved.stylesheets||{};
+            workerResources=JSON.stringify({workers:{},data:{},modules});
+            if(workerResources.length>8*1024*1024+1024||JSON.stringify(stylesheets).length>512*1024)
+              throw new DOMException('Inline frame capture exceeds source capacity','QuotaExceededError');
+            capture={inlineBase:parentURL,resources:{},stylesheets,parentRootClass:sameOrigin&&approved.allowParentRootClass===true};
+            hasScript=hasScript&&approved.allowScripts===true;
+            const width=Number(el.offsetWidth)||Number(el.getAttribute('width'))||300,height=Number(el.offsetHeight)||Number(el.getAttribute('height'))||150;
+            viewport={width:Math.min(4096,Math.max(1,width)),height:Math.min(4096,Math.max(1,height))};
+          }
+        }
+        if(sameOrigin&&!capture)throw new DOMException('Same-origin srcdoc isolation not explicitly approved','SecurityError');
+      }else{
         if(++externalNavigations>maxExternalNavigations)throw new DOMException('External iframe navigation limit exceeded','QuotaExceededError');
         const override=navigationOverrides.get(el);
         const url=externalURL(override?.url||el.getAttribute('src'),document.baseURI);
@@ -979,13 +1015,27 @@
       }
       const boot=frameDOMSource+'\n;('+frameRealmBootstrap.toString()+')('+makeCloneCodec.toString()+','+JSON.stringify(html)+','+JSON.stringify(hasScript)+','+JSON.stringify(origin())+','+installMessageChannels.toString()+','+JSON.stringify(capture)+','+JSON.stringify(frameURL)+','+JSON.stringify(frameOrigin)+','+JSON.stringify(viewport)+','+installDedicatedWorkers.toString()+','+JSON.stringify(bootstrapCode)+','+__stasisInstallNetworkRealm.toString()+','+__stasisInstallBlobRealm.toString()+');';
       const id=frameCreate(frameURL,'__stasisFrameStart()',boot,false,workerResources);
-      const frame={id,sig:signature(el),loaded:false,external:!inline,origin:frameOrigin,url:frameURL};
+      const frame={id,sig:signature(el),loaded:false,external:!inline,captured:!!capture,origin:frameOrigin,url:frameURL};
       const proxy=Object.assign(Object.create(null),{
         postMessage(value,target='/',transfer=undefined) {
           if(frames.get(el)!==frame||!supported(el)||frame.sig!==signature(el))return;
-          if(targetMatches(target,frame.origin,origin()))codec.send(send,[id],value,typeof target==='object'?target:transfer);
+          if(targetMatches(target,frame.origin,origin()))codec.send(send,[id],capture?.parentRootClass?{kind:'message',data:value}:value,typeof target==='object'?target:transfer);
         }
       });
+      // Optional, intentionally partial same-origin parent write facade.
+      // Only the root class is writable; no child DOM or JS value is read
+      // or shared. The native frame owns the real root, which applies this
+      // bounded queued operation in its own realm.
+      if(capture?.parentRootClass){
+        const element=Object.create(null);
+        Object.defineProperty(element,'className',{enumerable:true,set(value){
+          if(frames.get(el)!==frame||!supported(el)||frame.sig!==signature(el))return;
+          const text=String(value);
+          if(text.length>4096)throw new DOMException('Frame root class exceeds limit','QuotaExceededError');
+          codec.send(send,[id],{kind:'rootClass',value:text},undefined);
+        }});
+        frame.documentProxy=Object.freeze(Object.assign(Object.create(null),{documentElement:Object.freeze(element)}));
+      }
       if(frame.external){
         // Cross-origin WindowProxy exposes a write-only replace operation.
         // It never discloses the child's address, DOM or arbitrary methods.
@@ -1026,6 +1076,7 @@
     }
     Object.defineProperties(globalThis,{
       __stasisFrameWindow:{value:el=>ensureFrame(el)?.proxy||null},
+      __stasisFrameDocument:{value:el=>ensureFrame(el)?.documentProxy||null},
       // IDs, not content or a general realm evaluator. Trusted host
       // embedders can inspect/evaluate a live frame through a WASM export.
       __stasisFrameIds:{value:()=>Array.from(frames,([el,f])=>({id:f.id,title:el.getAttribute('title'),loaded:f.loaded})).filter(f=>f.id)},
@@ -1040,7 +1091,7 @@
       for(const el of navigationOverrides.keys())if(!el.isConnected||el.ownerDocument!==document)navigationOverrides.delete(el);
       for(const [el,f] of frames){
         if(!supported(el)||f.sig!==signature(el)){retire(el);continue;}
-        if(f.id&&!exists(f.id)){if(f.external){f.id=0;f.proxy=null;f.loaded=false;el.dispatchEvent(new Event('error'));}else retire(el);}
+        if(f.id&&!exists(f.id)){if(f.captured){f.id=0;f.proxy=null;f.loaded=false;el.dispatchEvent(new Event('error'));}else retire(el);}
       }
       if(!pressure)for(const el of document.querySelectorAll('iframe')){
         if(!supported(el)||frames.has(el)||frames.size>=maxFrames)continue;
@@ -1058,13 +1109,13 @@
         const inbox=packed&255,outbox=packed>>>8;
         if(pressure&&inbox>=32&&outbox<96){
           const didStep=step(f.id,true);fired+=didStep;
-          if(!f.external&&!f.loaded&&exists(f.id)&&didStep){f.loaded=true;el.dispatchEvent(new Event('load'));}
+          if(!f.captured&&!f.loaded&&exists(f.id)&&didStep){f.loaded=true;el.dispatchEvent(new Event('load'));}
           continue;
         }
         let item=pressure?take(f.id):null;
         if(!item){
           const didStep=step(f.id,pressure);fired+=didStep;
-          if(!f.external&&!f.loaded&&exists(f.id)&&(!pressure||didStep)){f.loaded=true;el.dispatchEvent(new Event('load'));}
+          if(!f.captured&&!f.loaded&&exists(f.id)&&(!pressure||didStep)){f.loaded=true;el.dispatchEvent(new Event('load'));}
           if(frames.get(el)!==f)continue;
           item=take(f.id);
         }
@@ -1072,7 +1123,7 @@
           if(item.kind===1){el.dispatchEvent(new Event('error'));console.error('iframe execution failed:',item.data);}
           else{
             let received;try{received=codec.readPacket(item.data);}catch(_){globalThis.dispatchEvent(new MessageEvent('messageerror'));continue;}
-            if(f.external){
+            if(f.captured){
               const packet=received.data;
               if(packet?.kind==='loaded'){
                 if(!f.loaded){f.loaded=true;el.dispatchEvent(new Event('load'));}

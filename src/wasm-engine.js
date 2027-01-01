@@ -64,8 +64,8 @@ function bootstrapCode() {
     const joined=names=>names.flatMap(name=>
       readFileSync(join(here, '..', 'assets', name), 'utf8').replace(/\r?\n$/, '').split(/\r?\n/))
       .filter(l => !l.trimStart().startsWith('//')).map(l => l.trimStart()).join('\n');
-    cachedBootstrap=joined(['guest.js','network.js','crypto.js','timing.js','blob.js','regexp-legacy.js','canvas.js','input.js','nested-wasm.js','workers.js','indexeddb.js','intl-data.js','intl.js']);
-    const frame=joined(['guest.js','crypto.js','timing.js','regexp-legacy.js','canvas.js','input.js']);
+    cachedBootstrap=joined(['guest.js','network.js','crypto.js','timing.js','image.js','blob.js','regexp-legacy.js','canvas.js','input.js','nested-wasm.js','workers.js','indexeddb.js','intl-data.js','intl.js']);
+    const frame=joined(['guest.js','crypto.js','timing.js','image.js','regexp-legacy.js','canvas.js','input.js']);
     cachedBootstrap+='\n;globalThis.__stasisInstallFrames('+JSON.stringify(frame)+');';
   }
   return cachedBootstrap;
@@ -73,6 +73,22 @@ function bootstrapCode() {
 function guestFingerprint(options = {}) {
   return sha256Hex(Buffer.from('stasis:guest-image:v2\n' +
     sha256Hex(guestWasmBytes(options)) + '\n' + sha256Hex(Buffer.from(bootstrapCode()))));
+}
+
+// A registered integer host ID must remain bound to the same name and
+// function for the lifetime of a lease. Copy before any await, including
+// snapshot validation, so caller-owned maps cannot change the checked table.
+function captureHostTable(host) {
+  const table=Object.create(null);
+  for(const name of Object.keys(host || {})) {
+    const bytes=Buffer.from(name,'utf8');
+    if(!bytes.length||bytes.length>255||name.includes('\0')||bytes.toString('utf8')!==name||INTERNAL_HOST.includes(name))
+      throw new TypeError('invalid or reserved host function name');
+    const fn=host[name];
+    if(typeof fn!=='function')throw new TypeError(`host.${name} is not a function`);
+    table[name]=fn;
+  }
+  return Object.freeze(table);
 }
 
 export function hostTableDescription(host) {
@@ -370,6 +386,7 @@ class Engine {
     return bytes;
   }
   snapshotIncremental(baseBytesOrChain) {
+    this._assertUsable();
     const chain = Array.isArray(baseBytesOrChain) ? baseBytesOrChain : [baseBytesOrChain];
     checkHeaders(chain, this._host, this._inst.fingerprint);
     const { header: baseHeader, memory: baseMemory } = materializeSnapshot(chain);
@@ -452,6 +469,7 @@ export function classicWorkerImportHostEntry(documentUrl, allowedUrls, resolver)
 }
 
 export async function createEngine({ host = {}, clock = () => Date.now(), base = null, pool, ...options } = {}) {
+  host=captureHostTable(host);
   const usePool = pool === undefined ? defaultPool : pool;
   if (base) return restoreEngine([base], { host, clock, pool: usePool || false, ...options });
   if (usePool) return usePool._createFresh({ host, clock, options });
@@ -515,6 +533,7 @@ function checkHeaders(chain, host, fingerprint = guestFingerprint(), memoryLimit
 }
 
 export async function restoreEngine(bytesOrChain, { host = {}, clock = () => Date.now(), base = null, pool, ...options } = {}) {
+  host=captureHostTable(host);
   nestedWasmMemoryLimit(options);
   const memoryLimit=guestMemoryLimit(options);
   let chain = Array.isArray(bytesOrChain) ? [...bytesOrChain] : [bytesOrChain];
@@ -584,7 +603,7 @@ export class StasisPool {
     if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(memoryBytes) || memoryBytes < MEMORY_BYTES ||
       (maxMemoryBytes !== null && (!Number.isSafeInteger(maxMemoryBytes) || maxMemoryBytes < 0)) ||
       !Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 0) throw new RangeError('invalid pool capacity');
-    this.size = size; this.host = host; this.clock = clock; this.base = base;
+    this.size = size; this.host = captureHostTable(host); this.clock = clock; this.base = base;
     this.idleTimeoutMs = idleTimeoutMs; this.memoryBytes = memoryBytes;
     this.maxMemoryBytes = maxMemoryBytes;
     this._cap = maxMemoryBytes !== null ? Math.min(size, Math.floor(maxMemoryBytes / memoryBytes)) : size;
@@ -670,6 +689,7 @@ export class StasisPool {
   }
   async _createFresh({ host, clock, options }) {
     this._assertOpen();
+    host=captureHostTable(host);
     // Reserve before awaiting compilation so concurrent callers cannot
     // oversubscribe the retained-pool capacity.
     const slot = { host, clock, layoutProvider: options.layoutProvider || null };
@@ -701,7 +721,7 @@ export class StasisPool {
   async warmup(count = this.size, options = {}) {
     this._assertOpen();
     if (!Number.isSafeInteger(count) || count < 0) throw new RangeError('invalid warmup count');
-    const host = options.host || this.host; const clock = options.clock || this.clock;
+    const host = captureHostTable(options.host || this.host); const clock = options.clock || this.clock;
     const n = Math.min(count, this._cap);
     for (let i = this._idleCount(); i < n; i++) {
       if (!this._reserve(MEMORY_BYTES)) break;

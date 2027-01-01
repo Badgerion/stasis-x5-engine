@@ -84,3 +84,77 @@ test('cold restore retains frame realm DOM/listener closures and undelivered mes
    assert.equal(child.status,0,child.stderr);
  }finally{e.dispose();rmSync(dir,{recursive:true,force:true});}
 });
+
+test('explicit generated srcdoc module capture uses inherited base and opaque messaging realm across restore',async()=>{
+  const {inlineFrameCaptureHostEntry}=await import('../src/index.js');
+  const parentUrl='https://parent.example/index.html',moduleUrl='https://cdn.example/vue.js';
+  const host=inlineFrameCaptureHostEntry(parentUrl,{allowScripts:true,allowSameOriginAsIsolated:true,
+    resources:{[moduleUrl]:'/*'+ 'x'.repeat(550000)+'*/ export const value=17;'}});
+  const e=await createEngine({pool:false,host}),dir=mkdtempSync(join(tmpdir(),'stasis-inline-module-'));
+  try{
+    e.runScripts([],parentUrl);
+    const html='<script type="importmap">{"imports":{"example":"'+moduleUrl+'"}}</script>'+
+      '<button>0</button><script>addEventListener("message",e=>{const s=document.createElement("script");s.type="module";s.textContent=e.data;document.head.appendChild(s)});parent.postMessage({ready:true,origin,href:location.href,base:document.baseURI,parentDOM:typeof parent.document},"*")</script>';
+    e.eval(`globalThis.messages=[];globalThis.f=document.createElement('iframe');f.setAttribute('sandbox','allow-scripts allow-same-origin');f.srcdoc=${JSON.stringify(html)};
+      document.body.append(f);globalThis.proxy=f.contentWindow;
+      addEventListener('message',e=>{if(e.source===proxy)messages.push({data:e.data,origin:e.origin})})`);
+    assert.equal(e.eval('proxy!==null&&proxy===f.contentWindow'),true);
+    assert.equal(e.eval('typeof __stasisResolveInlineFrameResources'),'undefined');
+    tick(e,4);
+    assert.deepEqual(e.eval('messages'),[{data:{ready:true,origin:'null',href:'about:srcdoc',base:parentUrl,parentDOM:'undefined'},origin:'null'}]);
+    const id=e.eval('__stasisFrameIds()[0].id');
+    assert.equal(e.evalFrame(id,'typeof __stasisResolveInlineFrameResources'),'undefined');
+    assert.equal(e.evalFrame(id,"(()=>{try{localStorage;return false}catch(e){return e.name}})()"),'SecurityError');
+    // Native module parse, import map resolution, and a true dynamic
+    // script insertion in the captured child remain pending at freeze.
+    e.eval(`proxy.postMessage("import {value} from 'example';document.querySelector('button').textContent=String(value);document.querySelector('button').onclick=()=>{document.querySelector('button').textContent=String(Number(document.querySelector('button').textContent)+1)};parent.postMessage('module executed','*')",'*')`);
+    const file=join(dir,'tab.bin');writeFileSync(file,e.snapshotFull());
+    const script=`import fs from 'node:fs';import assert from 'node:assert/strict';import {restoreEngine,inlineFrameCaptureHostEntry} from ${JSON.stringify(new URL('../src/index.js',import.meta.url).href)};
+      const e=await restoreEngine(fs.readFileSync(${JSON.stringify(file)}),{pool:false,host:inlineFrameCaptureHostEntry('https://other.example/',{})});
+      assert.equal(e.eval('proxy===f.contentWindow'),true);
+      for(let i=0;i<10;i++)e.tick();
+      assert.equal(e.evalFrame(${id},"document.querySelector('button').textContent"),'17');
+      assert.ok(e.eval('messages.some(m=>m.data==="module executed")'));
+      e.evalFrame(${id},"document.querySelector('button').click()");
+      assert.equal(e.evalFrame(${id},"document.querySelector('button').textContent"),'18');
+      e.dispose();`;
+    const child=spawnSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8',timeout:30000});
+    assert.equal(child.status,0,child.stderr);
+  }finally{e.dispose();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('explicit isolated srcdoc root-class facade writes real child DOM without reads or forged control',async()=>{
+ const {inlineFrameCaptureHostEntry}=await import('../src/index.js');
+ const parentUrl='https://parent.example/index.html';
+ const host=inlineFrameCaptureHostEntry(parentUrl,{allowScripts:true,allowSameOriginAsIsolated:true,allowParentRootClass:true});
+ const e=await createEngine({pool:false,host}),dir=mkdtempSync(join(tmpdir(),'stasis-inline-theme-'));
+ try{
+   e.runScripts([],parentUrl);
+   const html='<html class="initial"><body><script>addEventListener("message",e=>parent.postMessage(e.data,"*"))</script></body></html>';
+   e.eval(`globalThis.messages=[];globalThis.f=document.createElement("iframe");f.setAttribute("sandbox","allow-scripts allow-same-origin");f.srcdoc=${JSON.stringify(html)};document.body.append(f);
+     globalThis.rootFacade=f.contentDocument.documentElement;globalThis.proxy=f.contentWindow;
+     addEventListener("message",e=>{if(e.source===proxy)messages.push(e.data)})`);
+   assert.deepEqual(e.eval('[typeof rootFacade.className,typeof rootFacade.children,typeof f.contentDocument.body,typeof f.contentDocument.querySelector]'),
+     ['undefined','undefined','undefined','undefined']);
+   tick(e,4);
+   const id=e.eval('__stasisFrameIds()[0].id');
+   assert.equal(e.evalFrame(id,'document.documentElement.className'),'initial');
+   e.eval("rootFacade.className='night';proxy.postMessage({kind:'rootClass',value:'forged'},'*')");
+   tick(e,6);
+   assert.equal(e.evalFrame(id,'document.documentElement.className'),'night');
+   assert.deepEqual(e.eval('messages'),[{kind:'rootClass',value:'forged'}]);
+   assert.throws(()=>e.eval("rootFacade.className='x'.repeat(4097)"),/Frame root class exceeds limit/);
+   e.eval("rootFacade.className='day'");
+   const file=join(dir,'tab.bin');writeFileSync(file,e.snapshotFull());
+   const script=`import fs from 'node:fs';import assert from 'node:assert/strict';import {restoreEngine,inlineFrameCaptureHostEntry} from ${JSON.stringify(new URL('../src/index.js',import.meta.url).href)};
+     const e=await restoreEngine(fs.readFileSync(${JSON.stringify(file)}),{pool:false,host:inlineFrameCaptureHostEntry("https://other.example/",{})});
+     assert.equal(e.eval('rootFacade===f.contentDocument.documentElement'),true);
+     assert.equal(e.evalFrame(${id},'document.documentElement.className'),'night');
+     for(let i=0;i<4;i++)e.tick();
+     assert.equal(e.evalFrame(${id},'document.documentElement.className'),'day');
+     e.eval("f.remove();rootFacade.className='stale'");assert.equal(e.eval('f.contentDocument'),null);
+     e.dispose();`;
+   const child=spawnSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8',timeout:30000});
+   assert.equal(child.status,0,child.stderr);
+ }finally{e.dispose();rmSync(dir,{recursive:true,force:true})}
+});

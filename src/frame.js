@@ -100,3 +100,22 @@ export function frameResolverHostEntry(allowedDocumentUrls,resolver) {
     return capture;
   }};
 }
+
+/** Explicit public module bytes for a generated sandboxed srcdoc. The
+ * embedding parent URL is exact; the srcdoc remains opaque and isolated
+ * even if author markup requests allow-same-origin. */
+export function inlineFrameCaptureHostEntry(parentDocumentUrl,capture) {
+  const parent=url(parentDocumentUrl);
+  if(!capture||typeof capture!=='object'||Array.isArray(capture))throw new TypeError('invalid inline frame capture');
+  const modules=workerResources(capture.resources),stylesheets=resources(capture.stylesheets);
+  if(Buffer.byteLength(JSON.stringify(modules))>8*1024*1024)throw new RangeError('inline frame module capture exceeds 8 MiB');
+  if(Buffer.byteLength(JSON.stringify(stylesheets))>LIMIT)throw new RangeError('inline frame stylesheet capture exceeds 512 KiB');
+  const result={parentUrl:parent.href,allowScripts:capture.allowScripts===true,
+    allowSameOriginAsIsolated:capture.allowSameOriginAsIsolated===true,
+    allowParentRootClass:capture.allowSameOriginAsIsolated===true&&capture.allowParentRootClass===true,resources:modules,stylesheets};
+  return {__stasisResolveInlineFrameResources(requested,...extra) {
+    if(extra.length)throw new TypeError('invalid inline frame resolver arguments');
+    const u=url(requested,true);u.hash='';
+    return u.href===parent.href?result:null;
+  }};
+}

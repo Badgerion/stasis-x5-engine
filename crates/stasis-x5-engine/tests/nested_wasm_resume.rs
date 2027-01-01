@@ -76,3 +76,30 @@ fn nested_memory_pool_policy_is_explicit() {
     let mut e=pool.fork().unwrap();
     assert_eq!(e.eval("2+2").unwrap(),json!(4));e.dispose();
 }
+
+#[test]
+fn typed_import_adapter_destination_table_cross_node_rust_node(){
+    let dir=std::env::temp_dir().join(format!("stasis-nested-adapter-interop-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a=dir.join("node.bin");let b=dir.join("rust.bin");
+    node(r#"
+      import {createEngine} from './src/index.js';import fs from 'node:fs';import assert from 'node:assert/strict';
+      const section=(id,payload)=>[id,payload.length,...payload],name=s=>[s.length,...Buffer.from(s)];
+      const target=[0,97,115,109,1,0,0,0,...section(1,[2,96,1,127,1,127,96,2,127,127,1,127]),...section(3,[2,0,1]),...section(4,[1,112,1,2,4]),...section(5,[1,0,1]),...section(7,[4,...name('plus'),0,0,...name('dispatch'),0,1,...name('refs'),1,0,...name('memory'),2,0]),...section(10,[2,7,0,32,0,65,1,106,11,9,0,32,1,32,0,17,0,0,11])];
+      const adapter=[0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,7,1,1,101,1,102,0,0,7,5,1,1,102,0,0];
+      const e=await createEngine({pool:false});
+      e.eval('globalThis.i=new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from('+JSON.stringify(target)+')));globalThis.count=0;globalThis.a=new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from('+JSON.stringify(adapter)+')),{e:{f:n=>{count++;new Uint8Array(i.exports.memory.buffer)[0]=n;return i.exports.plus(n)+count}}}).exports.f;i.exports.refs.set(0,a)');
+      assert.deepEqual(e.eval('[i.exports.refs.get(0)===a,i.exports.dispatch(0,7),count,new Uint8Array(i.exports.memory.buffer)[0]]'),[true,9,1,7]);
+      fs.writeFileSync(process.argv[1],e.snapshotFull());e.dispose();
+    "#,&[a.to_str().unwrap()]);
+    let bytes=std::fs::read(&a).unwrap();let mut e=restore_engine(&[&bytes],None,host_table(vec![]),system_clock()).unwrap();
+    assert_eq!(e.eval("[i.exports.refs.get(0)===a,i.exports.dispatch(0,8),count,new Uint8Array(i.exports.memory.buffer)[0]]").unwrap(),json!([true,11,2,8]));
+    std::fs::write(&b,e.snapshot_full()).unwrap();e.dispose();
+    node(r#"
+      import {restoreEngine} from './src/index.js';import fs from 'node:fs';import assert from 'node:assert/strict';
+      const e=await restoreEngine(fs.readFileSync(process.argv[1]),{pool:false});
+      assert.deepEqual(e.eval('[i.exports.refs.get(0)===a,i.exports.dispatch(0,9),count,new Uint8Array(i.exports.memory.buffer)[0]]'),[true,13,3,9]);
+      e.dispose();
+    "#,&[b.to_str().unwrap()]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

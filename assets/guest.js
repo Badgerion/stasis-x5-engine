@@ -152,8 +152,28 @@ class StasisURL {
 globalThis.URL = StasisURL;
 globalThis.URLSearchParams = StasisURLSearchParams;
 globalThis.navigator = { userAgent: 'StasisEngine/0.3 (QuickJS; guest DOM)', language: 'en', languages: ['en'], platform: 'stasis', onLine: true };
-globalThis.location = { href: 'about:blank', protocol: 'about:', host: '', hostname: '', pathname: 'blank', search: '', hash: '', origin: 'null',
-  assign: function () {}, replace: function () {}, reload: function () {}, toString: function () { return this.href; } };
+globalThis.location = { href: 'about:blank', protocol: 'about:', host: '', hostname: '', pathname: 'blank', search: '', origin: 'null',
+  assign: function (v) { __stasisNavigateFragment(v); }, replace: function (v) { __stasisNavigateFragment(v,true); }, reload: function () {}, toString: function () { return this.href; } };
+function __stasisNavigateFragment(value, replace=false, hashSetter=false) {
+  const oldURL = location.href, base=oldURL.split('#')[0];
+  const text=String(value);
+  let fragment;
+  if(hashSetter) fragment=text===''?'':text.startsWith('#')?text:'#'+text;
+  else if(text.startsWith('#')) fragment=text;
+  else {
+    let next,current;try{next=new URL(text,oldURL);current=new URL(oldURL);}catch(_){return;}
+    // Only fragment navigation is implemented. Full navigation remains host-owned.
+    if(next.protocol!==current.protocol||next.host!==current.host||next.pathname!==current.pathname||next.search!==current.search)return;
+    fragment=next.hash||(text.includes('#')?'#':'');
+  }
+  fragment=fragment.replace(/[\x00-\x20"<>\x60\x7f-\u{10ffff}]/gu,c=>{try{return encodeURIComponent(c)}catch(_){return '%EF%BF%BD'}});
+  const newURL=base+fragment;
+  if(newURL===oldURL)return;
+  location.href=newURL;
+  if(!replace)history.length++;
+  setTimeout(()=>globalThis.dispatchEvent(new StasisHashChangeEvent('hashchange',{oldURL,newURL})),0);
+}
+Object.defineProperty(location,'hash',{enumerable:true,configurable:true,get(){const i=this.href.indexOf('#');return i<0||i===this.href.length-1?'':this.href.slice(i);},set(value){__stasisNavigateFragment(value,false,true);}});
 globalThis.history = { length: 1, state: null,
   pushState: function (state, title, url) { __stasisUpdateHistoryURL(url); this.state = state; this.length++; },
   replaceState: function (state, title, url) { __stasisUpdateHistoryURL(url); this.state = state; },
@@ -164,7 +184,7 @@ function __stasisUpdateHistoryURL(value) {
   if (u.origin !== location.origin) throw new DOMException('History URL must be same origin', 'SecurityError');
   // Only same-document history; the host remains authoritative for network scope.
   Object.assign(location, {href:u.href, origin:u.origin, protocol:u.protocol, host:u.host,
-    hostname:u.hostname, port:u.port, pathname:u.pathname, search:u.search, hash:u.hash});
+    hostname:u.hostname, port:u.port, pathname:u.pathname, search:u.search});
 }
 globalThis.matchMedia = function (query) {
   return { matches: false, media: String(query), addEventListener: function () {}, removeEventListener: function () {}, addListener: function () {}, removeListener: function () {} };
@@ -243,6 +263,9 @@ class StasisEvent {
   composedPath() { return this._path.slice(); }
 }
 StasisEvent.NONE = 0; StasisEvent.CAPTURING_PHASE = 1; StasisEvent.AT_TARGET = 2; StasisEvent.BUBBLING_PHASE = 3;
+class StasisHashChangeEvent extends StasisEvent {
+  constructor(type,options={}){super(type,options);this.oldURL=String(options.oldURL??'');this.newURL=String(options.newURL??'');}
+}
 class StasisCustomEvent extends StasisEvent {
   constructor(type, options) { super(type, options); this.detail = options && 'detail' in options ? options.detail : null; }
 }
@@ -251,15 +274,28 @@ class StasisUIEvent extends StasisEvent {
     super(type, options); this.view = options.view || null; this.detail = Number(options.detail) || 0;
   }
 }
+// WebIDL keyboard attributes are available on the prototype (not only
+// on a constructed event). Realm-local branded state remains snapshotable.
+const __stasisKeyboardState=new WeakMap();
 class StasisKeyboardEvent extends StasisUIEvent {
   constructor(type, options = {}) {
-    super(type, options); this.key=String(options.key || ''); this.code=String(options.code || '');
-    this.location=Number(options.location)||0; this.repeat=!!options.repeat; this.isComposing=!!options.isComposing;
-    this.altKey=!!options.altKey; this.ctrlKey=!!options.ctrlKey; this.metaKey=!!options.metaKey; this.shiftKey=!!options.shiftKey;
-    this.keyCode=Number(options.keyCode)||0; this.charCode=Number(options.charCode)||0;
-    this.which=Number(options.which)||(type==='keypress'?this.charCode:this.keyCode);
+    super(type, options);
+    const keyCode=Number(options.keyCode)||0,charCode=Number(options.charCode)||0;
+    __stasisKeyboardState.set(this,{
+      key:String(options.key||''),code:String(options.code||''),location:Number(options.location)||0,
+      repeat:!!options.repeat,isComposing:!!options.isComposing,altKey:!!options.altKey,ctrlKey:!!options.ctrlKey,
+      metaKey:!!options.metaKey,shiftKey:!!options.shiftKey,keyCode,charCode,
+      which:Number(options.which)||(this.type==='keypress'?charCode:keyCode)
+    });
   }
   getModifierState(key) { return __stasisModifierState(this,key); }
+}
+for(const k of ['key','code','location','repeat','isComposing','altKey','ctrlKey','metaKey','shiftKey','keyCode','charCode','which']){
+  Object.defineProperty(StasisKeyboardEvent.prototype,k,{configurable:true,enumerable:true,get(){
+    const s=__stasisKeyboardState.get(this);
+    if(!s)throw new TypeError('Illegal invocation');
+    return s[k];
+  }});
 }
 function __stasisModifierState(event,key) { return !!event[{Alt:'altKey',Control:'ctrlKey',Meta:'metaKey',Shift:'shiftKey'}[key]]; }
 class StasisMouseEvent extends StasisUIEvent {
@@ -364,7 +400,7 @@ function removeListenerImpl(node, type, fn, options) {
 // Setting a handler registers it as a listener at that position, replacing
 // keeps position, setting null or a non-function removes it. Handler
 // functions are guest heap objects and survive snapshot/restore.
-const __stasisHandlerEvents = ["click", "dblclick", "mousedown", "mouseup", "mouseover", "mouseout", "mouseenter", "mouseleave", "mousemove", "contextmenu", "wheel", "input", "change", "submit", "reset", "focus", "blur", "focusin", "focusout", "keydown", "keyup", "keypress", "touchstart", "touchend", "touchmove", "pointerdown", "pointerup", "pointermove", "pointerover", "pointerout", "drag", "dragstart", "dragend", "dragover", "dragenter", "dragleave", "drop", "scroll", "resize", "load", "unload", "error", "abort", "select", "invalid", "toggle", "beforeinput", "compositionstart", "compositionupdate", "compositionend", "animationstart", "animationend", "animationiteration", "transitionend", "copy", "cut", "paste"];
+const __stasisHandlerEvents = ["click", "dblclick", "mousedown", "mouseup", "mouseover", "mouseout", "mouseenter", "mouseleave", "mousemove", "contextmenu", "wheel", "input", "change", "submit", "reset", "focus", "blur", "focusin", "focusout", "keydown", "keyup", "keypress", "touchstart", "touchend", "touchmove", "pointerdown", "pointerup", "pointermove", "pointerover", "pointerout", "drag", "dragstart", "dragend", "dragover", "dragenter", "dragleave", "drop", "scroll", "resize", "load", "unload", "error", "abort", "select", "invalid", "toggle", "beforeinput", "compositionstart", "compositionupdate", "compositionend", "animationstart", "animationend", "animationiteration", "transitionend", "copy", "cut", "paste", "hashchange"];
 function setHandlerImpl(node, type, fn) {
   node._onHandlers = node._onHandlers || {};
   node._listeners = node._listeners || {};
@@ -1591,6 +1627,7 @@ class StasisElement extends StasisNode {
     if (this.disabled) return;
     const proceed = this.dispatchEvent(new StasisEvent('click', { bubbles: true, cancelable: true, composed: true }));
     if (!proceed) return;
+    if (this.tagName === 'A' && this.isConnected && this.hasAttribute('href') && this.getAttribute('href').includes('#') && !this.hasAttribute('download') && (!this.target || this.target==='_self')) __stasisNavigateFragment(this.href);
     if (this.tagName === 'INPUT' && (this.type === 'checkbox' || this.type === 'radio')) {
       // checked already toggled by activation behaviour below in dispatch order
     }
@@ -1614,13 +1651,8 @@ class StasisElement extends StasisNode {
       toJSON() { return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; } };
     const rw = g.rectWidth !== undefined ? g.rectWidth : ((g.transform||g.transform3d)?0:g.width);
     const rh = g.rectHeight !== undefined ? g.rectHeight : ((g.transform||g.transform3d)?0:g.height);
-    let x=g.x, y=g.y, fixed=false;
-    for (let n=this; n;) {
-      if (n._computedStyle && n._computedStyle.position === "fixed") fixed=true;
-      n = n.parentNode || n.host;
-      if (n && n.nodeType===1 && n._geometry) {x-=Math.min(n._scrollLeft||0,Math.max(0,n._geometry.scrollWidth-n._geometry.clientWidth));y-=Math.min(n._scrollTop||0,Math.max(0,n._geometry.scrollHeight-n._geometry.clientHeight));}
-    }
-    if (!fixed) {x-=globalThis.scrollX||0;y-=globalThis.scrollY||0;}
+    const [offsetX,offsetY]=__stasisRangeScroll(this);
+    const x=g.x-offsetX,y=g.y-offsetY;
     const rect = { x, y, top:y, left:x, right:x+rw,bottom:y+rh,width:rw,height:rh };
     rect.toJSON = function () { return { x: rect.x, y: rect.y, top: rect.top, left: rect.left,
       right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height }; };
@@ -2266,9 +2298,9 @@ class StasisHTMLIFrameElement extends StasisHTMLElement {
   set name(v) { this.setAttribute('name',v); }
   get srcdoc() { return this.getAttribute('srcdoc') || ''; }
   set srcdoc(v) { this.setAttribute('srcdoc',v); }
-  // Supported inline frames are opaque-origin contexts, so no parent DOM
-  // access is ever provided. Unsupported navigations have no live proxy.
-  get contentDocument() { return null; }
+  // There is no child DOM alias. An explicitly approved isolated srcdoc
+  // may expose a restricted write-only root-class facade instead.
+  get contentDocument() { return globalThis.__stasisFrameDocument?.(this) || null; }
   get contentWindow() { return globalThis.__stasisFrameWindow?.(this) || null; }
 }
 class StasisHTMLSlotElement extends StasisHTMLElement {
@@ -3035,11 +3067,24 @@ function __stasisRangeRectList(rects) {
   Object.defineProperty(rects,'item',{value:i=>rects[i]||null,enumerable:false});
   return rects;
 }
+function __stasisViewportParent(node) {
+  return assignedSlotOf(node)||node.parentNode||node.host;
+}
+function __stasisElementTransforms(node) {
+  const g=node._geometry,style=node._computedStyle||{};
+  return !!(g?.transform||g?.transform3d||style.transform&&style.transform!=='none'||style.perspective&&style.perspective!=='none');
+}
+function __stasisHasTransformedAncestor(node) {
+  for(let n=__stasisViewportParent(node);n;n=__stasisViewportParent(n))if(n.nodeType===1&&__stasisElementTransforms(n))return true;
+  return false;
+}
 function __stasisRangeScroll(node) {
   let x=0,y=0,fixed=false;
   for(let n=node;n;) {
-    if(n._computedStyle&&n._computedStyle.position==='fixed') fixed=true;
-    n=n.parentNode||n.host;
+    // Viewport-fixed boxes escape scrolling/clip ancestors above their
+    // fixed containing block; child scroll inside the fixed box remains.
+    if(n._computedStyle?.position==='fixed'&&!__stasisHasTransformedAncestor(n)){fixed=true;break;}
+    n=__stasisViewportParent(n);
     if(n&&n.nodeType===1&&n._geometry){
       x+=Math.min(n._scrollLeft||0,Math.max(0,n._geometry.scrollWidth-n._geometry.clientWidth));
       y+=Math.min(n._scrollTop||0,Math.max(0,n._geometry.scrollHeight-n._geometry.clientHeight));
@@ -3306,7 +3351,7 @@ function makeStorageProxy(storage) {
 
 // ---- Document ----
 function __stasisDocumentBase(doc) {
-  const fallback=doc.URL;
+  const fallback=doc._stasisInheritedBaseURL||doc.URL;
   let base=__stasisBaseCandidates.get(doc);
   if(base===undefined){
     // Tree order, excluding shadow roots and template contents. Internal
@@ -3373,6 +3418,157 @@ class StasisNameNodeList {
   [Symbol.iterator](){return this.values();}
   forEach(callback,thisArg){if(typeof callback!=='function')throw new TypeError('Expected callback');for(let i=0;i<this.length;i++)callback.call(thisArg,this.item(i),i,this);}
 }
+// Geometry-based hit-testing for the native rectangular rendering model.
+// All choices come from current guest DOM + native computed style/boxes,
+// not guessed application target ids or browser-process redirection.
+function __stasisHitTest(doc,rawX,rawY) {
+  const x=Number(rawX),y=Number(rawY);
+  if(doc!==globalThis.document||!Number.isFinite(x)||!Number.isFinite(y))return [];
+  __stasisEnsureLayout();
+  const width=Number(globalThis.innerWidth)||0,height=Number(globalThis.innerHeight)||0;
+  if(x<0||y<0||x>=width||y>=height||!doc.documentElement)return [];
+  const viewport={left:0,top:0,right:width,bottom:height},root=doc.documentElement;
+  const inside=r=>x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom;
+  const clips=new Set(['hidden','auto','scroll','clip','overlay']);
+  const scroll=(v,max)=>Math.max(0,Math.min(Number(v)||0,Math.max(0,max)));
+  const zvalue=style=>/^[+-]?\d+$/.test(String(style['z-index']??''))?Math.max(-2147483648,Math.min(2147483647,Number(style['z-index']))):null;
+  function border(style,side,max) {
+    if(!style['border-'+side+'-style']||['none','hidden'].includes(style['border-'+side+'-style']))return 0;
+    const token=String(style['border-'+side+'-width']||'medium').trim();
+    let n=({thin:1,medium:3,thick:5})[token];
+    if(n===undefined){
+      n=parseFloat(token)||0;
+      if(token.endsWith('em')&&!token.endsWith('rem'))n*=parseFloat(style['font-size'])||16;
+    }
+    return Math.max(0,Math.min(n,Math.max(0,max)));
+  }
+  function paintedRect(g,offsetX,offsetY,fixed) {
+    const w=g.rectWidth!==undefined?g.rectWidth:(g.transform||g.transform3d)?0:g.width;
+    const h=g.rectHeight!==undefined?g.rectHeight:(g.transform||g.transform3d)?0:g.height;
+    const left=g.x-offsetX-(fixed?0:globalThis.scrollX||0);
+    const top=g.y-offsetY-(fixed?0:globalThis.scrollY||0);
+    return {left,top,right:left+w,bottom:top+h,width:w,height:h};
+  }
+  function hitsOwnBox(g,r,ancestorTransform) {
+    if(!inside(r))return false;
+    // For a single affine transform reconstruct the projected local
+    // origin from its native AABB and invert the exact linear portion.
+    // Composed ancestor transforms and projective 3D remain bounded AABB
+    // hit-tests, matching the documented geometry approximation.
+    if(g.transform&&!g.transform3d&&!ancestorTransform) {
+      const [a,b,c,d]=g.transform,det=a*d-b*c;
+      if(!Number.isFinite(det)||Math.abs(det)<1e-12)return false;
+      const dx=Math.min(0,a*g.width,c*g.height,a*g.width+c*g.height);
+      const dy=Math.min(0,b*g.width,d*g.height,b*g.width+d*g.height);
+      const px=x-(r.left-dx),py=y-(r.top-dy);
+      const lx=(d*px-c*py)/det,ly=(-b*px+a*py)/det;
+      return lx>=0&&ly>=0&&lx<g.width&&ly<g.height;
+    }
+    return true;
+  }
+  function clippedChildren(style,g,r,clip,transformedHere) {
+    const overflow=String(style.overflow||'visible').split(/\s+/);
+    const ox=style['overflow-x']||overflow[0],oy=style['overflow-y']||overflow[1]||overflow[0];
+    const clipX=clips.has(ox)||clips.has(overflow[0]),clipY=clips.has(oy)||clips.has(overflow[1]||overflow[0]);
+    if(!clipX&&!clipY)return clip;
+    let left=r.left,top=r.top,right=r.right,bottom=r.bottom;
+    if(!transformedHere){
+      left+=border(style,'left',g.width-g.clientWidth);
+      top+=border(style,'top',g.height-g.clientHeight);
+      right=left+g.clientWidth;bottom=top+g.clientHeight;
+    }
+    return {left:clipX?Math.max(clip.left,left):clip.left,right:clipX?Math.min(clip.right,right):clip.right,
+      top:clipY?Math.max(clip.top,top):clip.top,bottom:clipY?Math.min(clip.bottom,bottom):clip.bottom};
+  }
+  const styleOf=el=>el._computedStyle||{};
+  function childrenOf(el,style) {
+    // Follow the same effective shadow/slot ownership as native layout.
+    // Light children of a host do not paint unless assigned to a slot.
+    let children=el._shadowRoot?el._shadowRoot.childNodes:el.childNodes;
+    if(el.tagName==='SLOT'){
+      const shadow=rootOf(el);
+      if(shadow?.nodeType===11&&shadow.host&&typeof el.assignedNodes==='function'){
+        const nodes=el.assignedNodes();
+        if(nodes.length)children=nodes;
+      }
+    }
+    const list=children.filter(n=>n.nodeType===1);
+    if(/(?:^|-)flex$|(?:^|-)grid$/.test(style.display||'')){
+      list.sort((a,b)=>(Number(styleOf(a).order)||0)-(Number(styleOf(b).order)||0));
+    }
+    return list;
+  }
+  const scene={entries:[],owner:null},seen=new Set();
+  const stack=[{el:root,context:scene,clip:viewport,sx:0,sy:0,fixed:false,ancestorTransform:false,flow:1,parentDisplay:'',depth:0}];
+  let ordinal=0;
+  while(stack.length){
+    const {el,context,clip,sx,sy,fixed,ancestorTransform,flow,parentDisplay,depth}=stack.pop();
+    if(seen.has(el))continue;
+    if(seen.size>=100000||depth>512)throw new DOMException('Hit-test tree budget exceeded','QuotaExceededError');
+    seen.add(el);
+    const style=styleOf(el),g=el._geometry;
+    if(style.display==='none'||g?.backfaceHidden||el.tagName==='TEMPLATE')continue;
+    const pos=style.position||'static',positioned=pos!=='static';
+    const hasTransform=__stasisElementTransforms(el);
+    const isFixed=pos==='fixed',fixedViewport=isFixed&&!ancestorTransform;
+    const thisFixed=fixed||fixedViewport;
+    const ax=fixedViewport?0:sx,ay=fixedViewport?0:sy;
+    const ownClip=fixedViewport?viewport:clip;
+    const flexItem=/flex$|grid$/.test(parentDisplay);
+    const z=(positioned||flexItem)?zvalue(style):null;
+    const opacity=Number(style.opacity??1);
+    const isContext=el===root||z!==null||isFixed||pos==='sticky'||hasTransform||(Number.isFinite(opacity)&&opacity<1);
+    const r=g?paintedRect(g,ax,ay,thisFixed):null;
+    const ownHit=r&&style.display!=='contents'&&style['pointer-events']!=='none'&&!['hidden','collapse'].includes(style.visibility)&&inside(ownClip)&&hitsOwnBox(g,r,ancestorTransform)?el:null;
+    const order=ordinal++;
+    let next=context,nextFlow=flow;
+    if(isContext){
+      if(el===root)scene.owner=ownHit;
+      else {
+        next={entries:[],owner:ownHit};
+        const nz=z??0,phase=nz<0?0:nz>0?5:4;
+        context.entries.push({phase,z:nz,order,context:next});
+      }
+      nextFlow=1;
+    }else{
+      const phase=positioned?4:style.float&&style.float!=='none'?2:/^inline/.test(style.display||'')?3:1;
+      // Ordinary descendants of a positioned-auto/floating group paint
+      // with that group, but nested true stacking contexts join the
+      // nearest real context above (their z-index cannot escape one).
+      const actual=flow===4||flow===2&&!positioned?flow:Math.max(flow,phase);
+      if(ownHit)context.entries.push({phase:actual,z:0,order,hit:ownHit});
+      nextFlow=actual;
+    }
+    const descendantsClip=g&&r&&style.display!=='contents'?clippedChildren(style,g,r,ownClip,hasTransform||ancestorTransform):ownClip;
+    const nextSX=ax+(g?scroll(el._scrollLeft,g.scrollWidth-g.clientWidth):0),nextSY=ay+(g?scroll(el._scrollTop,g.scrollHeight-g.clientHeight):0);
+    const children=childrenOf(el,style);
+    // Bound pending work as well as visited nodes.
+    if(stack.length+seen.size+children.length>100000)throw new DOMException('Hit-test tree budget exceeded','QuotaExceededError');
+    for(let i=children.length-1;i>=0;i--)stack.push({el:children[i],context:next,clip:descendantsClip,sx:nextSX,sy:nextSY,fixed:thisFixed,
+      ancestorTransform:ancestorTransform||hasTransform,flow:nextFlow,parentDisplay:style.display||'',depth:depth+1});
+  }
+  // Paint back-to-front within each context, then walk front-to-back.
+  // CSS2 ordinary block/float/inline/positioned grouping is represented
+  // here; full compositing and every CSS stacking trigger are not.
+  const output=[],unique=new Set(),walk=[{context:scene}];
+  function append(el){
+    if(!el)return;
+    const target=retargetTarget(el,doc); // a document never exposes shadow internals
+    if(!unique.has(target)){unique.add(target);output.push(target);}
+  }
+  while(walk.length){
+    const item=walk.pop();
+    if(item.hit){append(item.hit);continue;}
+    const ctx=item.context;
+    if(ctx.owner)walk.push({hit:ctx.owner});
+    ctx.entries.sort((a,b)=>a.phase-b.phase||a.z-b.z||a.order-b.order);
+    for(const entry of ctx.entries)walk.push(entry);
+  }
+  // CSSOM View includes the document root as the last viewport fallback.
+  if(!unique.has(root))output.push(root);
+  return output;
+}
+
 class StasisDocument extends StasisNode {
   constructor(detached=false,initialize=true) {
     super(9);
@@ -3472,6 +3668,8 @@ class StasisDocument extends StasisNode {
     if(!ctor) throw new DOMException('Unsupported event interface','NotSupportedError');
     return new ctor('');
   }
+  elementFromPoint(x,y) { if(arguments.length<2)throw new TypeError('elementFromPoint needs two coordinates');return __stasisHitTest(this,x,y)[0]||null; }
+  elementsFromPoint(x,y) { if(arguments.length<2)throw new TypeError('elementsFromPoint needs two coordinates');return __stasisHitTest(this,x,y); }
   getElementById(id) { return descendants(this, []).find(el => el.id === id) || null; }
   getElementsByName(name){if(!arguments.length)throw new TypeError('Expected a name');return new StasisNameNodeList(__stasisNodeListKey,this,String(name));}
   get title() {
@@ -3838,6 +4036,7 @@ globalThis.MouseEvent = StasisMouseEvent;
 globalThis.FocusEvent = StasisFocusEvent;
 globalThis.InputEvent = StasisInputEvent;
 globalThis.CustomEvent = StasisCustomEvent;
+globalThis.HashChangeEvent = StasisHashChangeEvent;
 globalThis.MutationObserver = StasisMutationObserver;
 globalThis.FormData = StasisFormData;
 globalThis.NodeFilter = NodeFilterImpl;
@@ -4201,7 +4400,7 @@ globalThis.__stasisRunScripts = function (entries, documentUrl) {
   const scriptEls = doc.scripts || [];
   const context = typeof globalThis.__stasisNetworkContext === 'function'
     ? globalThis.__stasisNetworkContext() : null;
-  const candidate = documentUrl || (context && context.scope ? context.document : globalThis.location.href);
+  const candidate = documentUrl || doc._stasisInheritedBaseURL || (context && context.scope ? context.document : globalThis.location.href);
   try { __stasisModuleBase = __stasisModuleURL(candidate, __stasisModuleBase); }
   catch (error) {
     if (documentUrl) throw error;
@@ -4210,10 +4409,10 @@ globalThis.__stasisRunScripts = function (entries, documentUrl) {
   if (context && context.scope && __stasisModuleURL(context.document, __stasisModuleBase) !== __stasisModuleBase) {
     throw new TypeError('Module document URL differs from configured network document');
   }
-  if (documentUrl && !(context && context.scope)) {
+  if (documentUrl && !doc._stasisInheritedBaseURL && !(context && context.scope)) {
     const u = new URL(__stasisModuleBase);
     Object.assign(globalThis.location, { href: __stasisModuleBase, protocol: u.protocol, host: u.host,
-      hostname: u.hostname, port: u.port, pathname: u.pathname, search: u.search, hash: u.hash, origin: u.origin });
+      hostname: u.hostname, port: u.port, pathname: u.pathname, search: u.search, origin: u.origin });
   }
   // <base href> affects document-relative module sources and imports.
   const baseEl = doc.querySelector && doc.querySelector('base[href]');

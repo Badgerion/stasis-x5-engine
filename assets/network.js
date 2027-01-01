@@ -699,7 +699,7 @@ function __stasisInstallNetworkRealm(workerRealm,isolatedRealm,capturedLookup) {
       if(pending.size||cancellations.length)throw new TypeError('Cannot change document URL with pending requests or cancellations');
       documentBase=String(value);documentScope=String(scope);workersEnabled=enableWorkers===true;
       const u=new URL(documentBase);
-      Object.assign(location,{href:documentBase,origin:u.origin,protocol:u.protocol,host:u.host,hostname:u.hostname,pathname:u.pathname,search:u.search,hash:u.hash});
+      Object.assign(location,{href:documentBase,origin:u.origin,protocol:u.protocol,host:u.host,hostname:u.hostname,pathname:u.pathname,search:u.search});
       return true;
     }},
     __stasisNetworkDrain:{value:()=>{

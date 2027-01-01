@@ -28,6 +28,11 @@ static unsigned interrupt_polls;
 static unsigned job_allowance;
 static unsigned classic_depth;
 static int jobs_active;
+static unsigned top_level_pressure_allowance;
+static unsigned top_level_pressure_scan_budget;
+static unsigned top_level_pressure_cursor;
+#define STASIS_PRESSURE_JOB_STEPS 128u
+#define STASIS_PRESSURE_JOB_SCAN 500000u
 enum JobDrain { JOBS_OK, JOBS_EXCEPTION, JOBS_INTERRUPTED, JOBS_LIMIT };
 static enum JobDrain drain_pending_jobs(JSContext **failed_context);
 static const char result_oom[] = "{\"e\":\"guest result allocation failed\"}";
@@ -464,6 +469,55 @@ static void set_exception_result(JSContext *c) {
 /* Preserve pending work in the snapshot when a microtask checkpoint is
    bounded. The embedding can resume or discard it explicitly. Do not
    report success after a native job throws. */
+/* Only called from the outer microtask checkpoint, between completed
+   JS jobs and never from a postMessage cloning transaction or parser's
+   nested classic checkpoint. A ready dedicated worker may receive one
+   inbox message without dispatching any parent event. Its own Promise
+   jobs are drained in per-context FIFO order before another worker task;
+   all other realms retain their pending-job order. No queue cap changes. */
+static void relieve_job_queue_pressure(void) {
+  if(!top_level_pressure_allowance||!top_level_pressure_scan_budget||!job_allowance||!interrupt_polls||worker_active||port_active)return;
+  for(unsigned n=0;n<WORKER_COUNT_MAX;n++) {
+    unsigned i=(top_level_pressure_cursor+n)%WORKER_COUNT_MAX;
+    WorkerState *w=&worker_slots[i];
+    if(!w->realm||w->owner!=0||w->frame||w->closed||!w->started||!w->ready||w->inbox.count<96||w->outbox.count>=96)continue;
+    top_level_pressure_cursor=(i+1)%WORKER_COUNT_MAX;
+    top_level_pressure_allowance--;
+    JSContext *child=JS_DupContext(w->realm);
+    /* A previous worker-task microtask must finish before a new message.
+       Charge each executed job to the ordinary global checkpoint limit. */
+    int ready=0;
+    while(job_allowance&&interrupt_polls&&!w->closed) {
+      int status=JS_ExecutePendingJobForContext(rt,child,&top_level_pressure_scan_budget);
+      if(status==0){ready=1;break;}
+      if(status==-2)break;
+      job_allowance--;
+      if(status<0)worker_report_exception(w);
+    }
+    if(ready&&job_allowance&&interrupt_polls&&!w->closed&&w->inbox.head&&w->outbox.count<96){
+      WorkerMessage *m=worker_queue_pop(&w->inbox);
+      job_allowance--;
+      worker_enter_child(0);
+      JSValue result=module_hook(child,"__stasisWorkerDeliver",1,&m->data);
+      JS_FreeValue(child,m->data);free(m);
+      if(JS_IsException(result))worker_report_exception(w);
+      JS_FreeValue(child,result);
+      worker_leave_child(0);w->prefer_timer=1;
+      /* The worker's own microtask checkpoint is independent of the main
+         job queue. A bounded scan failure defers remaining jobs intact. */
+      while(job_allowance&&interrupt_polls&&!w->closed) {
+        int status=JS_ExecutePendingJobForContext(rt,child,&top_level_pressure_scan_budget);
+        if(status==0||status==-2)break;
+        job_allowance--;
+        if(status<0)worker_report_exception(w);
+      }
+    }
+    JS_FreeContext(child);
+    worker_reap_closed();
+    return; /* bounded, at most one independent worker task per main job */
+  }
+}
+
 static enum JobDrain drain_pending_jobs(JSContext **failed_context) {
   if (jobs_active) return JOBS_OK;
   jobs_active = 1;
@@ -471,7 +525,9 @@ static enum JobDrain drain_pending_jobs(JSContext **failed_context) {
   JSContext *c2 = NULL;
   while (job_allowance > 0 && JS_IsJobPending(rt)) {
     worker_reap_closed();
-    if (!JS_IsJobPending(rt)) break;
+    relieve_job_queue_pressure();
+    if (interrupt_polls == 0) { status = JOBS_INTERRUPTED; break; }
+    if (!JS_IsJobPending(rt)||!job_allowance) break;
     job_allowance--;
     int r = JS_ExecutePendingJob(rt, &c2);
     if (r == 0) break;
@@ -517,7 +573,13 @@ static int eval_context(JSContext *c, const char *code, int len) {
        guest work. Its queued jobs remain pending for the next checkpoint. */
     return 1;
   }
-  if (run_jobs() < 0) {
+  top_level_pressure_allowance=c==ctx?STASIS_PRESSURE_JOB_STEPS:0;
+  top_level_pressure_scan_budget=c==ctx?STASIS_PRESSURE_JOB_SCAN:0;
+  top_level_pressure_cursor=0;
+  int jobs_status=run_jobs();
+  top_level_pressure_allowance=0;
+  top_level_pressure_scan_budget=0;
+  if (jobs_status < 0) {
     JS_FreeValue(c, v);
     return 1;
   }

@@ -185,3 +185,18 @@ authorization denials, abort, close/terminate and XHR timeout. Optimized
 `cargo test --release --locked -p stasis-x5-engine --test worker_network`
 covers Rust and Node → Rust → fresh Node pending network routes and
 worker module continuation. Neither guest automatically repeats HTTP.
+
+### Host table lifecycle
+
+The Node host copies the caller-owned mapping of own function names before
+any asynchronous Wasm instantiation or snapshot check. A retained callback
+in the guest keeps its numeric host ID; mutating the JavaScript host mapping
+mid-lease can no longer redirect that ID. Restore or pool checkout explicitly
+captures a new mapping with the same table shape, and callbacks in that
+snapshot then invoke the new authorized tenant closures. Node and Rust both
+reject names with embedded NUL or reserved native capability names, and
+Rust additionally rejects duplicate registrations. Functions and the data
+they themselves close over remain trusted embedder code; the capture does
+not make a closure immutable or authenticate snapshots. A host pool and
+snapshot registry must be operated by trusted code, with access control on
+snapshot bytes and no reuse of another tenant's authorized snapshot.

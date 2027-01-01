@@ -290,3 +290,49 @@ test('queueMicrotask stays bound to native scheduling when a polyfill replaces P
   assert.deepEqual(r.eval('results'),['first','nested','restored']);
   r.dispose();
 });
+
+test('KeyboardEvent WebIDL attributes are discoverable on the prototype and retain branded state after restore',async()=>{
+ const e=await createEngine({pool:false});
+ try{
+  assert.deepEqual(e.eval("globalThis.k=new KeyboardEvent('keypress',{key:'A',code:'KeyA',charCode:65,shiftKey:true,repeat:true});['key' in KeyboardEvent.prototype,typeof Object.getOwnPropertyDescriptor(KeyboardEvent.prototype,'key').get,k.key,k.code,k.which,k.getModifierState('Shift'),k.repeat]"),[true,'function','A','KeyA',65,true,true]);
+  assert.throws(()=>e.eval("'use strict';k.key='B'"),/TypeError/);
+  assert.throws(()=>e.eval("Object.getOwnPropertyDescriptor(KeyboardEvent.prototype,'key').get.call({})"),/TypeError/);
+  const r=await restoreEngine(e.snapshotFull(),{pool:false});
+  try{assert.deepEqual(r.eval('[k.key,k.code,k.which,k.shiftKey,k.repeat]'),['A','KeyA',65,true,true]);}finally{r.dispose();}
+ }finally{e.dispose();}
+});
+
+test('fragment navigation queues genuine hashchange across restore without host navigation or history-generated events',async()=>{
+  let now=10000;
+  const e=await createEngine({pool:false,clock:()=>now});
+  const policy=new NetworkPolicy('https://app.example/page?q=x%20y#initial','fragment-resume');
+  try{
+    e.loadNativeDocument('<a id="next" href="#next">Next</a><a id="other" href="https://external.example/#no">Other</a><a id="blank" href="#blank" target="_blank">Blank</a><a id="cancel" href="#cancel">Cancel</a>');
+    e.configureNetwork(policy);
+    e.eval("history.replaceState({},'','#initial')");
+    assert.equal(e.eval("'onhashchange' in window && onhashchange===null"),true);
+    e.eval("globalThis.changes=[];globalThis.handler=[];window.addEventListener('hashchange',e=>changes.push([e.oldURL,e.newURL,e instanceof HashChangeEvent,e.target===window,e.bubbles,e.cancelable]));onhashchange=e=>handler.push(e.newURL);document.querySelector('#cancel').onclick=()=>false");
+    e.eval("document.querySelector('#other').click();document.querySelector('#blank').click();document.querySelector('#cancel').click()");
+    assert.equal(e.eval('location.hash'),'#initial');
+    e.eval("location.hash='first';location.hash='first';location.replace('#second')");
+    assert.deepEqual(e.eval('[location.href,location.hash,history.length,changes.length,handler.length]'),['https://app.example/page?q=x%20y#second','#second',2,0,0]);
+    assert.deepEqual(e.drainNetwork(policy).requests,[]);
+    const bytes=e.snapshotFull();e.dispose();
+    const r=await restoreEngine(bytes,{pool:false,clock:()=>now});
+    try{
+      assert.equal(r.eval('changes.length'),0);
+      now+=20;r.tick();
+      assert.deepEqual(r.eval('changes'),[
+        ['https://app.example/page?q=x%20y#initial','https://app.example/page?q=x%20y#first',true,true,false,false],
+        ['https://app.example/page?q=x%20y#first','https://app.example/page?q=x%20y#second',true,true,false,false],
+      ]);
+      assert.deepEqual(r.eval('handler'),['https://app.example/page?q=x%20y#first','https://app.example/page?q=x%20y#second']);
+      r.eval("history.pushState({},'','#silent');history.replaceState({},'','#quiet')");
+      now+=20;r.tick();assert.equal(r.eval('changes.length'),2);
+      r.eval("document.querySelector('#next').click();location.hash=''");
+      now+=20;r.tick();
+      assert.deepEqual(r.eval('[location.hash,changes.map(e=>e[1].split(\'#\')[1]??null)]'),['',['first','second','next',null]]);
+      assert.deepEqual(r.drainNetwork(policy).requests,[]);
+    }finally{r.dispose()}
+  }finally{e.dispose()}
+});

@@ -170,3 +170,26 @@ fn bounded_worker_pressure_preserves_microtask_order_in_rust_after_checkpoint() 
     assert_eq!(r.eval("events").unwrap(),json!(expected));
     assert_eq!(r.eval("typeof stasis_worker_pressure").unwrap(),json!("undefined"));
 }
+
+#[test]
+fn parent_promise_burst_preserves_rust_eval_and_worker_fifo() {
+    let clock:Clock=Arc::new(||0.0);
+    let mut e=create_engine(host_table(vec![]),clock.clone()).unwrap();
+    setup(&mut e);
+    e.eval(r#"
+        __stasisRegisterModules({'./jobs.js':"onmessage=({data:i})=>{postMessage([i,'direct']);Promise.resolve().then(()=>postMessage([i,'microtask']));}"},location.href);
+        globalThis.events=[];globalThis.jobs=[];globalThis.w=new Worker('./jobs.js');w.onmessage=e=>events.push(e.data);
+    "#).unwrap();
+    e.tick().unwrap();
+    e.eval("for(let i=0;i<140;i++)Promise.resolve().then(()=>{jobs.push(i);w.postMessage(i)})").unwrap();
+    assert_eq!(e.eval("jobs").unwrap(),json!((0..140).collect::<Vec<_>>()));
+    assert_eq!(e.eval("events.length").unwrap(),json!(0));
+    let image=e.snapshot_full();e.dispose();
+    let mut r=restore_engine(&[&image],None,host_table(vec![]),clock).unwrap();
+    for _ in 0..350 {
+        if r.eval("events.length").unwrap()==json!(280){break;}
+        r.tick().unwrap();
+    }
+    let expected:Vec<_>=(0..140).flat_map(|i|[json!([i,"direct"]),json!([i,"microtask"])]).collect();
+    assert_eq!(r.eval("events").unwrap(),json!(expected));
+}

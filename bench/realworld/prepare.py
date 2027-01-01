@@ -11,6 +11,7 @@ cases={
  'sqlite':('https://sqlite.org/fiddle/','broad_sqlite.html'),
  '2048':('https://gabrielecirulli.github.io/2048/','broad_2048.html'),
  'backbone':('https://todomvc.com/examples/backbone/','broad_backbone.html'),
+ 'backbone-dist':('https://todomvc.com/examples/backbone/dist/','broad_backbone_dist.html'),
  'lit':('https://todomvc.com/examples/lit/dist/','broad_lit.html'),
  'jquery':('https://jqueryui.com/resources/demos/datepicker/default.html','broad_jquery.html'),
  'codemirror':('https://codemirror.net/5/demo/complete.html','broad_codemirror.html'),

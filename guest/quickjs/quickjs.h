@@ -970,6 +970,9 @@ JS_BOOL JS_IsJobPending(JSRuntime *rt);
    The currently executing job, if any, is not in the queue. */
 void JS_DiscardContextJobs(JSContext *ctx);
 int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx);
+/* -2 indicates bounded scan did not reach the end of the pending-job list.
+   Otherwise returns the ordinary ExecutePendingJob status. */
+int JS_ExecutePendingJobForContext(JSRuntime *rt, JSContext *target, unsigned *scan_budget);
 
 /* Object Writer/Reader (currently only used to handle precompiled code) */
 #define JS_WRITE_OBJ_BYTECODE  (1 << 0) /* allow function/module */
