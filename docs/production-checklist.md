@@ -34,8 +34,10 @@ API is an explicit follow-up, not a silent pass.
   Excalidraw's strict painted-pixel regression.
 - [ ] Modern 2048: actual gameplay and rendering (WebGL path); distinguish
   legacy 2048 from current deployment.
-- [ ] OpenStreetMap: graphical tile rendering and interaction, beyond state
-  and tile URL selection.
+- [x] OpenStreetMap: actual geographic graphical tile rendering and interaction,
+  using independently licensed self-rendered coastline fixtures; exact native
+  Leaflet cold identity, geographic pixels, and zoom change verified. Original
+  tile-provider delivery remains explicitly denied/unavailable.
 - [x] SQLite Fiddle: actual API/function table compatibility and durable
   database interaction, beyond the passing SQL.js GUI gate.
 - [x] Vue examples and iframe REPL: real example interactions and resumption.
@@ -70,12 +72,20 @@ not clean browser parity or unrestricted host access.
 - [x] Snapshot container bounds, exact guest/ABI/host policy checks, malformed
   page and chain rejection, tenant-isolated warm pools and capacity accounting
   (PR #20 merged, 169 JS and 119 Rust tests).
-- [ ] Explicit per-session resource admission and validated host deadlines;
+- [x] Explicit per-session resource admission and validated host deadlines;
   distinguish cooperative guest interruption from external process limits.
-- [ ] Bounded host bridges, isolation/negative tests and realistic load/snapshot
+- [x] Bounded host bridges, isolation/negative tests and realistic load/snapshot
   measurements across multiple tenant sessions, including Node and Rust.
 - [ ] Expand tested real-site matrix and compare actual feature behavior with
   a conventional browser where available; rerun all prior proven gates.
+The combined host work demonstrates 12 actual Vue sessions (24 base hits,
+0 fallbacks), Node process slots until confirmed exit, actual process-kill
+and independent native epoch deadlines, 16/64 MiB admitted memory limits,
+and previous isolated snapshot/network/bridge rejection tests. It does not
+claim hard process RSS, OS isolation or preemption of blocking trusted Rust
+callbacks. Self-rendered OSM data is genuine geographic raster evidence,
+not a replacement or workaround for the explicitly denied tile provider.
+
 A focused automation/CDP adapter for Puppeteer/Playwright is a separate
 follow-up to this release checklist, not a prerequisite for the runtime
 feature-level gates.

@@ -4,7 +4,7 @@ import {spawnSync} from 'node:child_process';
 import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {createEngine,restoreEngine,frameResolverHostEntry} from '../src/index.js';
+import {createEngine,restoreEngine,frameResolverHostEntry,createBaseImage,createPool,decodeHeader} from '../src/index.js';
 
 const parent='https://parent.example/';
 const doc='https://frame.example/page.html';
@@ -75,4 +75,56 @@ test('captured frame response read budget persists on snapshot restore',async()=
    assert.deepEqual(restored.evalFrame(id,'[count,denied]'),[128,1]);
   }finally{restored.dispose();}
  }finally{e.dispose();}
+});
+
+test('same retained pool: separate tenants keep exact frame source, data and queued worker state across repeated lease changes',async()=>{
+ const entry='https://frame.example/tenant-worker.js', counts={A:0,B:0,C:0};
+ const makeHost=tenant=>({...frameResolverHostEntry([doc],url=>{counts[tenant]++;return {
+   url,status:200,headers:[['content-type','text/html']],html:'<p>'+tenant+'</p>',allowScripts:true,
+   workerResources:{[entry]:`let n=0;onmessage=e=>postMessage([${JSON.stringify(tenant)},++n,e.data]);`},
+   responseResources:{[same]:data(same,null,Buffer.from(tenant))}
+ }}),tenant:()=>tenant});
+ const hostA=makeHost('A'),hostB=makeHost('B'),hostC=makeHost('C');
+ const base=await createBaseImage({host:hostA,pool:false});
+ const pool=createPool({size:1,host:hostA,base});await pool.warmup();
+ const checkpoints=new Map(),tenantTimes=[];let active;
+ try {
+  for(const [tenant,host] of [['A',hostA],['B',hostB],['C',hostC]]){
+   const before=performance.now();active=await pool.fork({host});assert.equal(active.eval('tenant()'),tenant);
+   assert.equal(active.eval('typeof leaseMarker'), 'undefined');assert.deepEqual(active.eval('__stasisFrameIds()'),[]);
+   active.runScripts([],parent);active.eval(`globalThis.leaseMarker=tenant();localStorage.setItem('marker',leaseMarker);const f=document.createElement('iframe');f.src=${JSON.stringify(doc)};document.body.append(f);`);
+   tick(active);const id=active.eval('__stasisFrameIds()[0].id');
+   active.evalFrame(id,`globalThis.replies=[];globalThis.w=new Worker(${JSON.stringify(entry)});w.onmessage=e=>replies.push(e.data);w.postMessage('first');globalThis.read=()=>fetch(${JSON.stringify(same)}).then(r=>r.text()).then(v=>reply=v);globalThis.reply='';read();`);
+   tick(active);assert.deepEqual(active.evalFrame(id,'[reply,replies]'),[tenant,[[tenant,1,'first']]]);
+   active.evalFrame(id,'w.postMessage("pending")');
+   const snapshot=active.snapshot();checkpoints.set(tenant,{snapshot,id});tenantTimes.push({tenant,freezeBytes:snapshot.length,guestBytes:decodeHeader(snapshot).memorySize,setupMs:Math.round(performance.now()-before)});
+   active.dispose();active=undefined;
+  }
+  for(const [tenant,other] of [['C','A'],['A','B'],['B','C']]){
+   const before=performance.now(),{snapshot,id}=checkpoints.get(tenant);
+   // Restore trusted own snapshot under narrowed exact host table: no new
+   // document is permitted and no old resolver callback can be invoked.
+   const narrowed={...frameResolverHostEntry([],()=>{throw new Error('resolver must not run')}),tenant:()=>tenant};
+   active=await pool.restore(snapshot,{host:narrowed});tick(active);
+   assert.deepEqual(active.eval('[leaseMarker,localStorage.getItem("marker"),tenant()]'),[tenant,tenant,tenant]);
+   active.evalFrame(id,'w.postMessage("continued");read();');tick(active);
+   assert.deepEqual(active.evalFrame(id,'[reply,replies]'),[tenant,[[tenant,1,'first'],[tenant,2,'pending'],[tenant,3,'continued']]]);
+   assert.equal(active.evalFrame(id,`replies.some(r=>r[0]===${JSON.stringify(other)})`),false);
+   tenantTimes.find(x=>x.tenant===tenant).restoreMs=Math.round(performance.now()-before);
+   active.dispose();active=undefined;
+  }
+  assert.deepEqual(counts,{A:1,B:1,C:1});
+  const stats=pool.stats();assert.equal(stats.idle,1);assert.equal(stats.totalInstances,1);assert.equal(stats.fallbacks,0);assert.ok(stats.hits>=6);
+  console.log('three-tenant frame-worker-data lease measurements',JSON.stringify({tenants:tenantTimes,retainedBytes:stats.estimatedMemoryBytes,hits:stats.hits}));
+ }finally{active?.dispose();pool.dispose()}
+});
+
+test('frame capture admission rejects aggregate sources and exact escaped JSON size before transport',()=>{
+ const frame=extra=>frameResolverHostEntry([doc],url=>({url,status:200,headers:[['content-type','text/html']],html:'<p>ok</p>',...extra})).__stasisResolveFrameDocument(doc);
+ assert.throws(()=>frame({html:'x'.repeat(512*1024+1)}),/512 KiB/);
+ assert.throws(()=>frame({html:'\0'.repeat(100000)}),/512 KiB/); // encoded JSON > raw byte count
+ const script='x'.repeat(6*1024*1024);
+ assert.throws(()=>frame({workerResources:{[same+'?1']:script,[same+'?2']:script,[same+'?3']:script}}),/16 MiB/);
+ const body=Buffer.alloc(1024*1024);
+ assert.throws(()=>frame({responseResources:Object.fromEntries(Array.from({length:7},(_,i)=>[same+'?'+i,data(same+'?'+i,null,body)]))}),/capacity/);
 });

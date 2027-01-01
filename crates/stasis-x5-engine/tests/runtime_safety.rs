@@ -84,3 +84,20 @@ fn host_registration_rejects_ambiguous_names_and_reserved_native_capabilities(){
     let result=create_engine(host_table(vec![("duplicate".into(),f.clone()),("duplicate".into(),f)]),system_clock());
     assert!(matches!(result,Err(e) if e.code=="guest-init"));
 }
+
+#[test]
+fn panicking_application_host_callback_retires_its_pooled_store(){
+    use std::sync::atomic::{AtomicBool,Ordering};
+    let fail=Arc::new(AtomicBool::new(false));let flag=fail.clone();
+    let f:HostFn=Arc::new(move |_|{if flag.load(Ordering::SeqCst){panic!("application callback fixture")};Ok(json!(42))});
+    let pool=Pool::new(1,host_table(vec![("callback".into(),f)]),system_clock(),None);
+    pool.warmup(1).unwrap();let mut e=pool.fork().unwrap();
+    assert_eq!(e.eval("callback()").unwrap(),json!(42));
+    fail.store(true,Ordering::SeqCst);
+    assert_eq!(e.eval("callback()").unwrap_err().code,"guest-trap");
+    assert!(e.poisoned());assert_eq!(pool.stats().retained,0);
+    e.dispose();fail.store(false,Ordering::SeqCst);
+    pool.warmup(1).unwrap();let mut healthy=pool.fork().unwrap();
+    assert_eq!(healthy.eval("callback()").unwrap(),json!(42));healthy.dispose();
+    assert_eq!(pool.stats().retained,1);
+}

@@ -56,28 +56,39 @@ if (typeof globalThis.console === 'undefined') {
 }
 
 // ---- Small platform basics real bundles expect ----
-globalThis.btoa = globalThis.btoa || function (s) {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  let out = '';
-  const str = String(s);
-  for (let i = 0; i < str.length; i += 3) {
-    const a = str.charCodeAt(i), b = i + 1 < str.length ? str.charCodeAt(i + 1) : 0, c = i + 2 < str.length ? str.charCodeAt(i + 2) : 0;
-    out += chars[a >> 2] + chars[((a & 3) << 4) | (b >> 4)] + (i + 1 < str.length ? chars[((b & 15) << 2) | (c >> 6)] : '=') + (i + 2 < str.length ? chars[c & 63] : '=');
-  }
-  return out;
-};
-globalThis.atob = globalThis.atob || function (s) {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  const clean = String(s).replace(/[^A-Za-z0-9+/]/g, '');
-  let out = '';
-  for (let i = 0; i < clean.length; i += 4) {
-    const a = chars.indexOf(clean[i]), b = chars.indexOf(clean[i + 1]), c = chars.indexOf(clean[i + 2]), d = chars.indexOf(clean[i + 3]);
-    out += String.fromCharCode((a << 2) | (b >> 4));
-    if (c >= 0) out += String.fromCharCode(((b & 15) << 4) | (c >> 2));
-    if (d >= 0) out += String.fromCharCode(((c & 3) << 6) | d);
-  }
-  return out;
-};
+function __stasisInstallBase64() {
+  const chars='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/',limit=8*1024*1024;
+  const malformed=()=>new DOMException('Invalid base64 input','InvalidCharacterError');
+  const tooLarge=()=>new DOMException('Base64 input exceeds limit','QuotaExceededError');
+  globalThis.btoa=function(s){
+    if(arguments.length===0)throw new TypeError('btoa requires input');
+    const str=String(s);if(str.length>limit)throw tooLarge();
+    let out='',parts=[];
+    for(let i=0;i<str.length;i+=3){
+      const a=str.charCodeAt(i),b=i+1<str.length?str.charCodeAt(i+1):0,c=i+2<str.length?str.charCodeAt(i+2):0;
+      if(a>255||b>255||c>255)throw malformed();
+      out+=chars[a>>2]+chars[((a&3)<<4)|(b>>4)]+(i+1<str.length?chars[((b&15)<<2)|(c>>6)]:'=')+(i+2<str.length?chars[c&63]:'=');
+      if(out.length>=8192){parts.push(out);out='';}
+    }parts.push(out);return parts.join('');
+  };
+  globalThis.atob=function(s){
+    if(arguments.length===0)throw new TypeError('atob requires input');
+    const str=String(s);if(str.length>limit*2)throw tooLarge();
+    let clean=str.replace(/[\t\n\f\r ]/g,'');
+    if(clean.length%4===0)clean=clean.replace(/={1,2}$/,'');
+    if(clean.length%4===1||/[^A-Za-z0-9+/]/.test(clean))throw malformed();
+    if(Math.floor(clean.length*3/4)>limit)throw tooLarge();
+    let out='',parts=[];
+    for(let i=0;i<clean.length;i+=4){
+      const a=chars.indexOf(clean[i]),b=chars.indexOf(clean[i+1]),c=chars.indexOf(clean[i+2]),d=chars.indexOf(clean[i+3]);
+      out+=String.fromCharCode((a<<2)|(b>>4));
+      if(c>=0)out+=String.fromCharCode(((b&15)<<4)|(c>>2));
+      if(d>=0)out+=String.fromCharCode(((c&3)<<6)|d);
+      if(out.length>=8192){parts.push(out);out='';}
+    }parts.push(out);return parts.join('');
+  };
+}
+__stasisInstallBase64();
 class StasisURLSearchParams {
   constructor(init) {
     this._pairs = [];
@@ -700,6 +711,49 @@ class StasisNode extends StasisEventTarget {
   prepend() {
     const ref = this.firstChild;
     for (const item of arguments) this.insertBefore(typeof item === 'string' ? new StasisText(item) : item, ref);
+  }
+  replaceChildren(...values) {
+    if(this.nodeType!==1&&this.nodeType!==9&&this.nodeType!==11)throw new TypeError('replaceChildren requires a ParentNode');
+    const doc=this.nodeType===9?this:this.ownerDocument;
+    let nodes=[];
+    for(const value of values){
+      const n=value instanceof StasisNode?value:(doc?doc.createTextNode(String(value)):new StasisText(String(value)));
+      if(n===this||n.contains(this)||n.nodeType===11&&n.host)
+        throw new DOMException('Invalid hierarchy','HierarchyRequestError');
+      if(n.nodeType===11)nodes.push(...n.childNodes);
+      else nodes.push(n);
+    }
+    // A node cannot occur twice in the final children. Moving a duplicate
+    // into the conceptual insertion fragment places it at its last position.
+    const unique=new Set();nodes=nodes.reverse().filter(n=>{if(unique.has(n))return false;unique.add(n);return true;}).reverse();
+    for(const n of nodes){
+      if(n===this||n.contains(this)||n.nodeType===2||n.nodeType===9||n.nodeType===11||n.nodeType===10&&this.nodeType!==9)
+        throw new DOMException('Invalid hierarchy','HierarchyRequestError');
+    }
+    if(this.nodeType===9){
+      let element=-1,doctype=-1;
+      for(let i=0;i<nodes.length;i++){
+        const type=nodes[i].nodeType;
+        if(type===1&&element<0)element=i;
+        else if(type===10&&doctype<0)doctype=i;
+        else if(type!==7&&type!==8)throw new DOMException('Invalid document children','HierarchyRequestError');
+      }
+      if(element>=0&&doctype>element)throw new DOMException('Doctype must precede the document element','HierarchyRequestError');
+    }
+    // Prevalidate before moving anything, then use ordinary removal for
+    // other source parents (their observers, iterators and lifecycle apply).
+    for(const n of nodes)if(n.parentNode&&n.parentNode!==this)n.parentNode.removeChild(n);
+    const removed=this.childNodes.slice(),connected=isConnectedNode(this);
+    if(!removed.length&&!nodes.length)return;
+    for(const n of removed){__stasisIteratorRemoving(n);n.parentNode=null;}
+    this.childNodes=[];
+    for(const n of nodes){n.parentNode=this;setOwnerDocumentDeep(n,doc);this.childNodes.push(n);}
+    queueMutation({type:'childList',target:this,addedNodes:nodes.slice(),removedNodes:removed,previousSibling:null,nextSibling:null,attributeName:null,oldValue:null});
+    if(connected){
+      for(const n of removed)fireDisconnected(n);
+      for(const n of nodes)if(n.parentNode===this&&isConnectedNode(n))fireConnected(n);
+    }
+    if(this.tagName==='SCRIPT'&&this.isConnected)__stasisPrepareDynamicScript(this);
   }
   remove() { if (this.parentNode) this.parentNode.removeChild(this); }
   before() {
@@ -1392,6 +1446,298 @@ function __cssSupports(property,value){
   return false;
 }
 
+// ---- Bounded cooperative Web Animations ----
+// The Svelte transition runtime supplies sampled CSS keyframe arrays and
+// uses currentTime, playState, effect, cancel and finish callbacks. Effects
+// live in the guest heap and are composited into the native layout input,
+// never into the author's inline style attribute or a hidden host timer.
+const __stasisAnimationKey={};
+const __stasisAnimationTargets=new WeakMap();
+const __stasisAnimationSamples=new WeakMap();
+const __stasisAnimationEffects=new Set();
+let __stasisAnimationCost=0;
+const __stasisAnimationLengths=new Set(['width','height','min-width','max-width','min-height','max-height','left','right','top','bottom','margin-top','margin-right','margin-bottom','margin-left','padding-top','padding-right','padding-bottom','padding-left','border-top-width','border-right-width','border-bottom-width','border-left-width','font-size','letter-spacing','line-height','gap','row-gap','column-gap']);
+const __stasisAnimationDiscrete={overflow:['hidden','visible','clip','scroll','auto'],'overflow-x':['hidden','visible','clip','scroll','auto'],'overflow-y':['hidden','visible','clip','scroll','auto'],visibility:['hidden','visible','collapse']};
+function __stasisAnimationUnsupported(message){throw new DOMException(message,'NotSupportedError');}
+function __stasisAnimationNumeric(value,kind){
+  const m=String(value).trim().match(/^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)([a-z%]*)$/i);
+  if(!m)__stasisAnimationUnsupported('Unsupported animation numeric value');
+  const number=Number(m[1]),unit=m[2].toLowerCase();
+  if(!Number.isFinite(number)||Math.abs(number)>1000000)__stasisAnimationUnsupported('Animation numeric value outside bounds');
+  const valid=kind==='number'?unit==='':kind==='angle'?['deg','rad','turn'].includes(unit)||number===0&&unit==='':
+    ['px','%','em','rem','vw','vh','vmin','vmax'].includes(unit)||number===0&&unit==='';
+  if(!valid)__stasisAnimationUnsupported('Unsupported animation unit');
+  return {number,unit};
+}
+function __stasisAnimationTransform(value){
+  if(value==='none')return {kind:'discrete',text:value,cost:1};
+  const funcs=[];let i=0,cost=1;
+  while(i<value.length){
+    while(i<value.length&&/\s/.test(value[i]))i++;
+    if(i===value.length)break;
+    const m=value.slice(i).match(/^([a-zA-Z][a-zA-Z0-9]*)\(([^()]*)\)/);
+    if(!m||funcs.length>=8)__stasisAnimationUnsupported('Unsupported animation transform');
+    const name=m[1].toLowerCase(),args=m[2].trim().split(/\s*,\s*|\s+/).filter(Boolean);
+    let kind,min,max;
+    if(name==='matrix'){kind='number';min=max=6;}
+    else if(name==='matrix3d'){kind='number';min=max=16;}
+    else if(name==='translate'){kind='length';min=1;max=2;}
+    else if(name==='translatex'||name==='translatey'||name==='translatez'||name==='perspective'){kind='length';min=max=1;}
+    else if(name==='translate3d'){kind='length';min=max=3;}
+    else if(name==='scale'){kind='number';min=1;max=2;}
+    else if(name==='scalex'||name==='scaley'||name==='scalez'){kind='number';min=max=1;}
+    else if(name==='scale3d'){kind='number';min=max=3;}
+    else if(name==='rotate'||name==='rotatex'||name==='rotatey'||name==='rotatez'||name==='skewx'||name==='skewy'){kind='angle';min=max=1;}
+    else if(name==='skew'){kind='angle';min=1;max=2;}
+    else __stasisAnimationUnsupported('Unsupported animation transform function '+name);
+    if(args.length<min||args.length>max)__stasisAnimationUnsupported('Invalid animation transform arity');
+    const numbers=args.map(a=>__stasisAnimationNumeric(a,kind));cost+=numbers.length;
+    funcs.push({name,numbers});i+=m[0].length;
+  }
+  if(!funcs.length)__stasisAnimationUnsupported('Empty animation transform');
+  return {kind:'transform',funcs,cost};
+}
+function __stasisAnimationValue(name,value){
+  value=String(value).trim();
+  if(!value||value.length>512)__stasisAnimationUnsupported('Animation value outside bounds');
+  if(name==='transform')return __stasisAnimationTransform(value);
+  if(Object.prototype.hasOwnProperty.call(__stasisAnimationDiscrete,name)){
+    if(!__stasisAnimationDiscrete[name].includes(value))__stasisAnimationUnsupported('Unsupported discrete animation value');
+    return {kind:'discrete',text:value,cost:1};
+  }
+  let kind;
+  if(name==='opacity'||name==='flex-grow'||name==='flex-shrink')kind='number';
+  else if(__stasisAnimationLengths.has(name))kind='length';
+  else __stasisAnimationUnsupported('Unsupported animation property '+name);
+  const numeric=__stasisAnimationNumeric(value,kind);
+  if(name==='opacity'&&(numeric.number<0||numeric.number>1))__stasisAnimationUnsupported('Animation opacity outside bounds');
+  return {kind:'scalar',numeric,cost:1};
+}
+function __stasisAnimationPair(a,b){
+  const compatible=(x,y)=>x.unit===y.unit||x.unit===''&&x.number===0||y.unit===''&&y.number===0;
+  if(a.kind!==b.kind)__stasisAnimationUnsupported('Incompatible animation keyframes');
+  if(a.kind==='scalar'&&!compatible(a.numeric,b.numeric))__stasisAnimationUnsupported('Incompatible animation units');
+  if(a.kind==='transform'){
+    if(a.funcs.length!==b.funcs.length)__stasisAnimationUnsupported('Incompatible transform interpolation');
+    for(let i=0;i<a.funcs.length;i++){
+      const x=a.funcs[i],y=b.funcs[i];
+      if(x.name!==y.name||x.numbers.length!==y.numbers.length||x.numbers.some((n,j)=>!compatible(n,y.numbers[j])))
+        __stasisAnimationUnsupported('Incompatible transform interpolation');
+    }
+  }
+}
+function __stasisAnimationString(a,b,t){
+  const interpolate=(x,y)=>{
+    const number=Math.round((x.number+(y.number-x.number)*t)*1000000)/1000000;
+    return String(number)+(x.unit||y.unit);
+  };
+  if(a.kind==='discrete')return t<0.5?a.text:b.text;
+  if(a.kind==='scalar')return interpolate(a.numeric,b.numeric);
+  return a.funcs.map((f,i)=>f.name+'('+f.numbers.map((n,j)=>interpolate(n,b.funcs[i].numbers[j])).join(', ')+')').join(' ');
+}
+class StasisKeyframeEffect {
+  constructor(secret,target,frames,options){
+    if(secret!==__stasisAnimationKey)__stasisAnimationUnsupported('Use Element.animate with supported keyframes');
+    if(!Array.isArray(frames)||frames.length>128)__stasisAnimationUnsupported('Only bounded array keyframes are supported');
+    if(typeof options==='number')options={duration:options};
+    if(options==null)options={};
+    if(typeof options!=='object')throw new TypeError('Invalid animation timing');
+    const duration=Number(options.duration??0),delay=Number(options.delay??0);
+    const fill=options.fill==='auto'||options.fill===undefined?'none':String(options.fill);
+    if(!Number.isFinite(duration)||!Number.isFinite(delay)||duration<0||delay<0||duration+delay>120000||
+       (options.iterations??1)!==1||(options.iterationStart??0)!==0||(options.endDelay??0)!==0||
+       (options.direction??'normal')!=='normal'||(options.easing??'linear')!=='linear'||
+       (options.composite??'replace')!=='replace'||options.timeline!==undefined||options.rangeStart!==undefined||options.rangeEnd!==undefined||
+       !['none','forwards','backwards','both'].includes(fill))__stasisAnimationUnsupported('Unsupported or unbounded animation timing');
+    const parsed=[];let names=null,cost=1,explicit=0;
+    for(const frame of frames){
+      if(!frame||typeof frame!=='object'||Array.isArray(frame))throw new TypeError('Invalid animation keyframe');
+      if((frame.easing??'linear')!=='linear'||(frame.composite??'replace')!=='replace')__stasisAnimationUnsupported('Unsupported keyframe timing');
+      const values=Object.create(null),items=Object.keys(frame).filter(k=>!['offset','easing','composite','computedOffset'].includes(k));
+      if(items.length>16)__stasisAnimationUnsupported('Animation property capacity exceeded');
+      for(const prop of items){
+        const name=hyphenate(prop),value=__stasisAnimationValue(name,frame[prop]);values[name]=value;cost+=value.cost;
+      }
+      const props=Object.keys(values).sort();
+      if(!names)names=props;
+      else if(names.length!==props.length||names.some((n,i)=>n!==props[i]))__stasisAnimationUnsupported('Sparse animation keyframes unsupported');
+      const offset=frame.offset==null?null:Number(frame.offset);
+      if(offset!==null){explicit++;if(!Number.isFinite(offset)||offset<0||offset>1)__stasisAnimationUnsupported('Invalid keyframe offset');}
+      parsed.push({offset,values});
+    }
+    // Empty arrays are legitimate timing-only animations (Svelte uses
+    // them for a delayed transition). A single final keyframe may use a
+    // genuine computed underlying value, rather than inventing an origin.
+    if(parsed.length===1){
+      if(explicit&&parsed[0].offset!==1)__stasisAnimationUnsupported('Unsupported single keyframe offset');
+      const computed=getComputedStyleImpl(target),values=Object.create(null);
+      for(const n of names){const v=__stasisAnimationValue(n,computed.getPropertyValue(n));values[n]=v;cost+=v.cost;}
+      parsed[0].offset=1;parsed.unshift({offset:0,values});explicit=2;
+    }
+    if(explicit&&explicit!==parsed.length)__stasisAnimationUnsupported('Mixed implicit and explicit keyframe offsets unsupported');
+    for(let i=0;i<parsed.length;i++){
+      if(!explicit)parsed[i].offset=i/(parsed.length-1);
+      if(i&&parsed[i].offset<=parsed[i-1].offset)__stasisAnimationUnsupported('Keyframe offsets must increase');
+      if(i)for(const name of names)__stasisAnimationPair(parsed[i-1].values[name],parsed[i].values[name]);
+    }
+    if(parsed.length&&(parsed[0].offset!==0||parsed[parsed.length-1].offset!==1))__stasisAnimationUnsupported('Keyframes must cover the full interval');
+    if(cost>4096)__stasisAnimationUnsupported('Animation keyframe capacity exceeded');
+    // Copy these parsed records into the effect. No caller-owned frame
+    // object or callback is retained across a snapshot.
+    const freezeValue=v=>{
+      if(v.kind==='scalar')Object.freeze(v.numeric);
+      if(v.kind==='transform'){for(const f of v.funcs){for(const number of f.numbers)Object.freeze(number);Object.freeze(f.numbers);Object.freeze(f);}Object.freeze(v.funcs);}
+      return Object.freeze(v);
+    };
+    for(const frame of parsed){for(const n of Object.keys(frame.values))freezeValue(frame.values[n]);Object.freeze(frame.values);Object.freeze(frame);}
+    this._target=target;this._frames=Object.freeze(parsed);this._names=Object.freeze(names||[]);this._cost=cost;
+    this._timing=Object.freeze({duration,delay,fill,iterations:1,direction:'normal',easing:'linear',endDelay:0,iterationStart:0});
+    Object.freeze(this);
+  }
+  get target(){return this._target;}
+  getTiming(){return {...this._timing};}
+  getKeyframes(){return this._frames.map(f=>({offset:f.offset,easing:'linear',composite:'replace',
+    ...Object.fromEntries(this._names.map(n=>[n,__stasisAnimationString(f.values[n],f.values[n],0)]))}));}
+}
+const __stasisDocumentTimeline=Object.freeze({get currentTime(){return globalThis.performance?.now?.()??__stasisNow();}});
+function __stasisAnimationStyles(element){
+  const effects=__stasisAnimationTargets.get(element);
+  if(!effects?.length)return null;
+  const styles=Object.create(null);
+  for(const animation of effects)Object.assign(styles,__stasisAnimationSamples.get(animation)||{});
+  return Object.keys(styles).length?styles:null;
+}
+function __stasisAnimationInvalidate(element){
+  if(element.ownerDocument===globalThis.document&&element.isConnected)__stasisInvalidateLayout();
+}
+class StasisAnimation extends StasisEventTarget {
+  #effect;#state;#start;#hold;#timer;#finishedPromise;#resolveFinished;#rejectFinished;#eventGeneration;
+  constructor(secret,effect){
+    super();if(secret!==__stasisAnimationKey)__stasisAnimationUnsupported('Use Element.animate with supported keyframes');
+    this.#effect=effect;this.#state='idle';this.#start=null;this.#hold=null;this.#timer=null;
+    this.#finishedPromise=null;this.#resolveFinished=null;this.#rejectFinished=null;this.#eventGeneration=0;this.id='';
+    this.play();
+  }
+  get effect(){return this.#effect;}
+  set effect(value){
+    if(value===this.#effect)return;
+    if(value!==null)__stasisAnimationUnsupported('Replacing a keyframe effect is unsupported');
+    this.cancel();this.#effect=null;
+  }
+  get timeline(){return this.#effect?.target.ownerDocument===globalThis.document?__stasisDocumentTimeline:null;}
+  get playState(){return this.#state;}
+  get pending(){return false;}
+  get playbackRate(){return 1;}
+  set playbackRate(value){if(Number(value)!==1)__stasisAnimationUnsupported('Non-unit playback rate unsupported');}
+  get startTime(){return this.#state==='running'?this.#start:null;}
+  get currentTime(){
+    if(this.#state==='running')return Math.max(0,Math.min(this.#end(),__stasisNow()-this.#start));
+    return this.#hold;
+  }
+  set currentTime(value){
+    if(value===null||value===undefined)__stasisAnimationUnsupported('Unresolved animation time unsupported');
+    value=Number(value);
+    if(!this.#effect||!Number.isFinite(value)||value<0||value>this.#end())__stasisAnimationUnsupported('Animation seek outside supported interval');
+    if(this.#state==='running')this.#start=__stasisNow()-value;
+    else {if(this.#state==='finished')this.#resetFinished();this.#admit();this.#state='paused';this.#hold=value;}
+    this.#sample(value);
+    if(this.#state==='running'){if(value===this.#end())this.#complete();else this.#schedule();}
+  }
+  get ready(){return Promise.resolve(this);}
+  get finished(){
+    if(!this.#finishedPromise){
+      if(this.#state==='finished')this.#finishedPromise=Promise.resolve(this);
+      else this.#finishedPromise=new Promise((resolve,reject)=>{this.#resolveFinished=resolve;this.#rejectFinished=reject;});
+    }
+    return this.#finishedPromise;
+  }
+  #end(){return this.#effect._timing.delay+this.#effect._timing.duration;}
+  #admit(){
+    if(!this.#effect)__stasisAnimationUnsupported('Animation has no effect');
+    if(__stasisAnimationEffects.has(this))return;
+    const target=this.#effect.target,list=__stasisAnimationTargets.get(target)||[];
+    if(__stasisAnimationEffects.size>=64||list.length>=16||__stasisAnimationCost+this.#effect._cost>32768)
+      throw new RangeError('Animation capacity exceeded');
+    __stasisAnimationEffects.add(this);__stasisAnimationCost+=this.#effect._cost;
+    list.push(this);__stasisAnimationTargets.set(target,list);
+  }
+  #release(){
+    if(!__stasisAnimationEffects.delete(this))return;
+    const target=this.#effect.target,list=__stasisAnimationTargets.get(target)||[];
+    __stasisAnimationCost-=this.#effect._cost;
+    const i=list.indexOf(this);if(i>=0)list.splice(i,1);if(!list.length)__stasisAnimationTargets.delete(target);
+    if(__stasisAnimationSamples.delete(this))__stasisAnimationInvalidate(target);
+  }
+  #sample(time,ended=false){
+    const effect=this.#effect,timing=effect._timing,frames=effect._frames;
+    let next=null,progress=null;
+    if(time<timing.delay){if(timing.fill==='backwards'||timing.fill==='both')progress=0;}
+    else if(ended||time>=this.#end()){if(timing.fill==='forwards'||timing.fill==='both')progress=1;}
+    else progress=timing.duration?Math.max(0,Math.min(1,(time-timing.delay)/timing.duration)):1;
+    if(progress!==null&&frames.length&&effect._names.length){
+      let i=0;while(i<frames.length-2&&progress>frames[i+1].offset)i++;
+      const a=frames[i],b=frames[i+1],p=Math.max(0,Math.min(1,(progress-a.offset)/(b.offset-a.offset)));
+      next=Object.create(null);
+      for(const n of effect._names)next[n]=__stasisAnimationString(a.values[n],b.values[n],p);
+    }
+    const old=__stasisAnimationSamples.get(this),changed=!!old!==!!next||old&&next&&effect._names.some(n=>old[n]!==next[n]);
+    if(next)__stasisAnimationSamples.set(this,next);else __stasisAnimationSamples.delete(this);
+    if(changed)__stasisAnimationInvalidate(effect.target);
+  }
+  #stopTimer(){if(this.#timer!==null)clearTimeout(this.#timer);this.#timer=null;}
+  #schedule(){
+    this.#stopTimer();
+    if(this.#state!=='running')return;
+    this.#timer=setTimeout(()=>{
+      this.#timer=null;
+      if(this.#state!=='running')return;
+      const time=this.currentTime;
+      if(time>=this.#end())this.#complete();
+      else{this.#sample(time);this.#schedule();}
+    },Math.max(0,Math.min(16,this.#end()-this.currentTime)));
+  }
+  #resetFinished(){this.#finishedPromise=null;this.#resolveFinished=null;this.#rejectFinished=null;}
+  #event(type,currentTime){
+    const generation=++this.#eventGeneration;
+    setTimeout(()=>{
+      if(generation!==this.#eventGeneration)return;
+      const event=new StasisEvent(type);event.currentTime=currentTime;event.timelineTime=this.timeline?.currentTime??null;
+      this.dispatchEvent(event);
+    },0);
+  }
+  play(){
+    if(this.#state==='running')return;
+    this.#admit();this.#eventGeneration++;
+    let time=this.#state==='paused'?this.#hold:0;
+    if(this.#state==='finished'){this.#resetFinished();time=0;}
+    this.#start=__stasisNow()-time;this.#hold=null;this.#state='running';
+    this.#sample(time);this.#schedule();
+  }
+  pause(){
+    if(this.#state==='paused')return;
+    if(this.#state==='finished')this.#resetFinished();
+    this.#admit();const time=this.currentTime??0;this.#stopTimer();this.#eventGeneration++;
+    this.#hold=time;this.#start=null;this.#state='paused';this.#sample(time);
+  }
+  #complete(){
+    if(this.#state==='finished')return;
+    this.#stopTimer();this.#state='finished';this.#hold=this.#end();this.#start=null;
+    this.#sample(this.#hold,true);
+    if(!__stasisAnimationSamples.has(this))this.#release();
+    this.#resolveFinished?.(this);this.#resolveFinished=null;this.#rejectFinished=null;
+    this.#event('finish',this.#hold);
+  }
+  finish(){if(!this.#effect)__stasisAnimationUnsupported('Animation has no effect');if(this.#state==='finished')return;this.#admit();this.#complete();}
+  cancel(){
+    if(this.#state==='idle')return;
+    this.#stopTimer();this.#release();this.#start=null;this.#hold=null;this.#state='idle';
+    this.#rejectFinished?.(new DOMException('Animation cancelled','AbortError'));this.#resetFinished();
+    this.#event('cancel',null);
+  }
+}
+for(const type of ['finish','cancel'])Object.defineProperty(StasisAnimation.prototype,'on'+type,{configurable:true,enumerable:true,
+  get(){return this._onHandlers?.[type]||null;},set(fn){setHandlerImpl(this,type,fn);}});
+
 // ---- Elements ----
 function initElementFields(el, tag, doc) {
   el.tagName = String(tag).toUpperCase();
@@ -1642,6 +1988,11 @@ class StasisElement extends StasisNode {
   }
   get innerText() { return this.textContent; }
   set innerText(value) { this.textContent = value; }
+  animate(keyframes,options){return new StasisAnimation(__stasisAnimationKey,new StasisKeyframeEffect(__stasisAnimationKey,this,keyframes,options));}
+  getAnimations(options={}){
+    if(options?.subtree)return Array.from(__stasisAnimationEffects).filter(a=>this.contains(a.effect?.target));
+    return (__stasisAnimationTargets.get(this)||[]).slice();
+  }
   // A dirty connected DOM is synchronously laid out by the native host
   // on the first geometry query; subsequent clean reads reuse the boxes.
   getBoundingClientRect() {
@@ -2280,7 +2631,50 @@ class StasisSVGElement extends StasisElement {
   }
   get viewportElement() { return this.ownerSVGElement; }
 }
-class StasisSVGSVGElement extends StasisSVGElement {}
+// Legacy SVG affine geometry objects. These are standalone math values, not
+// a claim that SVG rendering or element-to-screen CTM is implemented.
+function __stasisSVGFinite(value) {
+  const number=Number(value);if(!Number.isFinite(number))throw new TypeError('Non-finite SVG geometry value');return number;
+}
+class StasisSVGMatrix {
+  #v;
+  constructor(a=1,b=0,c=0,d=1,e=0,f=0){this.#v=[a,b,c,d,e,f].map(__stasisSVGFinite);}
+  get [Symbol.toStringTag](){return 'SVGMatrix';}
+  get a(){return this.#v[0]} set a(v){this.#v[0]=__stasisSVGFinite(v)}
+  get b(){return this.#v[1]} set b(v){this.#v[1]=__stasisSVGFinite(v)}
+  get c(){return this.#v[2]} set c(v){this.#v[2]=__stasisSVGFinite(v)}
+  get d(){return this.#v[3]} set d(v){this.#v[3]=__stasisSVGFinite(v)}
+  get e(){return this.#v[4]} set e(v){this.#v[4]=__stasisSVGFinite(v)}
+  get f(){return this.#v[5]} set f(v){this.#v[5]=__stasisSVGFinite(v)}
+  multiply(matrix){
+    if(!(matrix instanceof StasisSVGMatrix))throw new TypeError('Expected an SVGMatrix');
+    const [a,b,c,d,e,f]=this.#v,[g,h,i,j,k,l]=matrix.#v;
+    return new StasisSVGMatrix(a*g+c*h,b*g+d*h,a*i+c*j,b*i+d*j,a*k+c*l+e,b*k+d*l+f);
+  }
+  inverse(){const [a,b,c,d,e,f]=this.#v,det=a*d-b*c;if(det===0)throw new StasisDOMException('Matrix is not invertible','InvalidStateError');
+    return new StasisSVGMatrix(d/det,-b/det,-c/det,a/det,(c*f-d*e)/det,(b*e-a*f)/det);}
+  translate(x,y){return this.multiply(new StasisSVGMatrix(1,0,0,1,__stasisSVGFinite(x),__stasisSVGFinite(y)));}
+  scale(factor){return this.scaleNonUniform(factor,factor);}
+  scaleNonUniform(x,y){return this.multiply(new StasisSVGMatrix(__stasisSVGFinite(x),0,0,__stasisSVGFinite(y),0,0));}
+  rotate(degrees){const a=__stasisSVGFinite(degrees)*Math.PI/180;return this.multiply(new StasisSVGMatrix(Math.cos(a),Math.sin(a),-Math.sin(a),Math.cos(a),0,0));}
+  rotateFromVector(x,y){x=__stasisSVGFinite(x);y=__stasisSVGFinite(y);if(!x||!y)throw new StasisDOMException('Invalid rotation vector','InvalidAccessError');return this.rotate(Math.atan2(y,x)*180/Math.PI);}
+  flipX(){return this.scaleNonUniform(-1,1);}
+  flipY(){return this.scaleNonUniform(1,-1);}
+  skewX(degrees){return this.multiply(new StasisSVGMatrix(1,0,Math.tan(__stasisSVGFinite(degrees)*Math.PI/180),1,0,0));}
+  skewY(degrees){return this.multiply(new StasisSVGMatrix(1,Math.tan(__stasisSVGFinite(degrees)*Math.PI/180),0,1,0,0));}
+}
+class StasisSVGPoint {
+  #x=0;#y=0;
+  constructor(x=0,y=0){this.x=x;this.y=y;}
+  get [Symbol.toStringTag](){return 'SVGPoint';}
+  get x(){return this.#x} set x(v){this.#x=__stasisSVGFinite(v)}
+  get y(){return this.#y} set y(v){this.#y=__stasisSVGFinite(v)}
+  matrixTransform(matrix){if(!(matrix instanceof StasisSVGMatrix))throw new TypeError('Expected an SVGMatrix');return new StasisSVGPoint(matrix.a*this.x+matrix.c*this.y+matrix.e,matrix.b*this.x+matrix.d*this.y+matrix.f);}
+}
+class StasisSVGSVGElement extends StasisSVGElement {
+  createSVGMatrix(){return new StasisSVGMatrix();}
+  createSVGPoint(){return new StasisSVGPoint();}
+}
 class StasisSVGAElement extends StasisSVGElement {
   get href() {
     if (!this._animatedHref) this._animatedHref=new StasisSVGAnimatedString(this,'href');
@@ -2918,6 +3312,8 @@ function getComputedStyleImpl(el) {
   if (el._styleDecl) {
     for (const name of Object.keys(el._styleDecl._props)) props[name] = el._styleDecl._props[name];
   }
+  const animated=__stasisAnimationStyles(el);
+  if(animated)for(const name of Object.keys(animated))if(el._styleDecl?.getPropertyPriority(name)!=='important')props[name]=animated[name];
   const decl = new StasisStyleDeclaration(null);
   decl._props = props;
   return makeStyleProxy(decl);
@@ -3595,6 +3991,7 @@ class StasisDocument extends StasisNode {
     this._visibilityState = this._detached ? 'hidden' : 'visible';
     this.compatMode='CSS1Compat';
   }
+  get timeline(){return this._detached?null:__stasisDocumentTimeline;}
   get documentElement() { return this.firstElementChild; }
   get head() { return this.documentElement?.namespaceURI==='http://www.w3.org/1999/xhtml'?this.documentElement.children.find(el=>el.namespaceURI==='http://www.w3.org/1999/xhtml'&&el.localName==='head')||null:null; }
   get body() { return this.documentElement?.namespaceURI==='http://www.w3.org/1999/xhtml'?this.documentElement.children.find(el=>el.namespaceURI==='http://www.w3.org/1999/xhtml'&&['body','frameset'].includes(el.localName))||null:null; }
@@ -3991,6 +4388,8 @@ globalThis.CSSRule=StasisCSSRule;
 globalThis.CSSRuleList=StasisCSSRuleList;
 globalThis.StyleSheetList=StasisStyleSheetList;
 globalThis.CSSStyleDeclaration=StasisStyleDeclaration;
+globalThis.Animation=StasisAnimation;
+globalThis.KeyframeEffect=StasisKeyframeEffect;
 globalThis.CSSStyleRule=StasisCSSStyleRule;
 globalThis.CSSGroupingRule=StasisCSSGroupingRule;
 globalThis.CSSMediaRule=StasisCSSMediaRule;
@@ -4014,6 +4413,8 @@ globalThis.Image.prototype=StasisHTMLImageElement.prototype;
 globalThis.SVGAnimatedString=StasisSVGAnimatedString;
 globalThis.SVGElement=StasisSVGElement;
 globalThis.SVGSVGElement=StasisSVGSVGElement;
+globalThis.SVGMatrix=StasisSVGMatrix;
+globalThis.SVGPoint=StasisSVGPoint;
 globalThis.SVGAElement=StasisSVGAElement;
 globalThis.HTMLSlotElement = StasisHTMLSlotElement;
 globalThis.Text = StasisText;
@@ -4505,6 +4906,13 @@ globalThis.__stasisSerializeForRelayout = function () {
     if (n.nodeType === 10) return {kind:"doctype",name:n.name||n.nodeName};
     const result = {kind:"element",name:n.localName,namespace:n.namespaceURI||null,
       attributes:Object.keys(n._attrs).map(k=>[k,n._attrs[k]]),children:n.childNodes.map(build)};
+    const animation=__stasisAnimationStyles(n);
+    if(animation){
+      const index=result.attributes.findIndex(pair=>pair[0]==='style');
+      const original=index<0?'':result.attributes[index][1];
+      const css=(original?original+';':'')+Object.keys(animation).map(k=>k+': '+animation[k]+';').join(' ');
+      if(index<0)result.attributes.push(['style',css]);else result.attributes[index]=['style',css];
+    }
     if(n._cssomSheet){
       const css=n._cssomSheet._override();
       if(css!==null)result.cssomSource=css;
@@ -4590,12 +4998,17 @@ globalThis.__stasisRelayout = function (options) {
 var __stasisLayoutObservers = [];
 var __stasisLayoutObserverScheduled = false;
 var __stasisLayoutObserverDelivering = false;
+// Bound automatic layout observation to one batch per outer host eval.
+// Explicit geometry/style reads still call the synchronous native layout.
+const __stasisLayoutCheckpoint = typeof globalThis.__stasisNativeCheckpoint==="function" ? globalThis.__stasisNativeCheckpoint : null;
+let __stasisLayoutObserverLastCheckpoint = null;
 function __stasisScheduleLayoutObservers() {
   if (!__stasisLayoutObservers || !__stasisLayoutObservers.length || __stasisLayoutObserverScheduled) return;
   __stasisLayoutObserverScheduled = true;
   const run = () => {
     __stasisLayoutObserverScheduled = false;
     __stasisLayoutObserverDelivering = true;
+    if(__stasisLayoutCheckpoint)__stasisLayoutObserverLastCheckpoint=__stasisLayoutCheckpoint();
     try {
       __stasisEnsureLayout();
       for (const ob of __stasisLayoutObservers.slice()) {
@@ -4607,7 +5020,7 @@ function __stasisScheduleLayoutObservers() {
       }
     } finally {__stasisLayoutObserverDelivering=false;}
   };
-  if (__stasisLayoutObserverDelivering) setTimeout(run,16); else queueMicrotask(run);
+  if (__stasisLayoutObserverDelivering || (__stasisLayoutCheckpoint && __stasisLayoutObserverLastCheckpoint===__stasisLayoutCheckpoint())) setTimeout(run,16); else queueMicrotask(run);
 }
 function __stasisObserverRect(x,y,w,h) { return {x,y,left:x,top:y,right:x+w,bottom:y+h,width:w,height:h}; }
 const __stasisResizeEntryToken={};

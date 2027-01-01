@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::{Caller, Engine as WasmEngine, Linker, Memory, MemoryType, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
 const MAX_HOST_BRIDGE_BYTES: usize = 64 * 1024 * 1024;
@@ -71,6 +71,25 @@ impl GuestResourceLimits {
         Ok(())
     }
 }
+/// Opt-in wall-clock deadline for Wasmtime guest execution. Host callbacks
+/// cannot be interrupted while they execute in native Rust.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum GuestExecutionPolicy {
+    #[default]
+    Cooperative,
+    EpochDeadline(Duration),
+}
+impl GuestExecutionPolicy {
+    fn validate(self) -> Result<()> {
+        if let Self::EpochDeadline(duration) = self {
+            if duration.is_zero() || duration > Duration::from_secs(86400) {
+                return Err(StasisSnapshotError::new("guest-deadline-policy", "guest deadline must be positive and no longer than 24 hours"));
+            }
+        }
+        Ok(())
+    }
+    fn instrumented(self) -> bool { matches!(self, Self::EpochDeadline(_)) }
+}
 const GUEST_WASM: &[u8] = include_bytes!("../../../assets/guest.wasm");
 const GUEST_BOOTSTRAP: &str = include_str!("../../../assets/guest.js");
 #[cfg(not(feature = "host-parse"))]
@@ -108,45 +127,81 @@ struct HostState {
     clock: Clock,
     cache: Option<(i32, Vec<u8>)>,
     limits: StoreLimits,
+    deadline: Option<Instant>,
 }
 
-fn wasm_engine() -> &'static WasmEngine {
+fn wasm_engine(epoch: bool) -> &'static WasmEngine {
     static ENGINE: OnceLock<WasmEngine> = OnceLock::new();
-    ENGINE.get_or_init(|| {
+    static EPOCH_ENGINE: OnceLock<WasmEngine> = OnceLock::new();
+    let slot = if epoch { &EPOCH_ENGINE } else { &ENGINE };
+    slot.get_or_init(|| {
         let mut config = wasmtime::Config::new();
         // Leave native Wasm frames enough room for the guest's own 256 KiB
         // checked linear C stack; the native ceiling remains below the
         // ordinary 2 MiB Rust thread stack. Guest recursion must throw,
         // not trap the outer Wasm instance before its guard fires.
         config.max_wasm_stack(1024 * 1024);
-        WasmEngine::new(&config).expect("wasmtime engine")
+        config.epoch_interruption(epoch);
+        let engine = WasmEngine::new(&config).expect("wasmtime engine");
+        if epoch {
+            // One shared ticker, not a sleeper thread for every evaluation.
+            // The store callback uses monotonic time so concurrent stores
+            // can have independent deadlines despite sharing this epoch.
+            let ticker = engine.clone();
+            std::thread::Builder::new().name("stasis-epoch".into()).spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(5));
+                ticker.increment_epoch();
+            }).expect("stasis epoch ticker");
+        }
+        engine
     })
 }
-fn guest_module() -> &'static Module {
+// Wasmtime's serialized modules are trusted executable artifacts. Publish
+// complete cache entries atomically so another process cannot mmap a
+// file while it is being truncated or written by this process.
+fn publish_compiled_cache(path:&std::path::Path, bytes:&[u8])->io::Result<()> {
+    use std::sync::atomic::{AtomicU64,Ordering};
+    static NEXT:AtomicU64=AtomicU64::new(0);
+    if let Some(dir)=path.parent(){std::fs::create_dir_all(dir)?;}
+    let tmp=path.with_extension(format!("{}.{}.tmp",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+    let mut opts=std::fs::OpenOptions::new();opts.write(true).create_new(true);
+    #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
+    let mut file=opts.open(&tmp)?;
+    let result=file.write_all(bytes);
+    drop(file);
+    let result=result.and_then(|_|std::fs::rename(&tmp,path));
+    if result.is_err(){let _=std::fs::remove_file(&tmp);}
+    result
+}
+
+fn guest_module(epoch: bool) -> &'static Module {
     static MODULE: OnceLock<Module> = OnceLock::new();
-    MODULE.get_or_init(|| {
+    static EPOCH_MODULE: OnceLock<Module> = OnceLock::new();
+    let slot = if epoch { &EPOCH_MODULE } else { &MODULE };
+    slot.get_or_init(|| {
         // Compiled-module disk cache: cranelift compilation of the guest
         // costs about a second per process, deserializing is milliseconds.
         // Cache key is the guest wasm hash; a stale or foreign cache file
         // fails deserialize and falls back to compilation.
-        let cache_path = std::env::var_os("STASIS_X5_CACHE_DIR")
+        let cache_path = if std::env::var_os("STASIS_X5_DISABLE_CACHE").as_deref()==Some(std::ffi::OsStr::new("1")){None}else{
+            std::env::var_os("STASIS_X5_CACHE_DIR")
             .map(std::path::PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache/stasis-x5")))
-            .map(|dir| dir.join(format!("guest-{}.cwasm", &sha256_hex(GUEST_WASM)[..16])));
+            .map(|dir| dir.join(format!("guest-{}{}.cwasm", &sha256_hex(GUEST_WASM)[..16], if epoch { "-epoch" } else { "" })))};
         if let Some(path) = &cache_path {
             if path.exists() {
-                if let Ok(module) = unsafe { Module::deserialize_file(wasm_engine(), path) } {
+                // SAFETY: the embedder must supply a private trusted cache
+                // directory, with only artifacts generated by Wasmtime.
+                // The filename/hash alone cannot authenticate native code.
+                if let Ok(module) = unsafe { Module::deserialize_file(wasm_engine(epoch), path) } {
                     return module;
                 }
             }
         }
-        let module = Module::new(wasm_engine(), GUEST_WASM).expect("guest module");
+        let module = Module::new(wasm_engine(epoch), GUEST_WASM).expect("guest module");
         if let Some(path) = &cache_path {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
             if let Ok(bytes) = module.serialize() {
-                let _ = std::fs::write(path, bytes);
+                let _ = publish_compiled_cache(path,&bytes);
             }
         }
         module
@@ -180,8 +235,20 @@ fn secure_random_entry() -> (String, HostFn) {
     }))
 }
 
-fn make_instance(host: HostTable, clock: Clock, memory_limit: usize) -> Result<Instance> {
-    let engine = wasm_engine();
+fn configure_epoch_store(store: &mut Store<HostState>) {
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(|ctx| {
+        if ctx.data().deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            Err(wasmtime::Trap::Interrupt.into())
+        } else {
+            Ok(wasmtime::UpdateDeadline::Continue(1))
+        }
+    });
+}
+
+fn make_instance(host: HostTable, clock: Clock, memory_limit: usize, policy: GuestExecutionPolicy) -> Result<Instance> {
+    let epoch = policy.instrumented();
+    let engine = wasm_engine(epoch);
     let mut linker = Linker::new(engine);
     linker
         .func_wrap("env", "stasis_now", |caller: Caller<'_, HostState>| -> wasmtime::Result<f64> {
@@ -271,9 +338,12 @@ fn make_instance(host: HostTable, clock: Clock, memory_limit: usize) -> Result<I
         Err(wasmtime::Error::msg(format!("guest requested process exit {code}")))
     }).map_err(wrap_err)?;
 
-    let mut store = Store::new(engine, HostState { host, clock, cache: None, limits: StoreLimitsBuilder::new().memory_size(memory_limit).build() });
+    let mut store = Store::new(engine, HostState { host, clock, cache: None, limits: StoreLimitsBuilder::new().memory_size(memory_limit).build(), deadline: None });
+    if epoch {
+        configure_epoch_store(&mut store);
+    }
     store.limiter(|state| &mut state.limits);
-    let module=guest_module();
+    let module=guest_module(epoch);
     if module.imports().any(|import| import.module()=="env" && import.name()=="memory") {
         let memory=Memory::new(&mut store,MemoryType::new((DEFAULT_MEMORY_BYTES/65536) as u32,Some((memory_limit/65536) as u32))).map_err(wrap_err)?;
         linker.define(&store,"env","memory",memory).map_err(wrap_err)?;
@@ -355,6 +425,7 @@ fn bootstrap_code() -> String {
     let main=GUEST_BOOTSTRAP
         .lines()
         .chain(include_str!("../../../assets/network.js").lines())
+        .chain(include_str!("../../../assets/fonts.js").lines())
         .chain(include_str!("../../../assets/crypto.js").lines())
         .chain(include_str!("../../../assets/timing.js").lines())
         .chain(include_str!("../../../assets/image.js").lines())
@@ -372,6 +443,7 @@ fn bootstrap_code() -> String {
         .collect::<Vec<_>>()
         .join("\n");
     let frame=GUEST_BOOTSTRAP.lines()
+        .chain(include_str!("../../../assets/fonts.js").lines())
         .chain(include_str!("../../../assets/crypto.js").lines())
         .chain(include_str!("../../../assets/timing.js").lines())
         .chain(include_str!("../../../assets/image.js").lines())
@@ -380,7 +452,12 @@ fn bootstrap_code() -> String {
         .chain(include_str!("../../../assets/input.js").lines())
         .filter(|line| !line.trim_start().starts_with("//"))
         .map(|line| line.trim_start()).collect::<Vec<_>>().join("\n");
-    format!("{main}\n;globalThis.__stasisInstallFrames({});", serde_json::to_string(&frame).expect("frame bootstrap JSON"))
+    let intl=include_str!("../../../assets/intl-data.js").lines()
+        .chain(include_str!("../../../assets/intl.js").lines())
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .map(|line| line.trim_start()).collect::<Vec<_>>().join("\n");
+    format!("{main}\n;globalThis.__stasisNativeInstallIntlSource({});delete globalThis.__stasisNativeInstallIntlSource;\n;globalThis.__stasisInstallFrames({});",
+        serde_json::to_string(&intl).expect("worker Intl bootstrap JSON"), serde_json::to_string(&frame).expect("frame bootstrap JSON"))
 }
 
 /// Raw guest memory contains compiled function and native table references.
@@ -461,6 +538,7 @@ pub struct Engine {
     host: HostTable,
     base: Option<Arc<BaseInfo>>,
     pool_record: Option<Box<PoolRecord>>,
+    execution_policy: GuestExecutionPolicy,
     pub last_freeze_stats: Option<FreezeStats>,
 }
 
@@ -479,14 +557,37 @@ impl Engine {
         self.eval_target(code,Some(id))
     }
     fn eval_target(&mut self,code:&str,frame:Option<u32>)->Result<Value>{
-        let result = self.eval_inner(code,frame);
-        if result.as_ref().err().is_some_and(|e| e.code == "guest-trap") {
-            // Wasm may have aborted before unwinding its C stack. Its
-            // globals are not restored by overwriting linear memory.
-            self.inst.take();
-            if let Some(record) = self.pool_record.take() {
-                record.pool.release();
+        self.execution_scope(|engine| engine.eval_inner(code, frame))
+    }
+
+    // Only outermost public execution arms a deadline; tick's internal
+    // evaluations and pressure drains share the same wall-clock budget.
+    // Native host calls cannot be preempted, but a late return is rejected.
+    fn execution_scope<T>(&mut self, action: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let armed = match (self.execution_policy, self.inst.as_mut()) {
+            (GuestExecutionPolicy::EpochDeadline(duration), Some(inst)) if inst.store.data().deadline.is_none() => {
+                let deadline = Instant::now() + duration;
+                inst.store.data_mut().deadline = Some(deadline);
+                inst.store.set_epoch_deadline(1);
+                Some(deadline)
             }
+            _ => None,
+        };
+        // Wasmtime can resume a trusted host callback panic. The abruptly
+        // unwound native guest frame must never be snapshotted or reused.
+        let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| action(self)))
+            .unwrap_or_else(|_| Err(StasisSnapshotError::new("guest-trap", "host callback panicked; instance discarded")));
+        if let Some(deadline) = armed {
+            if let Some(inst) = self.inst.as_mut() {
+                inst.store.data_mut().deadline = None;
+            }
+            if Instant::now() >= deadline {
+                result = Err(StasisSnapshotError::new("guest-deadline", "guest execution deadline exceeded; instance discarded"));
+            }
+        }
+        if result.as_ref().err().is_some_and(|e| e.code == "guest-trap" || e.code == "guest-deadline") {
+            self.inst.take();
+            if let Some(record) = self.pool_record.take() { record.pool.release(); }
         }
         result
     }
@@ -531,7 +632,7 @@ impl Engine {
 
     fn worker_pressure(&mut self) -> Result<i32> {
         let inst=self.inst.as_mut().ok_or_else(||StasisSnapshotError::new("guest-trap","guest trapped; restore an earlier checkpoint"))?;
-        inst.worker_pressure_fn.call(&mut inst.store,()).map_err(wrap_err)
+        inst.worker_pressure_fn.call(&mut inst.store,()).map_err(|e| StasisSnapshotError::new("guest-trap", format!("guest trapped; instance discarded: {e}")))
     }
 
     fn drain_worker_pressure(&mut self,budget:&mut u32,extra:&mut i64)->Result<()> {
@@ -545,6 +646,9 @@ impl Engine {
     }
 
     pub fn tick(&mut self) -> Result<Value> {
+        self.execution_scope(Self::tick_inner)
+    }
+    fn tick_inner(&mut self) -> Result<Value> {
         let mut budget=8;
         let mut extra=0;
         self.drain_worker_pressure(&mut budget,&mut extra)?;
@@ -735,10 +839,14 @@ pub fn create_engine_with_nested_wasm_memory(host: HostTable, clock: Clock, nest
     create_engine_with_limits(host,clock,GuestResourceLimits{nested_wasm_memory_bytes,..Default::default()})
 }
 pub fn create_engine_with_limits(host: HostTable, clock: Clock, limits: GuestResourceLimits) -> Result<Engine> {
+    create_engine_with_execution_policy(host, clock, limits, GuestExecutionPolicy::Cooperative)
+}
+pub fn create_engine_with_execution_policy(host: HostTable, clock: Clock, limits: GuestResourceLimits, policy: GuestExecutionPolicy) -> Result<Engine> {
     limits.validate()?;
-    let mut inst = make_instance(host.clone(), clock, limits.max_guest_memory_bytes)?;
+    policy.validate()?;
+    let mut inst = make_instance(host.clone(), clock, limits.max_guest_memory_bytes, policy)?;
     configure_nested_wasm_memory(&mut inst, limits.nested_wasm_memory_bytes)?;
-    let mut engine = Engine { inst: Some(inst), host, base: None, pool_record: None, last_freeze_stats: None };
+    let mut engine = Engine { inst: Some(inst), host, base: None, pool_record: None, execution_policy: policy, last_freeze_stats: None };
     engine.eval(&bootstrap_code())?;
     Ok(engine)
 }
@@ -810,7 +918,11 @@ pub fn restore_engine_with_nested_wasm_memory(chain_in: &[&[u8]], base: Option<&
     restore_engine_with_limits(chain_in,base,host,clock,GuestResourceLimits{nested_wasm_memory_bytes,..Default::default()})
 }
 pub fn restore_engine_with_limits(chain_in: &[&[u8]], base: Option<&[u8]>, host: HostTable, clock: Clock, limits: GuestResourceLimits) -> Result<Engine> {
+    restore_engine_with_execution_policy(chain_in, base, host, clock, limits, GuestExecutionPolicy::Cooperative)
+}
+pub fn restore_engine_with_execution_policy(chain_in: &[&[u8]], base: Option<&[u8]>, host: HostTable, clock: Clock, limits: GuestResourceLimits, policy: GuestExecutionPolicy) -> Result<Engine> {
     limits.validate()?;
+    policy.validate()?;
     let mut chain: Vec<&[u8]> = chain_in.to_vec();
     if let Some(base) = base {
         if chain.len() == 1 && decode_header(chain[0])?.kind == "pagediff" {
@@ -821,10 +933,10 @@ pub fn restore_engine_with_limits(chain_in: &[&[u8]], base: Option<&[u8]>, host:
     enforce_restore_limit(&chain,limits.max_guest_memory_bytes)?;
     let engine_base = if first.kind == "base" { Some(base_info_from_bytes(chain[0])?) } else { None };
     let memory = materialize_for_restore(&chain, engine_base.as_deref())?;
-    let mut inst = make_instance(host.clone(), clock,limits.max_guest_memory_bytes)?;
+    let mut inst = make_instance(host.clone(), clock,limits.max_guest_memory_bytes, policy)?;
     overwrite_memory(&mut inst, &memory)?;
     authorize_nested_wasm_restore(&mut inst, limits.nested_wasm_memory_bytes)?;
-    Ok(Engine { inst: Some(inst), host, base: engine_base, pool_record: None, last_freeze_stats: None })
+    Ok(Engine { inst: Some(inst), host, base: engine_base, pool_record: None, execution_policy: policy, last_freeze_stats: None })
 }
 
 // Materialize reusing the cached base image instead of re-decompressing
@@ -983,6 +1095,7 @@ pub struct Pool {
     base: Option<Vec<u8>>,
     bootstrap_base: Mutex<Option<Vec<u8>>>,
     limits: GuestResourceLimits,
+    execution_policy: GuestExecutionPolicy,
 }
 
 impl Pool {
@@ -995,7 +1108,11 @@ impl Pool {
         Self::new_with_limits(size,host,clock,base,GuestResourceLimits{nested_wasm_memory_bytes,..Default::default()})
     }
     pub fn new_with_limits(size: usize,host: HostTable,clock: Clock,base: Option<Vec<u8>>,limits: GuestResourceLimits) -> Result<Pool> {
+        Self::new_with_execution_policy(size, host, clock, base, limits, GuestExecutionPolicy::Cooperative)
+    }
+    pub fn new_with_execution_policy(size: usize, host: HostTable, clock: Clock, base: Option<Vec<u8>>, limits: GuestResourceLimits, policy: GuestExecutionPolicy) -> Result<Pool> {
         limits.validate()?;
+        policy.validate()?;
         Ok(Pool {
             inner: Arc::new(PoolInner {
                 size,
@@ -1008,6 +1125,7 @@ impl Pool {
             base,
             bootstrap_base: Mutex::new(None),
             limits,
+            execution_policy: policy,
         })
     }
 
@@ -1025,7 +1143,7 @@ impl Pool {
         for _ in idle_count..count.min(self.inner.size) {
             if !self.inner.reserve() { break; }
             let created = (|| -> Result<Instance> {
-                let mut inst=make_instance(self.host.clone(),self.clock.clone(),self.limits.max_guest_memory_bytes)?;
+                let mut inst=make_instance(self.host.clone(),self.clock.clone(),self.limits.max_guest_memory_bytes,self.execution_policy)?;
                 overwrite_memory(&mut inst,&info.memory)?;
                 authorize_nested_wasm_restore(&mut inst,self.limits.nested_wasm_memory_bytes)?;
                 Ok(inst)
@@ -1053,7 +1171,10 @@ impl Pool {
         }
         let mut slot = self.bootstrap_base.lock().unwrap();
         if slot.is_none() {
-            *slot = Some(create_base_image_with_limits(self.host.clone(), self.clock.clone(), self.limits)?);
+            let mut engine = create_engine_with_execution_policy(self.host.clone(), self.clock.clone(), self.limits, self.execution_policy)?;
+            let bytes = engine.snapshot_full_kind("base", None);
+            base_info_from_bytes(&bytes)?;
+            *slot = Some(bytes);
         }
         Ok(slot.clone().unwrap())
     }
@@ -1094,15 +1215,16 @@ impl Pool {
                     host: self.host.clone(),
                     base: if expose { Some(info) } else { None },
                     pool_record: Some(Box::new(PoolRecord { pool: self.inner.clone(), key, pristine_base_id: None })),
+                    execution_policy: self.execution_policy,
                     last_freeze_stats: None,
                 })
             }
             None => {
                 self.inner.stats.lock().unwrap().fallbacks += 1;
                 if expose {
-                    restore_engine_with_limits(&[&base_bytes], None, self.host.clone(), self.clock.clone(), self.limits)
+                    restore_engine_with_execution_policy(&[&base_bytes], None, self.host.clone(), self.clock.clone(), self.limits, self.execution_policy)
                 } else {
-                    create_engine_with_limits(self.host.clone(), self.clock.clone(), self.limits)
+                    create_engine_with_execution_policy(self.host.clone(), self.clock.clone(), self.limits, self.execution_policy)
                 }
             }
         }
@@ -1141,12 +1263,13 @@ impl Pool {
                     host: self.host.clone(),
                     base: engine_base,
                     pool_record: Some(Box::new(PoolRecord { pool: self.inner.clone(), key, pristine_base_id: None })),
+                    execution_policy: self.execution_policy,
                     last_freeze_stats: None,
                 })
             }
             None => {
                 self.inner.stats.lock().unwrap().fallbacks += 1;
-                restore_engine_with_limits(&chain, None, self.host.clone(), self.clock.clone(), self.limits)
+                restore_engine_with_execution_policy(&chain, None, self.host.clone(), self.clock.clone(), self.limits, self.execution_policy)
             }
         }
     }
@@ -1157,4 +1280,50 @@ impl Pool {
         stats.idle=self.inner.idle.lock().unwrap().values().map(|v|v.len()).sum();
         stats
     }
+}
+
+
+#[cfg(test)]
+mod epoch_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn epoch_traps_a_native_wasm_loop_without_cooperative_polling() {
+        // (module (func (export "spin") (loop (br 0))))
+        // No host imports, callbacks, QuickJS hooks or guest fuel.
+        let wasm = [0,97,115,109,1,0,0,0,
+            1,4,1,96,0,0, 3,2,1,0,
+            7,8,1,4,115,112,105,110,0,0,
+            10,9,1,7,0,3,64,12,0,11,11];
+        let engine = wasm_engine(true);
+        let module = Module::new(engine, wasm).unwrap();
+        let mut store = Store::new(engine, HostState {
+            host: vec![], clock: system_clock(), cache: None,
+            limits: StoreLimitsBuilder::new().build(), deadline: None,
+        });
+        configure_epoch_store(&mut store);
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+        let spin = instance.get_typed_func::<(), ()>(&mut store, "spin").unwrap();
+        let started = Instant::now();
+        store.data_mut().deadline = Some(started + Duration::from_millis(25));
+        store.set_epoch_deadline(1);
+        let trap = spin.call(&mut store, ()).unwrap_err();
+        assert_eq!(trap.downcast_ref::<wasmtime::Trap>(), Some(&wasmtime::Trap::Interrupt));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+}
+
+#[cfg(all(test,unix))]
+#[test]
+fn compiled_cache_atomic_publication_never_exposes_partial_artifacts(){
+    let dir=std::env::temp_dir().join(format!("stasis-compiled-cache-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();let path=dir.join("guest.cwasm");
+    let old=vec![0x11;1024*1024];let new=vec![0x77;1024*1024];
+    publish_compiled_cache(&path,&old).unwrap();
+    let p=path.clone();let old2=old.clone();let new2=new.clone();
+    let writer=std::thread::spawn(move ||{for _ in 0..20{publish_compiled_cache(&p,&new2).unwrap();publish_compiled_cache(&p,&old2).unwrap();}});
+    for _ in 0..100{let bytes=std::fs::read(&path).unwrap();assert!(bytes==old||bytes==new);}
+    writer.join().unwrap();
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(),1);
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -8,23 +8,27 @@ function url(value,fragments=false) {
   if(u.protocol!=='https:'||!u.hostname||u.username||u.password||(!fragments&&value.includes('#')))throw new TypeError('only approved HTTPS frame URLs without credentials or fragments');
   return u;
 }
-function resources(value) {
+function resources(value,max=LIMIT,worker=false) {
   if(value===undefined)return {};
   if(!value||typeof value!=='object'||Array.isArray(value))throw new TypeError('invalid frame resources');
   const entries=Object.entries(value);
-  if(entries.length>128)throw new RangeError('frame resource count exceeded');
+  if(entries.length>(worker?32:128))throw new RangeError('frame resource count exceeded');
   const result=Object.create(null);
+  let rawBytes=0;
   for(const [key,source] of entries){
     const normalized=url(key).href;
     if(typeof source!=='string'||Object.hasOwn(result,normalized))throw new TypeError('invalid or duplicate captured frame resource');
+    const sourceBytes=Buffer.byteLength(source);
+    if(worker&&sourceBytes>WORKER_ITEM)throw new RangeError('captured frame worker script exceeds 8 MiB');
+    rawBytes+=Buffer.byteLength(normalized)+sourceBytes;
+    if(rawBytes>max)throw new RangeError(worker?(max===WORKER_LIMIT?'captured frame worker resources exceed 16 MiB':'inline frame module capture exceeds 8 MiB'):'frame capture exceeds 512 KiB');
     result[normalized]=source;
   }
   return result;
 }
 function workerResources(value) {
-  const result=resources(value);
+  const result=resources(value,WORKER_LIMIT,true);
   if(Object.keys(result).length>32)throw new RangeError('captured frame worker resource count exceeded');
-  for(const source of Object.values(result))if(Buffer.byteLength(source)>WORKER_ITEM)throw new RangeError('captured frame worker script exceeds 8 MiB');
   if(Buffer.byteLength(JSON.stringify(result))>WORKER_LIMIT)throw new RangeError('captured frame worker resources exceed 16 MiB');
   return result;
 }
@@ -35,6 +39,7 @@ function responseResources(value,documentUrl) {
   const entries=Object.entries(value);
   if(entries.length>64)throw new RangeError('captured frame data response count exceeded');
   const result=Object.create(null);
+  let rawBytes=0;
   for(const [key,response] of entries){
     const address=url(key),canonical=address.href;
     if(Object.hasOwn(result,canonical)||!response||typeof response!=='object'||url(response.url).href!==canonical||response.status!==200||
@@ -42,7 +47,7 @@ function responseResources(value,documentUrl) {
       throw new TypeError('invalid or redirected captured frame data response');
     const bytes=Buffer.from(response.bodyBase64,'base64');
     if(bytes.length>DATA_ITEM||bytes.toString('base64')!==response.bodyBase64)throw new TypeError('captured frame data body invalid or exceeds 1 MiB');
-    let allowOrigin=null,headerBytes=0;
+    let allowOrigin=null,headerBytes=0,retainedHeaderBytes=0;
     const headers=[];
     for(const pair of response.headers){
       if(!Array.isArray(pair)||pair.length!==2||pair.some(v=>typeof v!=='string'||/[\x00-\x1f\x7f]/.test(v))||! /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(pair[0]))
@@ -57,10 +62,12 @@ function responseResources(value,documentUrl) {
       if((key==='vary'&&/(?:cookie|authorization)/i.test(content))||(key==='cache-control'&&/\bprivate\b/i.test(content)))
         throw new TypeError('captured frame data must be public and credential-independent');
       // Do not surface cookies or encoding metadata for decoded bytes.
-      if(!['set-cookie','set-cookie2','content-encoding','transfer-encoding','content-length'].includes(key))headers.push([key,content]);
+      if(!['set-cookie','set-cookie2','content-encoding','transfer-encoding','content-length'].includes(key)){headers.push([key,content]);retainedHeaderBytes+=Buffer.byteLength(key)+Buffer.byteLength(content);}
     }
     if(address.origin!==documentUrl.origin && allowOrigin!=='*' && allowOrigin!==documentUrl.origin)
       throw new TypeError('captured frame data CORS origin not authorized');
+    rawBytes+=2*Buffer.byteLength(canonical)+response.bodyBase64.length+retainedHeaderBytes;
+    if(rawBytes>DATA_LIMIT)throw new RangeError('captured frame data response capacity exceeded');
     result[canonical]={url:canonical,status:200,headers,allowOrigin,bodyBase64:response.bodyBase64};
   }
   if(Buffer.byteLength(JSON.stringify(result))>DATA_LIMIT)throw new RangeError('captured frame data response capacity exceeded');
@@ -89,6 +96,7 @@ export function frameResolverHostEntry(allowedDocumentUrls,resolver) {
       if(key==='x-frame-options'||key==='content-security-policy'||key==='content-disposition')throw new TypeError('frame embedding response policy unsupported');
     }
     if(mime!=='text/html')throw new TypeError('frame capture must be HTML');
+    if(Buffer.byteLength(value.html)>LIMIT)throw new RangeError('frame capture exceeds 512 KiB');
     const capture={url:u.href,origin:u.origin,html:value.html,allowScripts:value.allowScripts===true,resources:resources(value.resources),stylesheets:resources(value.stylesheets)};
     if(Buffer.byteLength(JSON.stringify(capture))>LIMIT)throw new RangeError('frame capture exceeds 512 KiB');
     // Optional, separate source bytes used only by frame-owned workers.
@@ -107,7 +115,7 @@ export function frameResolverHostEntry(allowedDocumentUrls,resolver) {
 export function inlineFrameCaptureHostEntry(parentDocumentUrl,capture) {
   const parent=url(parentDocumentUrl);
   if(!capture||typeof capture!=='object'||Array.isArray(capture))throw new TypeError('invalid inline frame capture');
-  const modules=workerResources(capture.resources),stylesheets=resources(capture.stylesheets);
+  const modules=resources(capture.resources,8*1024*1024,true),stylesheets=resources(capture.stylesheets);
   if(Buffer.byteLength(JSON.stringify(modules))>8*1024*1024)throw new RangeError('inline frame module capture exceeds 8 MiB');
   if(Buffer.byteLength(JSON.stringify(stylesheets))>LIMIT)throw new RangeError('inline frame stylesheet capture exceeds 512 KiB');
   const result={parentUrl:parent.href,allowScripts:capture.allowScripts===true,

@@ -75,9 +75,13 @@ Dedicated worker execution and real editor-model resumption are now available; c
 production application coverage must be widened beyond the passing task,
 tab and calculator flows before declaring full browser reliability.
 
-The execution poll budget is cooperative, not a hard wall-clock SLA:
-parsing, host callbacks, native layout, and some native operations need
-separate external limits. The next gate is successful real search and broader complex
+The execution poll budget is cooperative, not a hard wall-clock SLA.
+An optional [process-supervised Node session manager](host-sessions.md)
+now adds external operation deadlines and explicit active admission,
+including termination of noncooperative host callbacks. The direct Node and default Rust engines retain their cooperative guest execution limits.
+Rust also offers an opt-in Wasmtime epoch deadline for guest execution,
+with trap retirement and prior-checkpoint recovery; blocking native host callbacks
+require process supervision. Neither is an RSS ceiling or OS sandbox. The next gate is successful real search and broader complex
 application resumption (including editor/canvas), bounded external resources
 and a conventional-browser comparison. Keep Hollow's existing fallback for
 unproven sites.

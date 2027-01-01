@@ -1,4 +1,4 @@
-(function(){
+function StasisInstallCanvasRealm(){
 'use strict';
 // Bounded, snapshotable software Canvas 2D. Pixel data, paths, state and
 // callbacks are ordinary objects in the guest heap, not host GPU handles.
@@ -115,7 +115,7 @@ class CanvasGradient {
   }
 }
 class CanvasPattern {
-  constructor(surface,repeat){this._surface={width:surface.width,height:surface.height,data:surface._pixels().slice()};this._repeat=repeat;this._inverse=I.slice();}
+  constructor(surface,repeat){const [width,height]=surfaceDimensions(surface);this._surface={width,height,data:surface._pixels().slice()};this._repeat=repeat;this._inverse=I.slice();}
   setTransform(m){this._inverse=inverse(matrix(m));}
   _sample(x,y){
     if(!this._inverse)return [0,0,0,0];[x,y]=point(this._inverse,x,y);
@@ -311,7 +311,7 @@ class CanvasRenderingContext2D {
   constructor(canvas,options={}){this._canvas=canvas;this._alpha=options.alpha!==false;this._willReadFrequently=options.willReadFrequently===true;this._state=defaultState();this._stack=[];this._path=new PathData();}
   get canvas(){return this._canvas;}
   getContextAttributes(){return {alpha:this._alpha,desynchronized:false,willReadFrequently:this._willReadFrequently,colorSpace:'srgb'};}
-  reset(){this.canvas._data=pxArray(this.canvas.width,this.canvas.height,this._alpha);this._resetState();}
+  reset(){this.canvas._data=pxArray(this.canvas.width,this.canvas.height,this._alpha);this._resetState();publishCanvas(this.canvas);}
   _resetState(){this._state=defaultState();this._stack=[];this._path=new PathData();}
   save(){if(this._stack.length>=64)throw quota('Canvas state-stack limit exceeded');this._stack.push(cloneState(this._state));}
   restore(){if(this._stack.length)this._state=this._stack.pop();}
@@ -336,6 +336,7 @@ class CanvasRenderingContext2D {
       for(const [a,b] of spans){if(outside&&a>last)sweep(y,last,a,true);sweep(y,a,b);last=b;}
       if(outside&&last<w)sweep(y,last,w,true);
     }
+    publishCanvas(this.canvas);
   }
   fill(path,rule){if(typeof path==='string'){rule=path;path=null;}this._draw(this._pathParts(path),this._state.fillColor,rule==='evenodd'?'evenodd':'nonzero');}
   stroke(path){const s=this._state;this._draw(strokeParts(this._pathParts(path),s.transform,s),s.strokeColor);}
@@ -384,10 +385,11 @@ class CanvasRenderingContext2D {
       const start=((y+row)*w+x+left)*4;p.set(image.data.subarray((row*image.width+left)*4,(row*image.width+right)*4),start);
       if(!this._alpha)for(let i=start+3;i<start+(right-left)*4;i+=4)p[i]=255;
     }
+    publishCanvas(this.canvas);
   }
   drawImage(source,...args){
     if(!isSurface(source))throw new DOMException('Only canvas image sources are supported','NotSupportedError');
-    const sw0=source.width,sh0=source.height;if(!sw0||!sh0)return;
+    const [sw0,sh0]=surfaceDimensions(source);if(!sw0||!sh0)return;
     let sx=0,sy=0,sw=sw0,sh=sh0,dx,dy,dw=sw0,dh=sh0;
     if(args.length===2)[dx,dy]=args;else if(args.length===4)[dx,dy,dw,dh]=args;else if(args.length===8)[sx,sy,sw,sh,dx,dy,dw,dh]=args;else throw new TypeError('Invalid drawImage arguments');
     [sx,sy,sw,sh,dx,dy,dw,dh]=[sx,sy,sw,sh,dx,dy,dw,dh].map(Number);if(!finite(sx,sy,sw,sh,dx,dy,dw,dh)||!sw||!sh||!dw||!dh)return;
@@ -434,7 +436,31 @@ const glyphs={
  'y':'00001111110f010e','z':'00001f0204081f','{':'02040408040402','|':'04040404040404','}':'08040402040408','~':'0000000d160000',
 };
 const replacement='1f11151115111f';
+function capturedTextGeometry(run,x,y,state,maxWidth){
+  const scale=state.fontSize/run.units,full=run.glyphs.reduce((n,g)=>n+g.advance*scale,0),sx=maxWidth!==undefined&&maxWidth<full?scale*maxWidth/full:scale,width=full*sx/scale;
+  if(state.textAlign==='center')x-=width/2;else if(state.textAlign==='right'||state.textAlign==='end'&&state.direction!=='rtl'||state.textAlign==='start'&&state.direction==='rtl')x-=width;
+  if(state.textBaseline==='top'||state.textBaseline==='hanging')y+=run.asc*scale;
+  else if(state.textBaseline==='middle')y+=(run.asc+run.desc)*scale/2;
+  else if(state.textBaseline==='bottom'||state.textBaseline==='ideographic')y+=run.desc*scale;
+  const parts=[];
+  for(const g of run.glyphs){
+    for(const contour of g.contours){
+      if(!contour.length)continue;
+      const mid=(a,b)=>[(a[0]+b[0])/2,(a[1]+b[1])/2,true];
+      const f=contour[0],l=contour.at(-1),start=f[2]?f:l[2]?l:mid(l,f);
+      const seq=f[2]?contour.slice(1):l[2]?contour.slice(0,-1):contour.slice();
+      seq.push(start);let last=start;const verts=[point(state.transform,x+start[0]*sx,y-start[1]*scale)];
+      for(let i=0;i<seq.length;i++){
+        let p=seq[i];if(p[2]){verts.push(point(state.transform,x+p[0]*sx,y-p[1]*scale));last=p;continue;}
+        const next=seq[i+1]||start,end=next[2]?next:mid(p,next);
+        for(let j=1;j<=8;j++){const t=j/8,u=1-t;verts.push(point(state.transform,x+(u*u*last[0]+2*u*t*p[0]+t*t*end[0])*sx,y-(u*u*last[1]+2*u*t*p[1]+t*t*end[1])*scale));}
+        last=end;if(next[2])i++;
+      }parts.push({points:verts,closed:true});
+    }x+=g.advance*sx;
+  }return parts;
+}
 function textGeometry(text,x,y,state,maxWidth){
+  const captured=globalThis.__stasisFontGlyphRun?.(state.font,text);if(captured)return capturedTextGeometry(captured,x,y,state,maxWidth);
   const chars=Array.from(String(text));if(chars.length>1024)throw quota('Canvas text length limit exceeded');
   const sx0=state.fontSize/10,sy=state.fontSize/8,full=chars.length*sx0*6;
   const sx=maxWidth!==undefined&&maxWidth<full?sx0*maxWidth/full:sx0,width=chars.length*sx*6;
@@ -455,7 +481,7 @@ function textGeometry(text,x,y,state,maxWidth){
 class TextMetrics {
   constructor(width,size){this.width=width;this.actualBoundingBoxLeft=0;this.actualBoundingBoxRight=width;this.actualBoundingBoxAscent=size*7/8;this.actualBoundingBoxDescent=0;this.fontBoundingBoxAscent=size*7/8;this.fontBoundingBoxDescent=size/8;}
 }
-CanvasRenderingContext2D.prototype.measureText=function(text){const size=this._state.fontSize;return new TextMetrics(Array.from(String(text)).length*size*.6,size);};
+CanvasRenderingContext2D.prototype.measureText=function(text){const size=this._state.fontSize,run=globalThis.__stasisFontGlyphRun?.(this._state.font,text);if(run){const scale=size/run.units,m=new TextMetrics(run.glyphs.reduce((n,g)=>n+g.advance*scale,0),size);m.fontBoundingBoxAscent=run.asc*scale;m.fontBoundingBoxDescent=-run.desc*scale;let x=0,left=Infinity,right=-Infinity,top=-Infinity,bottom=Infinity;for(const g of run.glyphs){for(const c of g.contours)for(const p of c){left=Math.min(left,x+p[0]*scale);right=Math.max(right,x+p[0]*scale);top=Math.max(top,p[1]*scale);bottom=Math.min(bottom,p[1]*scale);}x+=g.advance*scale;}m.actualBoundingBoxLeft=left===Infinity?0:-left;m.actualBoundingBoxRight=right===-Infinity?0:right;m.actualBoundingBoxAscent=top===-Infinity?0:top;m.actualBoundingBoxDescent=bottom===Infinity?0:-bottom;return m;}return new TextMetrics(Array.from(String(text)).length*size*.6,size);};
 CanvasRenderingContext2D.prototype.fillText=function(text,x,y,maxWidth){if(!finite(x,y)||maxWidth!==undefined&&(!finite(maxWidth)||maxWidth<=0))return;const s=this._state;this._draw(textGeometry(text,Number(x),Number(y),s,maxWidth),s.fillColor)};
 CanvasRenderingContext2D.prototype.strokeText=function(text,x,y,maxWidth){if(!finite(x,y)||maxWidth!==undefined&&(!finite(maxWidth)||maxWidth<=0))return;const s=this._state;this._draw(strokeParts(textGeometry(text,Number(x),Number(y),s,maxWidth),s.transform,s),s.strokeColor)};
 
@@ -492,38 +518,95 @@ function base64(bytes){
     if(s.length>=8192){all.push(s);s='';}
   }if(s)all.push(s);return all.join('');
 }
-const SURFACE=Symbol('stasis canvas surface');
+const SURFACE=Symbol('stasis canvas surface'),offscreenStates=new WeakMap(),placeholders=new WeakMap(),htmlContexts=new WeakMap();
+// A linked surface publishes actual guest-owned RGBA through a private
+// transferred native MessagePort capability. Only one bitmap is in flight;
+// further mutations coalesce until the receiving placeholder acknowledges.
+const LINK_PIXELS=1536*1024;
+let channelCtor,portPost,portClose,portMessage,firstPort,secondPort,enqueue;
+const apply=Reflect.apply;
+function configureChannels(){
+  if(channelCtor)return;
+  channelCtor=globalThis.MessageChannel;const pp=globalThis.MessagePort.prototype,cp=channelCtor.prototype;
+  portPost=pp.postMessage;portClose=pp.close;portMessage=Object.getOwnPropertyDescriptor(pp,'onmessage').set;
+  firstPort=Object.getOwnPropertyDescriptor(cp,'port1').get;secondPort=Object.getOwnPropertyDescriptor(cp,'port2').get;
+  enqueue=globalThis.queueMicrotask;
+}
+function linkSize(w,h){checkSize(w,h);if(w*h>LINK_PIXELS)throw quota('Linked OffscreenCanvas exceeds presentation bitmap limit');}
+function offscreenState(canvas){const s=offscreenStates.get(canvas);if(!s)throw new TypeError('Illegal invocation');return s;}
+function activeOffscreen(canvas){const s=offscreenState(canvas);if(s.detached)throw new DOMException('OffscreenCanvas is detached','InvalidStateError');return s;}
+function surfaceDimensions(canvas){if(offscreenStates.has(canvas))activeOffscreen(canvas);const p=placeholders.get(canvas);if(p)return [p.w,p.h];return [canvas.width,canvas.height];}
+function connectPublisher(canvas,port){
+  const s=activeOffscreen(canvas);s.port=port;
+  if(port)apply(portMessage,port,[e=>{if(e.data!==s.sequence||!s.waiting)return;s.waiting=false;if(s.dirty)publishCanvas(canvas);}]);
+}
+function publishCanvas(canvas){
+  const s=offscreenStates.get(canvas);
+  if(!s||s.detached||!s.port||!canvas._context2d)return;
+  s.dirty=true;if(s.scheduled||s.waiting)return;
+  s.scheduled=true;
+  enqueue(()=>{
+    s.scheduled=false;if(s.detached||!s.dirty||s.waiting)return;
+    const bytes=canvas._pixels().slice(),sequence=s.sequence+1;
+    try{apply(portPost,s.port,[{sequence,w:s.w,h:s.h,bytes},[bytes.buffer]]);s.sequence=sequence;s.waiting=true;s.dirty=false;}
+    catch(error){apply(portClose,s.port,[]);s.port=null;s.dirty=false;throw error;}
+  });
+}
+function bindPlaceholder(canvas,offscreen){
+  if(typeof channelCtor!=='function')throw new DOMException('Canvas transfer channel unavailable','NotSupportedError');
+  linkSize(canvas.width,canvas.height);
+  const channel=new channelCtor(),port1=apply(firstPort,channel,[]),port2=apply(secondPort,channel,[]),ref=new WeakRef(canvas),meta={w:canvas.width,h:canvas.height,sequence:0,port:port1};
+  placeholders.set(canvas,meta);
+  apply(portMessage,port1,[e=>{
+    const node=ref.deref();if(!node){apply(portClose,port1,[]);return;}
+    const p=e.data;
+    if(!p||p.sequence!==meta.sequence+1||!(p.bytes instanceof Uint8ClampedArray))throw new DOMException('Invalid canvas presentation packet','DataCloneError');
+    linkSize(p.w,p.h);
+    if(p.bytes.length!==p.w*p.h*4)throw new DOMException('Invalid canvas presentation byte count','DataCloneError');
+    meta.w=p.w;meta.h=p.h;meta.sequence=p.sequence;node._data=p.bytes;
+    apply(portPost,port1,[meta.sequence]);
+  }]);
+  connectPublisher(offscreen,port2);
+}
 function isSurface(value){return !!value&&value[SURFACE]===true;}
 function surfacePixels(canvas){
-  const w=canvas.width,h=canvas.height;checkSize(w,h);
+  if(offscreenStates.has(canvas))activeOffscreen(canvas);
+  const [w,h]=surfaceDimensions(canvas);checkSize(w,h);
   if(!canvas._data||canvas._data.length!==w*h*4)canvas._data=pxArray(w,h,canvas._context2d?canvas._context2d._alpha:true);
   return canvas._data;
 }
 function surfaceContext(canvas,type,options={}){
+  const offscreen=offscreenStates.has(canvas)?activeOffscreen(canvas):null;
+  if(placeholders.has(canvas))throw new DOMException('Canvas is an OffscreenCanvas placeholder','InvalidStateError');
   if(String(type)!=='2d')return null;
+  if(offscreen?.context)return offscreen.context;
+  if(htmlContexts.has(canvas))return htmlContexts.get(canvas);
   if(canvas._context2d)return canvas._context2d;
   checkSize(canvas.width,canvas.height);if(options==null)options={};
   if(options.colorSpace&&options.colorSpace!=='srgb')throw new DOMException('Only sRGB Canvas is supported','NotSupportedError');
-  const ctx=canvas instanceof OffscreenCanvas?new OffscreenCanvasRenderingContext2D(canvas,options):new CanvasRenderingContext2D(canvas,options);canvas._data=pxArray(canvas.width,canvas.height,ctx._alpha);canvas._context2d=ctx;return ctx;
+  const ctx=canvas instanceof OffscreenCanvas?new OffscreenCanvasRenderingContext2D(canvas,options):new CanvasRenderingContext2D(canvas,options);canvas._data=pxArray(canvas.width,canvas.height,ctx._alpha);canvas._context2d=ctx;if(offscreen)offscreen.context=ctx;else htmlContexts.set(canvas,ctx);publishCanvas(canvas);return ctx;
 }
 function resize(canvas){
   if(canvas._context2d){canvas._data=pxArray(canvas.width,canvas.height,canvas._context2d._alpha);canvas._context2d._resetState();}
   else canvas._data=null;
+  publishCanvas(canvas);
 }
 function pngBlob(canvas){
   if(typeof globalThis.Blob!=='function')throw new DOMException('Blob support unavailable','NotSupportedError');
-  if(!canvas.width||!canvas.height)throw new DOMException('Empty canvas','IndexSizeError');
-  return new Blob([encodePNG(canvas.width,canvas.height,canvas._pixels())],{type:'image/png'});
+  const [w,h]=surfaceDimensions(canvas);if(!w||!h)throw new DOMException('Empty canvas','IndexSizeError');
+  return new Blob([encodePNG(w,h,canvas._pixels())],{type:'image/png'});
 }
 class OffscreenCanvasRenderingContext2D extends CanvasRenderingContext2D {}
-class OffscreenCanvas {
-  constructor(width,height){width=Math.trunc(Number(width));height=Math.trunc(Number(height));checkSize(width,height);this._w=width;this._h=height;this._data=null;this._context2d=null;}
+class OffscreenCanvas extends EventTarget {
+  constructor(width,height){super();width=Math.trunc(Number(width));height=Math.trunc(Number(height));checkSize(width,height);offscreenStates.set(this,{w:width,h:height,detached:false,port:null,sequence:0,dirty:false,waiting:false,scheduled:false,context:null});this._data=null;this._context2d=null;}
   get [SURFACE](){return true;}
-  get width(){return this._w;}set width(v){const w=Math.trunc(Number(v));checkSize(w,this._h);this._w=w;resize(this);}
-  get height(){return this._h;}set height(v){const h=Math.trunc(Number(v));checkSize(this._w,h);this._h=h;resize(this);}
-  _pixels(){return surfacePixels(this);}
-  getContext(type,options){return surfaceContext(this,type,options);}
-  async convertToBlob(){return pngBlob(this);}
+  get width(){const s=offscreenState(this);return s.detached?0:s.w;}
+  set width(v){const s=activeOffscreen(this),w=Math.trunc(Number(v));(s.port?linkSize:checkSize)(w,s.h);s.w=w;resize(this);}
+  get height(){const s=offscreenState(this);return s.detached?0:s.h;}
+  set height(v){const s=activeOffscreen(this),h=Math.trunc(Number(v));(s.port?linkSize:checkSize)(s.w,h);s.h=h;resize(this);}
+  _pixels(){activeOffscreen(this);return surfacePixels(this);}
+  getContext(type,options){activeOffscreen(this);return surfaceContext(this,type,options);}
+  async convertToBlob(){activeOffscreen(this);return pngBlob(this);}
 }
 globalThis.OffscreenCanvas=OffscreenCanvas;
 globalThis.OffscreenCanvasRenderingContext2D=OffscreenCanvasRenderingContext2D;
@@ -537,16 +620,20 @@ if(typeof StasisHTMLElement!=='undefined'){
     set height(v){const h=Math.trunc(Number(v));checkSize(this.width,h);this.setAttribute('height',String(h));}
     setAttribute(name,value){const key=String(name).toLowerCase(),changed=key==='width'||key==='height';
       if(changed&&this._context2d)checkSize(key==='width'?dimension(value,300):this.width,key==='height'?dimension(value,150):this.height);
-      super.setAttribute(name,value);if(changed)resize(this);
+      super.setAttribute(name,value);if(changed&&!placeholders.has(this))resize(this);
     }
     removeAttribute(name){const key=String(name).toLowerCase(),changed=(key==='width'||key==='height')&&this.hasAttribute(key);
       if(changed&&this._context2d)checkSize(key==='width'?300:this.width,key==='height'?150:this.height);
-      super.removeAttribute(name);if(changed)resize(this);
+      super.removeAttribute(name);if(changed&&!placeholders.has(this))resize(this);
     }
     _pixels(){return surfacePixels(this);}
     getContext(type,options){return surfaceContext(this,type,options);}
-    toDataURL(){if(!this.width||!this.height)return 'data:,';return 'data:image/png;base64,'+base64(encodePNG(this.width,this.height,this._pixels()));}
-    toBlob(callback){if(typeof callback!=='function')throw new TypeError('Expected canvas blob callback');const blob=!this.width||!this.height?null:pngBlob(this);setTimeout(()=>callback(blob),0);}
+    transferControlToOffscreen(){
+      if(this._context2d||htmlContexts.has(this)||placeholders.has(this))throw new DOMException('Canvas already has a context or transferred control','InvalidStateError');
+      const offscreen=new OffscreenCanvas(this.width,this.height);bindPlaceholder(this,offscreen);return offscreen;
+    }
+    toDataURL(){const [w,h]=surfaceDimensions(this);if(!w||!h)return 'data:,';return 'data:image/png;base64,'+base64(encodePNG(w,h,this._pixels()));}
+    toBlob(callback){if(typeof callback!=='function')throw new TypeError('Expected canvas blob callback');const [w,h]=surfaceDimensions(this),blob=!w||!h?null:pngBlob(this);setTimeout(()=>callback(blob),0);}
   }
   __stasisElementClasses.CANVAS=HTMLCanvasElement;globalThis.HTMLCanvasElement=HTMLCanvasElement;
 }
@@ -557,4 +644,17 @@ globalThis.ImageData=ImageData;
 globalThis.Path2D=Path2D;
 globalThis.TextMetrics=TextMetrics;
 globalThis.DOMMatrix=DOMMatrix;
-})();
+// Transfer hooks are closed over by the realm's structured-clone codec,
+// not exposed to application code as a way to get at the private port.
+return {
+  configureChannels,
+  is:value=>offscreenStates.has(value),
+  prepare(value){const s=activeOffscreen(value);if(s.context||value._context2d)throw new DOMException('OffscreenCanvas already has a context','InvalidStateError');return {width:s.w,height:s.h,port:s.port};},
+  detach(value){const s=activeOffscreen(value);s.detached=true;s.port=null;value._data=null;},
+  adopt(width,height,port){if(port)linkSize(width,height);const c=new OffscreenCanvas(width,height);if(port)connectPublisher(c,port);return c;}
+};
+}
+Object.defineProperty(globalThis,'__stasisTakeCanvasTransferHooks',{configurable:true,value:(()=>{
+ const hooks=StasisInstallCanvasRealm();
+ return ()=>{delete globalThis.__stasisTakeCanvasTransferHooks;return hooks;};
+})()});

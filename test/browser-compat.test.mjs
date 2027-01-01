@@ -336,3 +336,31 @@ test('fragment navigation queues genuine hashchange across restore without host 
     }finally{r.dispose()}
   }finally{e.dispose()}
 });
+
+test('ParentNode.replaceChildren moves real nodes, preserves listeners and emits combined records across restore',async()=>{
+  const e=await createEngine({pool:false});
+  e.loadNativeDocument('<div id=target><button>A</button><span>B</span></div><div id=source><em>C</em></div>');
+  try{
+    assert.deepEqual(e.eval(`(()=>{
+      globalThis.target=document.querySelector('#target');globalThis.button=target.firstChild;globalThis.em=document.querySelector('#source').firstChild;globalThis.count=0;
+      button.onclick=()=>count++;
+      globalThis.fragment=document.createDocumentFragment();
+      fragment.append(document.createTextNode('D'),document.createElement('i'));
+      globalThis.records=[];new MutationObserver(ms=>records.push(...ms.map(m=>({removed:m.removedNodes.map(n=>n.nodeName),added:m.addedNodes.map(n=>n.nodeName)})))).observe(target,{childList:true});
+      target.replaceChildren(button,em,fragment,'E',button);button.click();
+      return [target.textContent,fragment.childNodes.length,document.querySelector('#source').childNodes.length,target.lastChild===button,em.ownerDocument===document,count]
+    })()`),['CDEA',0,0,true,true,1]);
+    assert.deepEqual(e.eval('records'),[{removed:['BUTTON','SPAN'],added:['EM','#text','I','#text','BUTTON']}]);
+    assert.throws(()=>e.eval('target.replaceChildren(document.body)'),/HierarchyRequestError/);
+    assert.equal(e.eval('target.textContent'),'CDEA');
+    assert.throws(()=>e.eval("document.replaceChildren(document.createElement('html'),document.createElement('html'))"),/HierarchyRequestError/);
+    assert.equal(e.eval('target.isConnected'),true);
+    const snapshot=e.snapshotFull();e.dispose();
+    const r=await restoreEngine(snapshot,{pool:false});
+    try{
+      assert.deepEqual(r.eval("[target.lastChild===button,target.firstChild===em,target.textContent,count]"),[true,true,'CDEA',1]);
+      r.eval("target.replaceChildren(button,'F');button.click()");
+      assert.deepEqual(r.eval("[target.firstChild===button,target.textContent,count,records.at(-1)]"),[true,'AF',2,{removed:['EM','#text','I','#text','BUTTON'],added:['BUTTON','#text']}]);
+    }finally{r.dispose()}
+  }finally{e.dispose()}
+});

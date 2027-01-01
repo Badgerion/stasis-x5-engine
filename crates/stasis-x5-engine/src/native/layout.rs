@@ -2364,8 +2364,24 @@ impl<'a> Ctx<'a> {
                     if row {
                         self.measure_max_content(*item)
                     } else {
-                        // Content height at natural width.
-                        let (_, h) = self.layout_box(*item, 0.0, 0.0, cw, ch, Opts { shrink_to_fit: true, ..Default::default() });
+                        // Column main-axis auto flex basis is measured at
+                        // the available cross size. An auto-width stretched
+                        // item must use the same cross width as final layout;
+                        // shrink-wrapping a grid or wrapped toolbar here can
+                        // inflate its height and consume a sibling's space.
+                        let align = self.effective_align(*item, &align_items);
+                        let stretch = align == "stretch"
+                            && self.length(self.style(*item, "width"), Some(cw), fs).is_none();
+                        let (margin, _, _) = self.margins(*item, cw);
+                        let (_, h) = self.layout_box(*item, 0.0, 0.0, cw, ch, Opts {
+                            forced_content_w: if stretch {
+                                Some((cw - margin.horizontal() - pad.horizontal() - border.horizontal()).max(0.0))
+                            } else {
+                                None
+                            },
+                            shrink_to_fit: !stretch,
+                            ..Default::default()
+                        });
                         h
                     }
                 }
@@ -4043,6 +4059,28 @@ mod tests {
         );
         assert_eq!(by_id(&doc, &tree, "b").x, 110.0);
         assert_eq!(by_id(&doc, &tree, "c").y, 40.0);
+    }
+
+    #[test]
+    fn column_flex_auto_basis_measures_at_stretched_width() {
+        // A full-width responsive toolbar with three grid tracks must
+        // measure its auto main-axis size at its final stretched width,
+        // not at a shrink-wrapped max-content approximation.
+        let (doc, tree) = layout(
+            "<style>body{margin:0} #page{display:flex;flex-direction:column;width:600px;height:400px} \
+             #toolbar{display:grid;grid-template-columns:1fr 1fr 1fr;line-height:20px;font-size:16px;flex-shrink:0} \
+             #editor{flex:1;min-height:0} #center{align-self:center;height:20px}</style>\
+             <div id=page><div id=toolbar><div>first toolbar item</div><div>second toolbar item</div>\
+             <div>third toolbar item</div></div><div id=editor></div><div id=center>center</div></div>",
+        );
+        let toolbar = by_id(&doc, &tree, "toolbar");
+        let editor = by_id(&doc, &tree, "editor");
+        let center = by_id(&doc, &tree, "center");
+        assert_eq!(toolbar.width, 600.0);
+        assert_eq!(toolbar.height, 20.0, "toolbar should not be pre-measured at shrink-to-fit width");
+        assert_eq!((editor.y, editor.width, editor.height), (20.0, 600.0, 360.0));
+        assert_eq!(center.y, 380.0);
+        assert!(center.width < 100.0 && center.x > 250.0, "non-stretch item retains intrinsic cross size");
     }
 
     #[test]

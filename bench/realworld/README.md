@@ -148,3 +148,97 @@ and optional router transition, and actual Dillinger local document
 creation/title/save controls. They do not report a Sandpack iframe
 gallery, Monaco editor, or markdown preview pass. See
 [the Next hydration evidence](../../docs/next-hydration.md).
+
+### Optional cooperative-clock deployed Svelte compiler probe
+
+The normal wall-clock harness remains the default. For expensive real
+site layout/worker checkpoints, the Node host can advance a deterministic
+clock at each explicit task turn via the engine's existing host-clock
+option. This prevents unrelated host CPU latency from advancing every
+guest timer, without modifying any application source or replacing a
+guest/browser API. Clock epoch and step are recorded with each snapshot;
+restoring with a missing or different clock configuration is rejected.
+
+The optional early startup checkpoint verifies that the original
+CodeMirror editor contains the original `$state('world')` model, then
+captures as soon as this actual editor is mounted, rather than processing
+an arbitrary 31 turns before the stricter compiler gate. It is
+**not** a compiler/preview success. The original deployed compiler
+must still create the real Hello world preview, accept an actual
+button click, preserve it across a cold boundary, accept a further
+click, process an original editor interaction, recompile and run the
+new Hello restored component, and accept a click there.
+
+```sh
+python3 bench/realworld/prepare.py svelte
+export STASIS_REALWORLD_COOPERATIVE_CLOCK_MS=30
+export STASIS_REALWORLD_REUSE_CACHE=1
+STASIS_SVELTE_COMPILE=1 STASIS_SVELTE_EARLY_CHECKPOINT=1 node bench/realworld/probe.mjs svelte freeze
+node bench/realworld/svelte-compiled.mjs freeze
+node bench/realworld/svelte-compiled.mjs restore
+```
+
+Public source and network captures may be reused locally; create fresh
+snapshots of the current guest and bootstrap. For a strict compiler pass,
+require the independent `DEPLOYED_COMPILED_PREVIEW_PASS` result, inspect
+checkpoint errors and report them if present. The experiment is a
+deterministic scheduling/functional test, not a wall-clock performance
+benchmark. The existing wall-clock path still covers actual wall-clock
+scheduling separately.
+
+**Exact PR21 regression result (2027-01-01):** The guest/runtime
+at `9047cd79e51d647e8c8bd0427e4800743c551301` passed
+`DEPLOYED_COMPILED_PREVIEW_PASS` using the optional 30 ms cooperative
+clock, original public Svelte 5.64.0 package and Wasm parser captures,
+and same-source native layout helper. No prior snapshot was reused.
+The bootstrap checkpoint required one explicit turn; all six original
+startup scripts completed without step errors or rejected promises.
+The original actual isolated Result frame rendered Hello world!,
+input world, clicks:0 at compiler turn 45. The original button click
+changed clicks to 1, and we froze a 34,755,078-byte snapshot. A separate
+OS process restored exact frame state and the original button object in
+1,917 ms, clicked to 2, edited the actual CodeMirror source from world
+to restored, and rebundled the original compiler. Turn 43 of the
+recompilation produced Hello restored!, input restored, clicks:0; the
+new real compiled button then changed clicks to 1. No synthetic preview
+was injected. Each compiler phase encountered one recovered guest
+microtask checkpoint-limit error; this is a completed functional gate,
+not a zero-error or wall-clock performance certification.
+
+**Exact PR23 regression result (2027-01-01):** The public PR23 runtime
+at `4d83669f59650fc379086a02fc2af393e72608fe`
+(tree `cec0711f028e737b7438d2d5c9dadc3aa35cc526`) passed the same
+`DEPLOYED_COMPILED_PREVIEW_PASS` gate after the native typed Wasm
+adapter and Promise-job pressure changes. No runtime source, binary,
+or prior snapshot was reused or modified: only the optional
+cooperative-clock harness and original public source/response captures
+were reused. This run used the **packaged portable native layout Wasm**
+(no external native helper), and the 30 ms cooperative host clock.
+Packaged guest SHA-256:
+`375f56830839ea1d3be1876c0a654528e3a4181cac2a8dac72b8388c2ea4106d`;
+packaged layout SHA-256:
+`da196f8c603633f5e0b7253413604994a8e205233182c5ba96b1c7c24361b9fd`.
+
+The actual CodeMirror editor mounted in one bootstrap turn (PID 6),
+six original startup scripts succeeded, and no bootstrap step errors
+or dropped/unhandled rejections were recorded. Bootstrap snapshot:
+6,021,098 bytes. The deployed original Svelte 5.64.0 package and
+549,039-byte worker Wasm parser response were processed; the real
+isolated Result frame rendered Hello world!, input world, clicks:0
+at compiler turn 45. Clicking the real compiled button changed clicks
+to 1. A new 34,751,823-byte full snapshot (PID 15) had SHA-256
+`5e81fd00d49b9580d346fe44e6e2e8da70f639937916c800ca101ab0cfa05906`.
+
+A separate OS process (PID 23) restored the exact frame state and
+original button reference in 2,963 ms, immediately clicked to 2,
+and performed the real CodeMirror beforeinput/input edit world→restored.
+The original deployed compiler rebundled the changed source; turn 43
+produced Hello restored!, input restored, clicks:0. Clicking the new
+real compiled button changed clicks to 1. No fabricated preview or
+application logic was used. The original public package, version
+resolution, and Wasm parser response bodies were served by the
+existing cache-aware GET-only harness. Each compiler phase again
+encountered one recovered bounded guest microtask checkpoint-limit
+error. The strict actual preview workflow completed with exit code 0;
+this is a functional exact-runtime regression, not a zero-error,
+wall-clock performance, or whole-browser parity certification.

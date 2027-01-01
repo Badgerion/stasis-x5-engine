@@ -122,3 +122,28 @@ test('Window identity and typed ResizeObserver records preserve native dimension
   assert.deepEqual(r.eval(read),[[true,true,100,true,100,100,true],[true,true,160,true,160,160,true]]);
   r.dispose();
 });
+
+test('one automatic layout-observer batch per host checkpoint; later promise writes stay pending across cold restore',async()=>{
+ let now=1000,calls=0;
+ const provider=(...args)=>{calls++;return nativeLayout(...args)};
+ const e=await createEngine({pool:false,clock:()=>now,layoutProvider:provider});
+ let r;
+ try{
+  e.loadNativeDocument('<div id=a style="width:100px;height:20px"></div>');
+  e.eval(`globalThis.a=document.querySelector('#a');globalThis.widths=[];globalThis.mutations=[];globalThis.reads=[];
+    new ResizeObserver(entries=>widths.push(entries[0].contentRect.width)).observe(a);
+    new MutationObserver(entries=>mutations.push(...entries.map(x=>x.oldValue))).observe(a,{attributes:true,attributeOldValue:true});`);
+  assert.deepEqual(e.eval('widths'),[100]);const before=calls;
+  e.eval(`a.style.width='120px';
+    queueMicrotask(()=>{a.style.width='140px';queueMicrotask(()=>{a.style.width='160px';reads.push(a.offsetWidth);});});`);
+  assert.deepEqual(e.eval('[widths,reads,mutations.length]'),[[100,120],[160],3]);
+  assert.equal(calls,before+2,'initial observer batch and explicit geometry read only');
+  const snap=e.snapshotFull();e.dispose();
+  r=await restoreEngine(snap,{pool:false,clock:()=>now,layoutProvider:provider});
+  assert.deepEqual(r.eval('[widths,reads,mutations.length,a.offsetWidth,a===document.querySelector("#a")]'),[[100,120],[160],3,160,true]);
+  now+=20;r.tick();
+  assert.deepEqual(r.eval('[widths,reads,mutations.length]'),[[100,120,160],[160],3]);
+  r.eval("a.style.width='180px'");
+  assert.deepEqual(r.eval('[widths,a.offsetWidth]'),[[100,120,160,180],180]);
+ }finally{if(r)r.dispose();e.dispose()}
+});
