@@ -136,22 +136,67 @@ function computeBinary(op,a,b,at,bt){
  if(typeof a==='number'&&typeof b==='number')return fn(a,b);
  const n=typeof a==='number'?b.length:a.length,out=[];for(let i=0;i<n;i++)out.push(fn(typeof a==='number'?a:a[i],typeof b==='number'?b:b[i]));return out;
 }
-function evaluate(n,env,consume,sample){
- consume();switch(n.k){
-  case 'literal':return n.v;
-  case 'variable':return env[n.name];
-  case 'unary':{const a=evaluate(n.a,env,consume,sample);return n.op==='+'?a:typeof a==='number'?-a:a.map(x=>-x);}
-  case 'binary':return computeBinary(n.op,evaluate(n.a,env,consume,sample),evaluate(n.b,env,consume,sample),n.a.t,n.b.t);
-  case 'swizzle':{const a=evaluate(n.a,env,consume,sample);return n.ix.length===1?a[n.ix[0]]:n.ix.map(i=>a[i]);}
-  case 'construct':{let a=n.args.map(x=>evaluate(x,env,consume,sample));if(n.t==='float')return a[0];if(a.length===1&&typeof a[0]==='number'){const x=a[0];return n.t==='mat3'?[x,0,0,0,x,0,0,0,x]:Array(widths[n.t]).fill(x);}return a.flat();}
-  case 'math':{const a=evaluate(n.a,env,consume,sample),fn=n.op==='sin'?Math.sin:n.op==='cos'?Math.cos:Math.floor;return typeof a==='number'?fn(a):a.map(fn);}
-  case 'call':{const local=Object.create(null);n.fn.params.forEach((p,i)=>local[p.name]=numeric(p.t,evaluate(n.args[i],env,consume,sample)));return evaluate(n.fn.a,local,consume,sample);}
-  case 'index':return evaluate(n.a,env,consume,sample)[n.index];
-  case 'sample':return sample(evaluate(n.args[0],env,consume,sample),evaluate(n.args[1],env,consume,sample));
+// Build only closures over validated typed AST nodes. No eval/codegen from
+// shader input. Each expression carries a conservative executed-node cost;
+// charge once per evaluated expression/branch rather than once per AST node.
+function buildExecutor(compiled){
+ const helpers=new Map();
+ const union=xs=>{const out=new Set();for(const x of xs)for(const d of x.deps)out.add(d);return out;};
+ const build=n=>{
+  let fn,cost=1,deps=new Set(),pure=true;
+  if(n.k==='literal')fn=()=>n.v;
+  else if(n.k==='variable'){const name=n.name;deps.add(name);fn=env=>env[name];}
+  else if(n.k==='unary'){const a=build(n.a);cost+=a.cost;deps=a.deps;pure=a.pure;fn=n.op==='+'?a.fn:(env,sample)=>{const v=a.fn(env,sample);return typeof v==='number'?-v:v.map(x=>-x);};}
+  else if(n.k==='binary'){const a=build(n.a),b=build(n.b),op=n.op,at=n.a.t,bt=n.b.t;cost+=a.cost+b.cost;deps=union([a,b]);pure=a.pure&&b.pure;
+   if(at==='float'&&bt==='float'){const operation=op==='+'?(x,y)=>x+y:op==='-'?(x,y)=>x-y:op==='*'?(x,y)=>x*y:op==='/'?(x,y)=>x/y:op==='=='?(x,y)=>x===y:op==='!='?(x,y)=>x!==y:op==='<'?(x,y)=>x<y:op==='<='?(x,y)=>x<=y:op==='>'?(x,y)=>x>y:(x,y)=>x>=y;fn=(env,sample)=>operation(a.fn(env,sample),b.fn(env,sample));}
+   else fn=(env,sample)=>computeBinary(op,a.fn(env,sample),b.fn(env,sample),at,bt);
+  }
+  else if(n.k==='swizzle'){const a=build(n.a),ix=n.ix;cost+=a.cost;deps=a.deps;pure=a.pure;fn=ix.length===1?(env,sample)=>a.fn(env,sample)[ix[0]]:(env,sample)=>{const v=a.fn(env,sample);return ix.map(i=>v[i]);};}
+  else if(n.k==='construct'){const args=n.args.map(build),t=n.t;cost+=args.reduce((x,a)=>x+a.cost,0);deps=union(args);pure=args.every(a=>a.pure);if(t==='float')fn=args[0].fn;
+   else if(args.length===1&&n.args[0].t==='float'){const a=args[0];fn=(env,sample)=>{const x=a.fn(env,sample);return t==='mat3'?[x,0,0,0,x,0,0,0,x]:Array(widths[t]).fill(x);};}
+   else fn=(env,sample)=>{const out=[];for(const a of args){const v=a.fn(env,sample);if(typeof v==='number')out.push(v);else for(let i=0;i<v.length;i++)out.push(v[i]);}return out;};
+  }
+  else if(n.k==='math'){const a=build(n.a),op=n.op==='sin'?Math.sin:n.op==='cos'?Math.cos:Math.floor;cost+=a.cost;deps=a.deps;pure=a.pure;fn=(env,sample)=>{const v=a.fn(env,sample);return typeof v==='number'?op(v):v.map(op);};}
+  else if(n.k==='call'){const args=n.args.map(build);let helper=helpers.get(n.fn);if(!helper){helper=build(n.fn.a);helpers.set(n.fn,helper);}cost+=helper.cost+args.reduce((x,a)=>x+a.cost,0);deps=union(args);pure=helper.pure&&args.every(a=>a.pure);const params=n.fn.params;fn=(env,sample)=>{const local=Object.create(null);for(let i=0;i<params.length;i++)local[params[i].name]=checkedValue(params[i].t,args[i].fn(env,sample));return helper.fn(local,sample);};}
+  else if(n.k==='index'){const a=build(n.a),index=n.index;cost+=a.cost;deps=a.deps;pure=a.pure;fn=(env,sample)=>a.fn(env,sample)[index];}
+  else if(n.k==='sample'){const a=build(n.args[0]),b=build(n.args[1]);cost+=a.cost+b.cost;deps=union([a,b]);pure=false;fn=(env,sample)=>sample(a.fn(env,sample),b.fn(env,sample));}
+  else fail('AST operation');
+  if(cost>MAX_WORK)quota('shader expanded expression budget');return {fn,cost,deps,pure};
+ };
+ // Recognize a monotonic else-if comparison chain over one immutable
+ // scalar input/uniform. Choosing the same first true predicate by binary
+ // search is exact (including NaN: all ordered comparisons are false), not
+ // a guess from interpolated values. Charge original logical comparisons.
+ function orderedChain(s){
+  const thresholds=[],bodies=[],costs=[];let cursor=s,name=null,op=null,otherwise=[];
+  while(cursor?.condition){const c=cursor.condition;if(c.k!=='binary'||!['<','<='].includes(c.op)||c.a.k!=='variable'||c.a.t!=='float'||c.b.k!=='literal')return null;
+   if(name===null){name=c.a.name;op=c.op;if(!has(compiled.inputs,name)&&!has(compiled.uniforms,name))return null;}
+   if(c.a.name!==name||c.op!==op||thresholds.length&&c.b.v<=thresholds.at(-1))return null;
+   thresholds.push(c.b.v);bodies.push(cursor.body);costs.push(build(c).cost);
+   if(cursor.otherwise.length===1&&cursor.otherwise[0].condition)cursor=cursor.otherwise[0];else{otherwise=cursor.otherwise;break;}
+  }
+  if(thresholds.length<3)return null;
+  const blocks=[...bodies.map(buildBlock),buildBlock(otherwise)],prefix=[0];for(const c of costs)prefix.push(prefix.at(-1)+c);
+  const select=value=>{let lo=0,hi=thresholds.length;while(lo<hi){const mid=(lo+hi)>>1,yes=op==='<'?value<thresholds[mid]:value<=thresholds[mid];if(yes)hi=mid;else lo=mid+1;}return lo;};
+  const choose=(env,charge)=>{const i=select(env[name]);charge(prefix[Math.min(i+1,thresholds.length)]);return blocks[i];};
+  return {switchName:name,choose,run:(env,charge,sample)=>runBlock(choose(env,charge),env,charge,sample)};
  }
- fail('AST operation');
+ function buildBlock(stmts){return stmts.map(s=>{
+  if(s.declare)return {run:env=>{env[s.declare]=undefined;}};
+  if(s.condition){const ordered=orderedChain(s);if(ordered)return ordered;const c=build(s.condition),yes=buildBlock(s.body),no=buildBlock(s.otherwise);return {condition:c,yes,no,run:(env,charge,sample)=>{charge(c.cost);runBlock(c.fn(env,sample)?yes:no,env,charge,sample);}};}
+  const a=build(s.a),name=s.name,ix=s.ix,t=s.a.t;return {run:(env,charge,sample)=>{charge(a.cost);const v=checkedValue(t,a.fn(env,sample));if(ix){const arr=env[name].slice();if(ix.length===1)arr[ix[0]]=v;else for(let i=0;i<ix.length;i++)arr[ix[i]]=v[i];env[name]=arr;}else env[name]=v;}};
+ });}
+ function runBlock(block,env,charge,sample){for(let i=0;i<block.length;i++)block[i].run(env,charge,sample);}
+ const block=buildBlock(compiled.stmts);
+ // Only branches depending exclusively on immutable uniforms or genuinely
+ // constant vertex varyings may be evaluated once per triangle. Locals, samples
+ // and varying inputs with unequal endpoints are never speculated away.
+ function prepare(env,names,charge=()=>{}){const specialize=b=>{const out=[];for(const s of b){if(s.switchName&&names.has(s.switchName)){out.push(...specialize(s.choose(env,charge)));}else if(s.condition&&s.condition.pure&&[...s.condition.deps].every(n=>names.has(n))){charge(s.condition.cost);out.push(...specialize(s.condition.fn(env,null)?s.yes:s.no));}else out.push(s);}return out;};return specialize(block);}
+ function execute(env,charge,sample,plan){env[compiled.result]=undefined;runBlock(plan||block,env,charge,sample);const result=env[compiled.result];if(result===undefined)fail('undefined fragment output for this execution path');return result;}
+ return {execute,prepare};
 }
-function run(compiled,env,consume,sample){function block(stmts){for(const s of stmts){if(s.declare)continue;if(s.condition){if(evaluate(s.condition,env,consume,sample))block(s.body);else block(s.otherwise);continue;}const a=numeric(s.a.t,evaluate(s.a,env,consume,sample));if(s.ix){const arr=env[s.name].slice(),values=typeof a==='number'?[a]:a;s.ix.forEach((x,i)=>arr[x]=values[i]);env[s.name]=arr;}else env[s.name]=a;}}block(compiled.stmts);const result=env[compiled.result];if(result===undefined)fail('undefined fragment output for this execution path');return result;}
+function checkedValue(t,value){if(t==='float'){if(typeof value!=='number'||!Number.isFinite(value))fail('invalid scalar shader result');return value;}const n=widths[t];if(!Array.isArray(value)||value.length!==n)fail('invalid vector shader result');for(let i=0;i<n;i++)if(typeof value[i]!=='number'||!Number.isFinite(value[i]))fail('invalid vector shader result');return value;}
+function run(compiled,env,consume,sample,plan){return compiled.executor.execute(env,consume,sample,plan);}
 function create(width,height){
  width=bound(width,0,MAX_SIDE);height=bound(height,0,MAX_SIDE);if(width*height>MAX_PIXELS)quota('shader framebuffer pixels');if(liveStages>=MAX_STAGES)quota('shader stage count');
  let disposed=false,pixels=new Uint8Array(width*height*4),textureBytes=0;const textures=new Map(),programs=new Map();
@@ -161,7 +206,7 @@ function create(width,height){
  const sanitizeOptions=o=>{const filter=o?.filter??'nearest',wrapS=o?.wrapS??'clamp',wrapT=o?.wrapT??'clamp';if(!['nearest','linear'].includes(filter)||!['clamp','repeat','mirror'].includes(wrapS)||!['clamp','repeat','mirror'].includes(wrapT))fail('texture sample parameters');return {filter,wrapS,wrapT};};
  const api={
   resize(w,h,apply=true){w=bound(w,0,MAX_SIDE);h=bound(h,0,MAX_SIDE);if(w*h>MAX_PIXELS)quota('shader framebuffer pixels');if(apply){width=w;height=h;pixels=new Uint8Array(w*h*4);}},
-  compile(vertex,fragment){if(programs.size>=MAX_PROGRAMS)quota('shader program count');const v=compile(vertex,'vertex'),f=compile(fragment,'fragment');for(const [name,type] of Object.entries(f.inputs))if(v.outputs[name]!==type)fail('varying link '+name);for(const [name,type] of Object.entries(f.uniforms))if(has(v.uniforms,name)&&v.uniforms[name]!==type)fail('uniform link '+name);const id=Object.freeze({});programs.set(id,{v,f});return id;},
+  compile(vertex,fragment){if(programs.size>=MAX_PROGRAMS)quota('shader program count');const v=compile(vertex,'vertex'),f=compile(fragment,'fragment');for(const [name,type] of Object.entries(f.inputs))if(v.outputs[name]!==type)fail('varying link '+name);for(const [name,type] of Object.entries(f.uniforms))if(has(v.uniforms,name)&&v.uniforms[name]!==type)fail('uniform link '+name);v.executor=buildExecutor(v);f.executor=buildExecutor(f);const id=Object.freeze({});programs.set(id,{v,f});return id;},
   deleteProgram(id){own(programs,id);programs.delete(id);},
   uploadRGBA(w,h,data,options){w=bound(w,1,MAX_SIDE);h=bound(h,1,MAX_SIDE);const len=w*h*4;if(textures.size>=MAX_TEXTURES||textureBytes+len>MAX_TEXTURE_BYTES)quota('shader texture quota');if(!(data instanceof Uint8Array)||data.length!==len)throw new TypeError('expected exact RGBA byte view');const id=Object.freeze({});textures.set(id,{w,h,data:data.slice(),options:sanitizeOptions(options)});textureBytes+=len;return id;},
   updateRGBA(id,data){const t=own(textures,id);if(!(data instanceof Uint8Array)||data.length!==t.data.length)throw new TypeError('expected exact RGBA byte view');t.data=data.slice();},
@@ -171,20 +216,25 @@ function create(width,height){
   deleteTexture(id){textureBytes-=own(textures,id).data.length;textures.delete(id);},
   clear(r=0,g=0,b=0,a=0,state={}){const rgba=[r,g,b,a].map(x=>{if(typeof x!=='number'||!Number.isFinite(x))throw new TypeError('invalid color');return Math.round(Math.max(0,Math.min(1,x))*255);});const target=targetInfo(state.target),clip=rectState(state.scissor,target.w,target.h);for(let y=Math.max(0,clip[1]);y<Math.min(target.h,clip[1]+clip[3]);y++)for(let x=Math.max(0,clip[0]);x<Math.min(target.w,clip[0]+clip[2]);x++){const i=4*(y*target.w+x);for(let c=0;c<4;c++)if(state.colorMask?.[c]!==false)target.data[i+c]=rgba[c];if(state.opaque)target.data[i+3]=255;}},
   drawTriangles(id,attributes,uniforms={},samplers={},state={}){
-   const {v,f}=own(programs,id),target=targetInfo(state.target),W=target.w,H=target.h,viewport=rectState(state.viewport,W,H),scissor=rectState(state.scissor,W,H);if(W*H>MAX_PIXELS)quota('shader render target pixels');if(state.blend!==undefined&&(!Array.isArray(state.blend)||state.blend.length!==4))fail('blend state');let budget=MAX_WORK;const consume=()=>{if(--budget<0)quota('shader execution quota');};
+   const {v,f}=own(programs,id),target=targetInfo(state.target),W=target.w,H=target.h,viewport=rectState(state.viewport,W,H),scissor=rectState(state.scissor,W,H);if(W*H>MAX_PIXELS)quota('shader render target pixels');if(state.blend!==undefined&&(!Array.isArray(state.blend)||state.blend.length!==4))fail('blend state');let budget=MAX_WORK;const consume=(amount=1)=>{budget-=amount;if(budget<0)quota('shader execution quota');};
+   // Keep texture sampling arithmetic identical, but do not instantiate
+   // wrap/texel closures or four temporary texel arrays for every sample.
+   const wrap=(i,n,mode)=>{if(mode==='clamp')return Math.max(0,Math.min(n-1,i));if(mode==='repeat')return ((i%n)+n)%n;const m=((i%(2*n))+2*n)%(2*n);return m<n?m:2*n-1-m;};
    const sample=(texture,uv)=>{
     const t=texture;if(!t||t===target||!Number.isFinite(uv[0])||!Number.isFinite(uv[1]))fail('texture coordinates or framebuffer feedback');
-    const {filter,wrapS,wrapT}=t.options;
-    const wrap=(i,n,mode)=>mode==='clamp'?Math.max(0,Math.min(n-1,i)):mode==='repeat'?((i%n)+n)%n:(()=>{const m=((i%(2*n))+2*n)%(2*n);return m<n?m:2*n-1-m;})();
-    const texel=(x,y)=>{const i=4*(wrap(y,t.h,wrapT)*t.w+wrap(x,t.w,wrapS));return [t.data[i]/255,t.data[i+1]/255,t.data[i+2]/255,t.data[i+3]/255];};
-    if(filter==='nearest')return texel(Math.floor(uv[0]*t.w),Math.floor(uv[1]*t.h));
-    const x=uv[0]*t.w-.5,y=uv[1]*t.h-.5,x0=Math.floor(x),y0=Math.floor(y),fx=x-x0,fy=y-y0,a=texel(x0,y0),b=texel(x0+1,y0),c=texel(x0,y0+1),d=texel(x0+1,y0+1);return a.map((n,i)=>(n*(1-fx)+b[i]*fx)*(1-fy)+(c[i]*(1-fx)+d[i]*fx)*fy);
+    const data=t.data,w=t.w,h=t.h,options=t.options,wrapS=options.wrapS,wrapT=options.wrapT;
+    if(options.filter==='nearest'){const i=4*(wrap(Math.floor(uv[1]*h),h,wrapT)*w+wrap(Math.floor(uv[0]*w),w,wrapS));return [data[i]/255,data[i+1]/255,data[i+2]/255,data[i+3]/255];}
+    const x=uv[0]*w-.5,y=uv[1]*h-.5,x0=Math.floor(x),y0=Math.floor(y),fx=x-x0,fy=y-y0,wx=1-fx,wy=1-fy;
+    const l=wrap(x0,w,wrapS),r=wrap(x0+1,w,wrapS),b=wrap(y0,h,wrapT)*w,c=wrap(y0+1,h,wrapT)*w;
+    const ia=4*(b+l),ib=4*(b+r),ic=4*(c+l),id=4*(c+r),out=[0,0,0,0];
+    for(let i=0;i<4;i++)out[i]=(data[ia+i]/255*wx+data[ib+i]/255*fx)*wy+(data[ic+i]/255*wx+data[id+i]/255*fx)*fy;
+    return out;
    };
    function common(shader){const env=Object.create(null);for(const [name,t] of Object.entries(shader.uniforms)){if(t==='sampler2D'||samplerArrayLength(t)){if(!has(samplers,name))fail('missing sampler '+name);const count=samplerArrayLength(t);if(count){const ids=samplers[name];if(!Array.isArray(ids)||ids.length!==count)fail('sampler array bindings');env[name]=Array.from(ids,id=>own(textures,id));}else env[name]=own(textures,samplers[name]);}else{if(!has(uniforms,name))fail('missing uniform '+name);env[name]=numeric(t,uniforms[name]);}}return env;}
-   const ve=common(v),fe=common(f),data=Object.create(null);let count=null;
-   for(const [name,t] of Object.entries(v.inputs)){const a=attributes[name];if(!has(attributes,name)||!(a instanceof Float32Array)||a.length%widths[t])fail('attribute data '+name);const c=a.length/widths[t];if(count!==null&&count!==c)fail('attribute count');count=c;data[name]=a;}
+   const ve=common(v),fe=common(f),data=Object.create(null),vertexInputs=Object.entries(v.inputs),fragmentInputs=Object.entries(f.inputs);let count=null;
+   for(const [name,t] of vertexInputs){const a=attributes[name];if(!has(attributes,name)||!(a instanceof Float32Array)||a.length%widths[t])fail('attribute data '+name);const c=a.length/widths[t];if(count!==null&&count!==c)fail('attribute count');count=c;data[name]=a;}
    count=bound(count??0,0,MAX_VERTICES);if(count%3)fail('triangle vertex count');
-   const points=[];for(let i=0;i<count;i++){const env={...ve};for(const [name,t] of Object.entries(v.inputs)){const offset=i*widths[t],a=data[name];env[name]=numeric(t,t==='float'?a[offset]:a.subarray(offset,offset+widths[t]));}const p=run(v,env,consume,sample);if(p[3]!==1||Math.abs(p[2])>1||Math.abs(p[0])>16||Math.abs(p[1])>16)fail('only bounded affine clip coordinates, w=1 and in-volume z');const varying=Object.create(null);for(const name of Object.keys(f.inputs))varying[name]=env[name];points.push({x:viewport[0]+(p[0]+1)*viewport[2]/2,y:viewport[1]+(p[1]+1)*viewport[3]/2,z:(p[2]+1)/2,varying});}
+   const points=[];for(let i=0;i<count;i++){const env={...ve};for(const [name,t] of vertexInputs){const offset=i*widths[t],a=data[name];env[name]=numeric(t,t==='float'?a[offset]:a.subarray(offset,offset+widths[t]));}const p=run(v,env,consume,sample);if(p[3]!==1||Math.abs(p[2])>1||Math.abs(p[0])>16||Math.abs(p[1])>16)fail('only bounded affine clip coordinates, w=1 and in-volume z');const varying=Object.create(null);for(const [name] of fragmentInputs)varying[name]=env[name];points.push({x:viewport[0]+(p[0]+1)*viewport[2]/2,y:viewport[1]+(p[1]+1)*viewport[3]/2,z:(p[2]+1)/2,varying});}
    const next=target.data.slice(),stencil=state.stencil,depthState=state.depth;
    if(stencil&&(!(stencil.bytes instanceof Uint8Array)||stencil.bytes.length!==W*H))fail('stencil attachment');if(depthState&&(!(depthState.bytes instanceof Uint32Array)||depthState.bytes.length!==W*H))fail('depth attachment');
    const nextStencil=stencil?.bytes.slice(),nextDepth=depthState?.bytes.slice();
@@ -192,8 +242,47 @@ function create(width,height){
    const applyStencil=(i,op)=>{if(!stencil)return;const old=nextStencil[i],v=op==='keep'?old:op==='zero'?0:op==='replace'?stencil.ref:op==='invert'?255-old:op==='incr'?Math.min(255,old+1):op==='decr'?Math.max(0,old-1):op==='incr-wrap'?(old+1)&255:op==='decr-wrap'?(old-1)&255:fail('stencil operation');nextStencil[i]=(old&~stencil.writeMask)|(v&stencil.writeMask);};
    let raster=0;const edge=(a,b,x,y)=>(x-a.x)*(b.y-a.y)-(y-a.y)*(b.x-a.x);
    const ownsEdge=(a,b,area)=>{if(area>0)[a,b]=[b,a];const dx=b.x-a.x,dy=b.y-a.y;return dy>0||(dy===0&&dx<0);};
-   for(let i=0;i<count;i+=3){const a=points[i],b=points[i+1],c=points[i+2],area=edge(a,b,c.x,c.y);if(!area)continue;const loX=Math.max(0,viewport[0],scissor[0],Math.floor(Math.min(a.x,b.x,c.x))),hiX=Math.min(W,viewport[0]+viewport[2],scissor[0]+scissor[2],Math.ceil(Math.max(a.x,b.x,c.x))),loY=Math.max(0,viewport[1],scissor[1],Math.floor(Math.min(a.y,b.y,c.y))),hiY=Math.min(H,viewport[1]+viewport[3],scissor[1]+scissor[3],Math.ceil(Math.max(a.y,b.y,c.y)));raster+=Math.max(0,hiX-loX)*Math.max(0,hiY-loY);if(raster>MAX_PIXELS*4)quota('shader fragment candidate quota');
-    for(let y=loY;y<hiY;y++)for(let x=loX;x<hiX;x++){consume();const wa=edge(b,c,x+.5,y+.5)/area,wb=edge(c,a,x+.5,y+.5)/area,wc=edge(a,b,x+.5,y+.5)/area;if(wa<-1e-12||wb<-1e-12||wc<-1e-12||Math.abs(wa)<=1e-12&&!ownsEdge(b,c,area)||Math.abs(wb)<=1e-12&&!ownsEdge(c,a,area)||Math.abs(wc)<=1e-12&&!ownsEdge(a,b,area))continue;const at=y*W+x;if(stencil&&!compare(stencil.func,stencil.ref&stencil.readMask,nextStencil[at]&stencil.readMask)){applyStencil(at,stencil.fail);continue;}const z=depthState?Math.round((a.z*wa+b.z*wb+c.z*wc)*depthState.max):0;if(depthState&&!compare(depthState.func,z,nextDepth[at])){applyStencil(at,stencil?.depthFail);continue;}const env={...fe};for(const [name,t] of Object.entries(f.inputs)){const av=a.varying[name],bv=b.varying[name],cv=c.varying[name];env[name]=t==='float'?av*wa+bv*wb+cv*wc:av.map((n,i)=>n*wa+bv[i]*wb+cv[i]*wc);}let color=run(f,env,consume,sample);applyStencil(at,stencil?.pass);if(depthState?.write)nextDepth[at]=z;const idx=4*(y*W+x);if(state.blend){const src=color.map(q=>Math.max(0,Math.min(1,q))),dst=Array.from(next.subarray(idx,idx+4),q=>q/255),factor=(name,i)=>name==='zero'?0:name==='one'?1:name==='src-alpha'?src[3]:name==='one-minus-src-alpha'?1-src[3]:name==='dst-alpha'?dst[3]:name==='one-minus-dst-alpha'?1-dst[3]:name==='src-color'?src[i]:name==='one-minus-src-color'?1-src[i]:name==='dst-color'?dst[i]:name==='one-minus-dst-color'?1-dst[i]:fail('blend factor');color=src.map((n,i)=>n*factor(state.blend[i===3?2:0],i)+dst[i]*factor(state.blend[i===3?3:1],i));}for(let j=0;j<4;j++)if(state.colorMask?.[j]!==false)next[idx+j]=Math.round(Math.max(0,Math.min(1,color[j]))*255);if(state.opaque)next[idx+3]=255;}
+   // Shader inputs/uniforms are immutable and run() writes only declared
+   // locals and outputs. Reuse the fragment env with explicit clearing of
+   // every possible written name, including either arm of a conditional.
+   const mutable=new Set([f.result]);function mutableNames(stmts){for(const s of stmts){if(s.condition){mutableNames(s.body);mutableNames(s.otherwise);}else if(s.name)mutable.add(s.name);else if(s.declare)mutable.add(s.declare);}}mutableNames(f.stmts);
+   const writes=Array.from(mutable),env={...fe},src=[0,0,0,0],dst=[0,0,0,0],mixed=[0,0,0,0];
+   const blendState=state.blend,colorMask=state.colorMask,opaque=state.opaque;
+   const factor=(name,i)=>name==='zero'?0:name==='one'?1:name==='src-alpha'?src[3]:name==='one-minus-src-alpha'?1-src[3]:name==='dst-alpha'?dst[3]:name==='one-minus-dst-alpha'?1-dst[3]:name==='src-color'?src[i]:name==='one-minus-src-color'?1-src[i]:name==='dst-color'?dst[i]:name==='one-minus-dst-color'?1-dst[i]:fail('blend factor');
+   for(let i=0;i<count;i+=3){
+    const a=points[i],b=points[i+1],c=points[i+2],area=edge(a,b,c.x,c.y);if(!area)continue;
+    const loX=Math.max(0,viewport[0],scissor[0],Math.floor(Math.min(a.x,b.x,c.x))),hiX=Math.min(W,viewport[0]+viewport[2],scissor[0]+scissor[2],Math.ceil(Math.max(a.x,b.x,c.x))),loY=Math.max(0,viewport[1],scissor[1],Math.floor(Math.min(a.y,b.y,c.y))),hiY=Math.min(H,viewport[1]+viewport[3],scissor[1]+scissor[3],Math.ceil(Math.max(a.y,b.y,c.y)));
+    raster+=Math.max(0,hiX-loX)*Math.max(0,hiY-loY);if(raster>MAX_PIXELS*4)quota('shader fragment candidate quota');
+    // Keep edge arithmetic in its original multiplication/subtraction
+    // order. No incremental floating-point stepping: shared-edge coverage
+    // and half-pixel tie handling must remain bit-for-bit the same.
+    const abx=b.x-a.x,aby=b.y-a.y,bcx=c.x-b.x,bcy=c.y-b.y,cax=a.x-c.x,cay=a.y-c.y,ea=ownsEdge(b,c,area),eb=ownsEdge(c,a,area),ec=ownsEdge(a,b,area);
+    const varyings=fragmentInputs.map(([name,t])=>({name,width:widths[t],a:a.varying[name],b:b.varying[name],c:c.varying[name],value:t==='float'?null:Array(widths[t]).fill(0)}));
+    for(let y=loY;y<hiY;y++){
+     const py=y+.5,ay=(py-b.y)*bcx,by=(py-c.y)*cax,cy=(py-a.y)*abx,row=y*W;
+     for(let x=loX;x<hiX;x++){
+      consume();const px=x+.5,wa=((px-b.x)*bcy-ay)/area,wb=((px-c.x)*cay-by)/area,wc=((px-a.x)*aby-cy)/area;
+      if(wa<-1e-12||wb<-1e-12||wc<-1e-12||Math.abs(wa)<=1e-12&&!ea||Math.abs(wb)<=1e-12&&!eb||Math.abs(wc)<=1e-12&&!ec)continue;
+      const at=row+x;
+      if(stencil&&!compare(stencil.func,stencil.ref&stencil.readMask,nextStencil[at]&stencil.readMask)){applyStencil(at,stencil.fail);continue;}
+      const z=depthState?Math.round((a.z*wa+b.z*wb+c.z*wc)*depthState.max):0;
+      if(depthState&&!compare(depthState.func,z,nextDepth[at])){if(stencil)applyStencil(at,stencil.depthFail);continue;}
+      for(let j=0;j<writes.length;j++)env[writes[j]]=undefined;
+      for(let j=0;j<varyings.length;j++){
+       const item=varyings[j],av=item.a,bv=item.b,cv=item.c;
+       if(item.width===1)env[item.name]=av*wa+bv*wb+cv*wc;
+       else{const value=item.value;for(let k=0;k<item.width;k++)value[k]=av[k]*wa+bv[k]*wb+cv[k]*wc;env[item.name]=value;}
+      }
+      let color=run(f,env,consume,sample);if(stencil)applyStencil(at,stencil.pass);if(depthState?.write)nextDepth[at]=z;
+      const idx=4*at;
+      if(blendState){
+       for(let j=0;j<4;j++){src[j]=Math.max(0,Math.min(1,color[j]));dst[j]=next[idx+j]/255;}
+       for(let j=0;j<4;j++)mixed[j]=src[j]*factor(blendState[j===3?2:0],j)+dst[j]*factor(blendState[j===3?3:1],j);
+       color=mixed;
+      }
+      for(let j=0;j<4;j++)if(colorMask?.[j]!==false)next[idx+j]=Math.round(Math.max(0,Math.min(1,color[j]))*255);if(opaque)next[idx+3]=255;
+     }
+    }
    }if(state.target===undefined||state.target===null)pixels=next;else target.data=next;if(stencil)stencil.bytes.set(nextStencil);if(depthState)depthState.bytes.set(nextDepth);
   },
   readRGBA(id){return targetInfo(id).data.slice();},
