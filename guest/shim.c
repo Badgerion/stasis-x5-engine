@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include "quickjs.h"
 
 __attribute__((import_module("env"), import_name("stasis_host_call")))
@@ -13,9 +14,30 @@ static char *result_buf;
 static int result_len;
 static int call_seq;
 
+/* The linker reserves 2 MiB of linear stack. QuickJS checks a smaller
+   per-entry allowance, leaving space for error creation/unwinding, plus
+   internal C-library frames. This is a linear-memory safety guard, not a
+   claim that every Wasm host's own native stack is the same size. */
+#define STASIS_JS_STACK_BYTES (128 * 1024)
+/* QuickJS calls the interrupt hook on loop backedges and function calls,
+   approximately once per 10,000 polls. Count them, rather than using the
+   injectable browser clock which can be paused or constant. */
+#define STASIS_INTERRUPT_POLLS 20000
+#define STASIS_JOB_LIMIT 10000
+static unsigned interrupt_polls;
+static const char result_oom[] = "{\"e\":\"guest result allocation failed\"}";
+
+static int interrupt_handler(JSRuntime *runtime, void *opaque) {
+  (void)runtime; (void)opaque;
+  if (interrupt_polls == 0) return 1;
+  interrupt_polls--;
+  return 0;
+}
+
 static void set_result(const char *s, int len) {
   free(result_buf);
   result_buf = malloc(len + 1);
+  if (!result_buf) { result_len = sizeof(result_oom) - 1; return; }
   memcpy(result_buf, s, len);
   result_buf[len] = 0;
   result_len = len;
@@ -63,8 +85,101 @@ static JSValue host_fn(JSContext *c, JSValueConst this_val, int argc, JSValueCon
   return v;
 }
 
+/* Promise rejection diagnostics are distinct from turn failure. A promise
+   may be handled before the next checkpoint; keep just the still-unhandled
+   promises in bounded guest-owned storage. The browser shell can drain
+   this at a microtask checkpoint and dispatch its own window events.
+   No host callbacks or non-snapshotable pointers are involved. */
+#define STASIS_REJECTION_LIMIT 64
+static struct {
+  JSValue promise, reason;
+} rejections[STASIS_REJECTION_LIMIT];
+static unsigned rejection_count, rejection_dropped;
+
+static void rejection_tracker(JSContext *c, JSValueConst promise,
+                              JSValueConst reason, JS_BOOL handled, void *opaque) {
+  (void)opaque;
+  if (handled) {
+    for (unsigned i = 0; i < rejection_count; i++) {
+      if (JS_VALUE_GET_PTR(rejections[i].promise) != JS_VALUE_GET_PTR(promise))
+        continue;
+      JS_FreeValue(c, rejections[i].promise);
+      JS_FreeValue(c, rejections[i].reason);
+      for (unsigned j = i + 1; j < rejection_count; j++)
+        rejections[j - 1] = rejections[j];
+      rejection_count--;
+      return;
+    }
+    return;
+  }
+  if (rejection_count == STASIS_REJECTION_LIMIT) {
+    if (rejection_dropped < UINT_MAX) rejection_dropped++;
+    return;
+  }
+  rejections[rejection_count].promise = JS_DupValue(c, promise);
+  rejections[rejection_count].reason = JS_DupValue(c, reason);
+  rejection_count++;
+}
+
+static JSValue drain_rejections(JSContext *c, JSValueConst this_val, int argc, JSValueConst *argv) {
+  (void)this_val; (void)argc; (void)argv;
+  JSValue result = JS_NewObject(c);
+  if (JS_IsException(result)) return result;
+  JSValue list = JS_NewArray(c);
+  if (JS_IsException(list)) { JS_FreeValue(c, result); return list; }
+  for (unsigned i = 0; i < rejection_count; i++) {
+    JSValue item = JS_NewObject(c);
+    if (JS_IsException(item)) goto fail;
+    if (JS_SetPropertyStr(c, item, "promise", JS_DupValue(c, rejections[i].promise)) < 0 ||
+        JS_SetPropertyStr(c, item, "reason", JS_DupValue(c, rejections[i].reason)) < 0) {
+      JS_FreeValue(c, item);
+      goto fail;
+    }
+    if (JS_SetPropertyUint32(c, list, i, item) < 0) goto fail;
+  }
+  if (JS_SetPropertyStr(c, result, "dropped", JS_NewUint32(c, rejection_dropped)) < 0)
+    goto fail;
+  if (JS_SetPropertyStr(c, result, "rejections", list) < 0) {
+    JS_FreeValue(c, result);
+    return JS_EXCEPTION;
+  }
+  for (unsigned i = 0; i < rejection_count; i++) {
+    JS_FreeValue(c, rejections[i].promise);
+    JS_FreeValue(c, rejections[i].reason);
+  }
+  rejection_count = rejection_dropped = 0;
+  return result;
+fail:
+  JS_FreeValue(c, list);
+  JS_FreeValue(c, result);
+  return JS_EXCEPTION;
+}
+
 static JSValue now_fn(JSContext *c, JSValueConst t, int argc, JSValueConst *argv) {
   return JS_NewFloat64(c, stasis_now());
+}
+
+/* A classic external script needs its actual URL as the source filename.
+   Indirect eval has no caller filename in QuickJS, so dynamic import()
+   within a real classic bundle cannot resolve relative module specifiers.
+   This preserves global-script behavior (not module or function scope).
+   Resolving/fetching module sources remains the guest/host policy's job. */
+static JSValue eval_classic(JSContext *c, JSValueConst this_val, int argc, JSValueConst *argv) {
+  (void)this_val;
+  if (argc != 2 || !JS_IsString(argv[0]) || !JS_IsString(argv[1]))
+    return JS_ThrowTypeError(c, "classic script requires source text and filename");
+  size_t len, name_len;
+  const char *src = JS_ToCStringLen(c, &len, argv[0]);
+  if (!src) return JS_EXCEPTION;
+  const char *filename = JS_ToCStringLen(c, &name_len, argv[1]);
+  if (!filename) { JS_FreeCString(c, src); return JS_EXCEPTION; }
+  if (name_len == 0 || name_len > 8192 || memchr(filename, 0, name_len) || len > INT_MAX) {
+    JS_FreeCString(c, src); JS_FreeCString(c, filename);
+    return JS_ThrowRangeError(c, "invalid classic script source or filename");
+  }
+  JSValue result = JS_Eval(c, src, len, filename, JS_EVAL_TYPE_GLOBAL);
+  JS_FreeCString(c, src); JS_FreeCString(c, filename);
+  return result;
 }
 
 // Module loader uses QuickJS's native graph, binding, job and namespace
@@ -202,11 +317,20 @@ __attribute__((export_name("stasis_init")))
 int stasis_init(void) {
   if (ctx) return 0;
   rt = JS_NewRuntime();
+  if (!rt) return -1;
+  JS_SetMaxStackSize(rt, STASIS_JS_STACK_BYTES);
+  interrupt_polls = STASIS_INTERRUPT_POLLS;
+  JS_SetInterruptHandler(rt, interrupt_handler, NULL);
   ctx = JS_NewContext(rt);
   if (!ctx) return -1;
   JS_SetModuleLoaderFunc2(rt, module_normalize, module_loader, module_check_attrs, NULL);
+  JS_SetHostPromiseRejectionTracker(rt, rejection_tracker, NULL);
   JSValue global = JS_GetGlobalObject(ctx);
   JS_SetPropertyStr(ctx, global, "__stasisNow", JS_NewCFunction(ctx, now_fn, "__stasisNow", 0));
+  JS_DefinePropertyValueStr(ctx, global, "__stasisEvalClassic",
+      JS_NewCFunction(ctx, eval_classic, "__stasisEvalClassic", 2), 0);
+  JS_DefinePropertyValueStr(ctx, global, "__stasisTakeUnhandledRejections",
+      JS_NewCFunction(ctx, drain_rejections, "__stasisTakeUnhandledRejections", 0), 0);
   JS_FreeValue(ctx, global);
   return ctx ? 0 : -1;
 }
@@ -225,39 +349,95 @@ int stasis_register_host(int id, const char *name, int name_len) {
   return 0;
 }
 
+/* JSON-encode exception messages: error text may contain quotes, newlines,
+   backslashes, or other characters that would break a hand-built envelope.
+   Format only string properties, never arbitrary exception toString. */
+static void set_exception_result(JSContext *c) {
+  JSValue ex = JS_GetException(c);
+  JSValue name = JS_UNDEFINED, msg = JS_UNDEFINED;
+  if (JS_IsObject(ex) && interrupt_polls != 0) {
+    name = JS_GetPropertyStr(c, ex, "name");
+    if (JS_IsException(name)) JS_FreeValue(c, JS_GetException(c));
+    msg = JS_GetPropertyStr(c, ex, "message");
+    if (JS_IsException(msg)) JS_FreeValue(c, JS_GetException(c));
+  }
+  const char *n = JS_IsString(name) ? JS_ToCString(c, name) : NULL;
+  const char *m = JS_IsString(msg) ? JS_ToCString(c, msg) :
+                  JS_IsString(ex) ? JS_ToCString(c, ex) : NULL;
+  /* Avoid unbounded error messages; name/message are for host diagnostics. */
+  char buf[4096];
+  snprintf(buf, sizeof(buf), "%.128s: %.3900s",
+           n ? n : "Error", m ? m : interrupt_polls == 0 ? "interrupted" : "guest exception");
+  JSValue envelope = JS_NewObject(c);
+  JS_SetPropertyStr(c, envelope, "e", JS_NewString(c, buf));
+  JSValue json = JS_JSONStringify(c, envelope, JS_UNDEFINED, JS_UNDEFINED);
+  JS_FreeValue(c, envelope);
+  if (JS_IsException(json)) {
+    JS_FreeValue(c, JS_GetException(c));
+    set_result("{\"e\":\"guest error\"}", 19);
+  } else {
+    const char *encoded = JS_ToCString(c, json);
+    if (encoded) { set_result(encoded, strlen(encoded)); JS_FreeCString(c, encoded); }
+    else set_result("{\"e\":\"guest error\"}", 19);
+    JS_FreeValue(c, json);
+  }
+  if (n) JS_FreeCString(c, n);
+  if (m) JS_FreeCString(c, m);
+  JS_FreeValue(c, name); JS_FreeValue(c, msg); JS_FreeValue(c, ex);
+}
+
+/* Preserve pending work in the snapshot when a microtask checkpoint is
+   bounded. The embedding can resume or discard it explicitly. Do not
+   report success after a native job throws. */
 static int run_jobs(void) {
-  JSContext *c2;
-  int r;
-  while ((r = JS_ExecutePendingJob(rt, &c2)) > 0) {}
-  return r;
+  JSContext *c2 = NULL;
+  for (unsigned i = 0; i < STASIS_JOB_LIMIT; i++) {
+    int r = JS_ExecutePendingJob(rt, &c2);
+    if (r == 0) return 0;
+    if (r < 0) { set_exception_result(c2 ? c2 : ctx); return -1; }
+    if (interrupt_polls == 0) {
+      const char error[] = "{\"e\":\"guest microtask execution interrupted\"}";
+      set_result(error, sizeof(error)-1);
+      return -1;
+    }
+  }
+  if (JS_IsJobPending(rt)) {
+    const char error[] = "{\"e\":\"guest microtask checkpoint limit exceeded\"}";
+    set_result(error, sizeof(error)-1);
+    return -1;
+  }
+  return 0;
 }
 
 __attribute__((export_name("stasis_eval")))
 int stasis_eval(const char *code, int len) {
+  /* Each host call begins with a fresh, bounded execution allowance.
+     Recompute the stack top at the outer entry so restored guests never
+     rely on an active stack pointer from a prior host. */
+  JS_UpdateStackTop(rt);
+  interrupt_polls = STASIS_INTERRUPT_POLLS;
   JSValue v = JS_Eval(ctx, code, len, "<eval>", JS_EVAL_TYPE_GLOBAL);
   if (JS_IsException(v)) {
-    JSValue ex = JS_GetException(ctx);
-    JSValue name = JS_GetPropertyStr(ctx, ex, "name");
-    JSValue msg = JS_GetPropertyStr(ctx, ex, "message");
-    const char *n = JS_ToCString(ctx, name);
-    const char *m = JS_ToCString(ctx, msg);
-    char buf[4096];
-    int bl = snprintf(buf, sizeof(buf), "{\"e\":\"%s: %s\"}", n ? n : "Error", m ? m : "");
-    // Escape risk accepted for error path; host parses leniently.
-    set_result(buf, bl < (int)sizeof(buf) ? bl : (int)sizeof(buf) - 1);
-    if (n) JS_FreeCString(ctx, n);
-    if (m) JS_FreeCString(ctx, m);
-    JS_FreeValue(ctx, name); JS_FreeValue(ctx, msg); JS_FreeValue(ctx, ex);
-    run_jobs();
+    set_exception_result(ctx);
+    /* A failed turn returns its error without running arbitrary additional
+       guest work. Its queued jobs remain pending for the next checkpoint. */
     return 1;
   }
-  run_jobs();
-  if (JS_IsUndefined(v)) { set_result("{\"u\":1}", 7); JS_FreeValue(ctx, v); return 0; }
+  if (run_jobs() < 0) {
+    JS_FreeValue(ctx, v);
+    return 1;
+  }
+  if (JS_IsUndefined(v)) { set_result("{\"u\":1}", 7); JS_FreeValue(ctx, v); return result_buf ? 0 : 1; }
   JSValue wrap = JS_NewObject(ctx);
   JS_SetPropertyStr(ctx, wrap, "v", JS_DupValue(ctx, v));
   JSValue json = JS_JSONStringify(ctx, wrap, JS_UNDEFINED, JS_UNDEFINED);
   JS_FreeValue(ctx, wrap);
   if (JS_IsException(json)) {
+    if (interrupt_polls == 0) {
+      set_exception_result(ctx);
+      JS_FreeValue(ctx, v);
+      return 1;
+    }
     JSValue ex = JS_GetException(ctx); JS_FreeValue(ctx, ex);
     set_result("{\"u\":1}", 7);
   } else {
@@ -267,10 +447,10 @@ int stasis_eval(const char *code, int len) {
   }
   JS_FreeValue(ctx, json);
   JS_FreeValue(ctx, v);
-  return 0;
+  return result_buf ? 0 : 1;
 }
 
-__attribute__((export_name("stasis_result_ptr"))) int stasis_result_ptr(void) { return (int)(size_t)result_buf; }
+__attribute__((export_name("stasis_result_ptr"))) int stasis_result_ptr(void) { return (int)(size_t)(result_buf ? result_buf : result_oom); }
 __attribute__((export_name("stasis_result_len"))) int stasis_result_len(void) { return result_len; }
 __attribute__((export_name("stasis_alloc"))) int stasis_alloc(int len) { return (int)(size_t)malloc(len); }
 __attribute__((export_name("stasis_free"))) void stasis_free(int ptr) { free((void*)(size_t)ptr); }

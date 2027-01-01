@@ -1,0 +1,25 @@
+# Browser compatibility and script resources
+
+Stasis executes real framework JavaScript in its resumable QuickJS heap rather than reconstructing framework state. Its DOM is still a deliberately bounded browser model, not Chromium or a rendering/compositor implementation.
+
+## APIs
+
+- Main-document `defaultView`, `location`, `URL`, `documentURI`, `domain` (read from the actual configured URL), `scrollingElement` and same-origin history updates.
+- `EventTarget`, UI/keyboard/mouse/focus/input events, DOMException, inline event-handler content attributes (compiled in the isolated guest), and form control `defaultChecked` reflection. Handler registration, listener closures and history state survive snapshots. Synthetic input events remain untrusted. An embedder simulates a browser user-edit by calling the underlying input value setter then dispatching an input event; React may install a tracker around the element's public setter.
+- Distinct HTML iframe/script/link/image element interfaces. Iframe identity is present but child browsing contexts are not created; contentWindow/contentDocument truthfully return null. Images have DOM identity and URL reflection, not decoded pixels.
+- SVG element identity, namespace-aware selectors and attributes, className's live SVGAnimatedString baseVal/animVal, and HTML fragment parsing of common SVG tags/attributes. SVG animation and rasterization are not implemented.
+- Document importNode/adoptNode and structural node equality; template fragments and cloned SVG nodes preserve owner-document identity and namespaces.
+
+## Dynamic scripts
+
+`loadNativeDocument` and fragment parsing do not execute script tags implicitly. The embedder still chooses the initial script set and order via `runScripts(entries, documentUrl)`. Initial parser scripts and scripts parsed through innerHTML remain inert on insertion.
+
+A newly DOM-created script with supported JS type executes once when connected. Inline classic scripts execute in the guest; external classic scripts are scheduled on the guest timer queue; module scripts use native import and the guest module registry. The script's currentScript and native evaluation filename are set to the actual source URL, allowing relative dynamic import() from classic callbacks after restore. Queued work and load/error listeners survive full snapshots. Reattachment does not execute a started script again.
+
+External JS can only be supplied through the explicit, trusted host module-source resolver or pre-registered sources; there is no implicit socket access. The resolver must enforce authorization, origins, redirects, MIME policy, and size limits. The current resolver cannot validate SRI metadata, so external script elements specifying an integrity attribute fail closed rather than silently bypassing verification. This is not a full browser resource scheduler; stylesheet/link download scheduling, workers, nested frames, CSP, and parser-blocking/async/defer ordering parity remain outside this increment. Dynamic module fallback to an unsupported older native guest is only for legacy testing; the release guest uses native named classic evaluation.
+
+## Validation
+
+`test/browser-compat.test.mjs` verifies DOM identity, inline click handler cancellation/restore, real URL/domain state, SVG class/namespace/import behavior, dynamic script queue, host refusal, SRI refusal, inert fragment scripts, and relative classic-script dynamic imports after restore.
+
+Production React, Vue and Svelte must also pass the framework-resume regressions: actual framework-managed reactive state changes from count 2 to 3 after OS-process restart, pending network callbacks complete, element identity and native geometry update. Public website checks use separate explicit read-only resource policies; loading a page or preserving markup alone is not evidence of functional resumption.

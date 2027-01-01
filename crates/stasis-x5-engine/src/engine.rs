@@ -35,9 +35,9 @@ pub const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const GUEST_WASM: &[u8] = include_bytes!("../../../assets/guest.wasm");
 const GUEST_BOOTSTRAP: &str = include_str!("../../../assets/guest.js");
 #[cfg(not(feature = "host-parse"))]
-const INTERNAL_HOST: &[&str] = &["__stasisNow"];
+const INTERNAL_HOST: &[&str] = &["__stasisNow", "__stasisRandomBytes"];
 #[cfg(feature = "host-parse")]
-const INTERNAL_HOST: &[&str] = &["__stasisNow", "__stasisNativeLayout"];
+const INTERNAL_HOST: &[&str] = &["__stasisNow", "__stasisNativeLayout", "__stasisRandomBytes"];
 
 pub type HostFn = Arc<dyn Fn(&[Value]) -> std::result::Result<Value, String> + Send + Sync>;
 pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
@@ -119,12 +119,27 @@ struct Instance {
     register_fn: TypedFunc<(i32, i32, i32), i32>,
 }
 
+fn secure_random_entry() -> (String, HostFn) {
+    ("__stasisRandomBytes".into(), Arc::new(|args| {
+        let n = match args {
+            [n] => n.as_u64().filter(|n| *n <= 65536).ok_or("invalid entropy request")?,
+            _ => return Err("invalid entropy request".into()),
+        };
+        let mut bytes = vec![0u8; n as usize];
+        getrandom::fill(&mut bytes).map_err(|_| "OS entropy unavailable".to_string())?;
+        Ok(json!(bytes))
+    }))
+}
+
 fn make_instance(host: HostTable, clock: Clock) -> Result<Instance> {
     let engine = wasm_engine();
     let mut linker = Linker::new(engine);
     linker
-        .func_wrap("env", "stasis_now", |caller: Caller<'_, HostState>| -> f64 {
-            (caller.data().clock)()
+        .func_wrap("env", "stasis_now", |caller: Caller<'_, HostState>| -> wasmtime::Result<f64> {
+            // User-provided clocks are arbitrary host code. Convert an
+            // unwinding panic to a guest trap so the instance is discarded.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (caller.data().clock)()))
+                .map_err(|_| wasmtime::Error::msg("guest clock callback panicked"))
         })
         .map_err(wrap_err)?;
     linker
@@ -148,11 +163,11 @@ fn make_instance(host: HostTable, clock: Clock) -> Result<Instance> {
                 let _ = memory.read(&caller, args_ptr as usize, &mut buf);
                 let args: Vec<Value> = serde_json::from_slice(&buf).unwrap_or_default();
                 #[cfg(feature = "host-parse")]
-                let internal = if id == -1 {
+                let internal = if id == -2 { Some(secure_random_entry()) } else if id == -1 {
                     Some(crate::parse::relayout_host_entry(crate::parse::TransferOptions::default()))
                 } else { None };
                 #[cfg(not(feature = "host-parse"))]
-                let internal: Option<(String, HostFn)> = None;
+                let internal = if id == -2 { Some(secure_random_entry()) } else { None };
                 let result = match internal.as_ref().or_else(|| caller.data().host.get(id as usize)) {
                     Some((_, f)) => match f(&args) {
                         Ok(v) if v.is_null() && false => json!({"u": 1}),
@@ -199,7 +214,9 @@ fn make_instance(host: HostTable, clock: Clock) -> Result<Instance> {
     let result_ptr_fn: TypedFunc<(), i32> = instance.get_typed_func(&mut store, "stasis_result_ptr").map_err(wrap_err)?;
     let result_len_fn: TypedFunc<(), i32> = instance.get_typed_func(&mut store, "stasis_result_len").map_err(wrap_err)?;
     let register_fn: TypedFunc<(i32, i32, i32), i32> = instance.get_typed_func(&mut store, "stasis_register_host").map_err(wrap_err)?;
-    init_fn.call(&mut store, ()).map_err(wrap_err)?;
+    if init_fn.call(&mut store, ()).map_err(wrap_err)? != 0 {
+        return Err(StasisSnapshotError::new("guest-init", "guest initialization failed"));
+    }
     let mut inst = Instance { store, memory, eval_fn, alloc_fn, free_fn, result_ptr_fn, result_len_fn, register_fn };
     register_host(&mut inst)?;
     Ok(inst)
@@ -213,11 +230,17 @@ fn register_host(inst: &mut Instance) -> Result<()> {
     let mut names: Vec<(i32, String)> = inst.store.data().host.iter().enumerate().map(|(i, (n, _))| (i as i32,n.clone())).collect();
     #[cfg(feature = "host-parse")]
     names.push((-1, "__stasisNativeLayout".into()));
+    names.push((-2, "__stasisRandomBytes".into()));
     for (id, name) in names {
+        if name.is_empty() || name.len() > 255 {
+            return Err(StasisSnapshotError::new("guest-init", "invalid host function name"));
+        }
         let ptr = inst.alloc_fn.call(&mut inst.store, name.len() as i32).map_err(wrap_err)?;
+        if ptr == 0 { return Err(StasisSnapshotError::new("guest-out-of-memory", "cannot register host function")); }
         inst.memory.write(&mut inst.store, ptr as usize, name.as_bytes()).map_err(wrap_err)?;
-        inst.register_fn.call(&mut inst.store, (id as i32, ptr, name.len() as i32)).map_err(wrap_err)?;
+        let status = inst.register_fn.call(&mut inst.store, (id as i32, ptr, name.len() as i32)).map_err(wrap_err)?;
         inst.free_fn.call(&mut inst.store, ptr).map_err(wrap_err)?;
+        if status != 0 { return Err(StasisSnapshotError::new("guest-init", "host registration failed")); }
     }
     Ok(())
 }
@@ -226,6 +249,8 @@ fn bootstrap_code() -> String {
     GUEST_BOOTSTRAP
         .lines()
         .chain(include_str!("../../../assets/network.js").lines())
+        .chain(include_str!("../../../assets/crypto.js").lines())
+        .chain(include_str!("../../../assets/timing.js").lines())
         .filter(|line| !line.trim_start().starts_with("//"))
         .map(|line| line.trim_start())
         .collect::<Vec<_>>()
@@ -314,19 +339,50 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// True after an unrecoverable WASM trap. Restore a prior checkpoint
+    /// into a new engine; this instance has been permanently discarded.
+    pub fn poisoned(&self) -> bool { self.inst.is_none() }
+
     pub fn eval(&mut self, code: &str) -> Result<Value> {
-        let inst = self.inst.as_mut().ok_or_else(|| StasisSnapshotError::new("disposed", "engine disposed"))?;
-        let ptr = inst.alloc_fn.call(&mut inst.store, code.len() as i32 + 1).map_err(wrap_err)?;
+        let result = self.eval_inner(code);
+        if result.as_ref().err().is_some_and(|e| e.code == "guest-trap") {
+            // Wasm may have aborted before unwinding its C stack. Its
+            // globals are not restored by overwriting linear memory.
+            self.inst.take();
+            if let Some(record) = self.pool_record.take() {
+                let mut total = record.pool.total.lock().unwrap();
+                *total = total.saturating_sub(1);
+            }
+        }
+        result
+    }
+
+    fn eval_inner(&mut self, code: &str) -> Result<Value> {
+        fn trap(error: impl std::fmt::Display) -> StasisSnapshotError {
+            StasisSnapshotError::new("guest-trap", format!("guest trapped; instance discarded: {error}"))
+        }
+        let inst = self.inst.as_mut().ok_or_else(|| StasisSnapshotError::new(
+            "guest-trap", "guest trapped; restore an earlier checkpoint or create a new engine"))?;
+        let len = i32::try_from(code.len()).ok().filter(|n| *n < i32::MAX)
+            .ok_or_else(|| StasisSnapshotError::new("guest-input-limit", "guest input exceeds ABI length"))?;
+        let ptr = inst.alloc_fn.call(&mut inst.store, len + 1).map_err(trap)?;
+        if ptr == 0 {
+            return Err(StasisSnapshotError::new("guest-out-of-memory", "cannot allocate guest input"));
+        }
         let mut buf = code.as_bytes().to_vec(); buf.push(0);
-        inst.memory.write(&mut inst.store, ptr as usize, &buf).map_err(wrap_err)?;
-        let status = inst.eval_fn.call(&mut inst.store, (ptr, code.len() as i32)).map_err(wrap_err)?;
-        inst.free_fn.call(&mut inst.store, ptr).map_err(wrap_err)?;
-        let rptr = inst.result_ptr_fn.call(&mut inst.store, ()).map_err(wrap_err)?;
-        let rlen = inst.result_len_fn.call(&mut inst.store, ()).map_err(wrap_err)?;
-        let mut buf = vec![0u8; rlen.max(0) as usize];
-        inst.memory.read(&inst.store, rptr as usize, &mut buf).map_err(wrap_err)?;
-        let envelope: Value = serde_json::from_slice(&buf).unwrap_or_else(|_| json!({"u": 1}));
-        if status != 0 {
+        inst.memory.write(&mut inst.store, ptr as usize, &buf).map_err(trap)?;
+        let status = inst.eval_fn.call(&mut inst.store, (ptr, len)).map_err(trap)?;
+        inst.free_fn.call(&mut inst.store, ptr).map_err(trap)?;
+        let rptr = inst.result_ptr_fn.call(&mut inst.store, ()).map_err(trap)?;
+        let rlen = inst.result_len_fn.call(&mut inst.store, ()).map_err(trap)?;
+        if rptr <= 0 || rlen < 0 ||
+            (rptr as usize).checked_add(rlen as usize).is_none_or(|end| end > inst.memory.data_size(&inst.store)) {
+            return Err(trap("invalid guest result"));
+        }
+        let mut buf = vec![0u8; rlen as usize];
+        inst.memory.read(&inst.store, rptr as usize, &mut buf).map_err(trap)?;
+        let envelope: Value = serde_json::from_slice(&buf).map_err(trap)?;
+        if status != 0 || envelope.get("e").is_some() {
             let msg = envelope.get("e").and_then(|v| v.as_str()).unwrap_or("guest error").to_string();
             return Err(StasisSnapshotError::new("guest-error", format!("guest error: {msg}")));
         }
@@ -341,7 +397,7 @@ impl Engine {
     }
 
     fn memory_view(&self) -> &[u8] {
-        let inst = self.inst.as_ref().expect("engine disposed");
+        let inst = self.inst.as_ref().expect("guest trapped; cannot snapshot corrupted memory");
         inst.memory.data(&inst.store)
     }
     pub fn memory_image(&self) -> Vec<u8> {
@@ -360,6 +416,14 @@ impl Engine {
                 (total, total)
             }
         }
+    }
+
+    /// Fallible checkpoint entry point for callers evaluating untrusted work.
+    pub fn try_snapshot_full(&mut self) -> Result<Vec<u8>> {
+        if self.poisoned() {
+            return Err(StasisSnapshotError::new("guest-trap", "cannot snapshot a trapped engine"));
+        }
+        Ok(self.snapshot_full())
     }
 
     pub fn snapshot_full(&mut self) -> Vec<u8> {
@@ -394,6 +458,13 @@ impl Engine {
 
     /// Default snapshot: dirty-page diff against the shared base, rebasing
     /// to a fresh full image past the thresholds.
+    /// Fallible dirty-page checkpoint; refuses a trapped engine.
+    pub fn try_snapshot(&mut self) -> Result<Vec<u8>> {
+        if self.poisoned() {
+            return Err(StasisSnapshotError::new("guest-trap", "cannot snapshot a trapped engine"));
+        }
+        Ok(self.snapshot())
+    }
     pub fn snapshot(&mut self) -> Vec<u8> {
         self.snapshot_opts(false, true)
     }
@@ -446,6 +517,7 @@ impl Engine {
     }
 
     pub fn snapshot_incremental(&mut self, base_chain: &[&[u8]]) -> Result<Vec<u8>> {
+        if self.poisoned() { return Err(StasisSnapshotError::new("guest-trap", "cannot snapshot a trapped engine")); }
         check_restore_headers(base_chain, &self.host)?;
         let (base_header, base_memory) = materialize_snapshot(base_chain)?;
         if base_header.host_table_hash != host_table_hash(&self.host) {

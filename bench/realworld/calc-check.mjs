@@ -1,0 +1,2 @@
+import fs from 'node:fs';import {restoreEngine,moduleResolverHostEntry} from '../../src/index.js';
+const e=await restoreEngine(fs.readFileSync('realworld-results/calc/snapshot.bin'),{host:moduleResolverHostEntry(()=>null)});console.log('before',e.eval('({cnCInputs,cnScreenV,cnPrevAns,cnHistory})')); e.eval("r(7);r('=')");console.log('after',e.eval('({cnCInputs,cnScreenV,cnPrevAns,cnHistory,output:document.getElementById("sciOutPut").innerHTML})'));e.dispose()

@@ -116,3 +116,69 @@ test('public npm host: replay multi-delta chain against rolling page hashes', as
   assert.deepEqual(b.eval('[buf[0],buf[100000],buf[200000]]'),[12,21,42]);
   b.dispose();
 });
+
+test('runtime safety: deep JS recursion is bounded and recoverable across snapshots', async () => {
+  const e = await createEngine({ clock: () => 0 });
+  e.eval('globalThis.retained=17; function descend(n){return n===0?1:descend(n-1)+1}');
+  assert.equal(e.eval('descend(256)'), 257, 'the previous crash depth must work');
+  assert.throws(() => e.eval('descend(100000)'), /stack overflow/);
+  assert.equal(e.poisoned, false);
+  assert.equal(e.eval('retained'), 17);
+  const snapshot=e.snapshotFull(); e.dispose();
+  const restored=await restoreEngine(snapshot,{clock:()=>0});
+  assert.equal(restored.eval('descend(320)'),321);
+  assert.throws(()=>restored.eval('descend(100000)'), /stack overflow/);
+  assert.equal(restored.eval('++retained'),18);
+  restored.dispose();
+});
+
+test('runtime safety: infinite bytecode work and recursive microtasks are bounded', async () => {
+  const e=await createEngine({ clock: () => 0 });
+  assert.throws(()=>e.eval('while(true){}'), /interrupted/);
+  assert.equal(e.eval('20+22'),42);
+  assert.throws(()=>e.eval('throw new Error("line1\\nline2 \\"quoted\\"")'), /line1\nline2 "quoted"/);
+  assert.throws(()=>e.eval('globalThis.keepScheduling=true; function spin(){if(keepScheduling)Promise.resolve().then(spin)};spin()'), /microtask checkpoint limit/);
+  assert.equal(e.poisoned,false);
+  assert.equal(e.eval('keepScheduling=false; 7'),7, 'pending jobs preserved for next checkpoint');
+  e.dispose();
+});
+
+test('runtime safety: fatal host trap invalidates instance and excludes it from pool', async () => {
+  const pool=createPool({size:1});
+  const base=await createBaseImage({clock:()=>0});
+  await pool.warmup(1,{clock:()=>0});
+  const e=await pool.fork({base,clock:()=>{throw new Error('clock trap fixture')}});
+  assert.throws(()=>e.eval('__stasisNow()'),error=>error.code==='guest-trap');
+  assert.equal(e.poisoned,true);
+  assert.throws(()=>e.eval('1'),error=>error.code==='guest-trap');
+  assert.throws(()=>e.snapshotFull(),error=>error.code==='guest-trap');
+  assert.throws(()=>e.memoryImage(),error=>error.code==='guest-trap');
+  e.dispose(); assert.equal(pool.stats().idle,0); assert.equal(pool.stats().checkedOut,0);
+  const healthy=await pool.fork({base,clock:()=>12});
+  assert.equal(healthy.eval('__stasisNow()'),12);
+  assert.equal(healthy.poisoned,false);
+  healthy.dispose(); pool.dispose();
+});
+
+test('runtime safety: classic source filenames enable native dynamic imports', async () => {
+  const e=await createEngine();
+  e.registerModules({'https://example.test/dist/dep.js':'export const answer=42;'},'https://example.test/dist/');
+  e.eval(`__stasisEvalClassic("import('./dep.js').then(m=>globalThis.classicAnswer=m.answer)", 'https://example.test/dist/entry.js')`);
+  assert.equal(e.eval('classicAnswer'),42);
+  assert.throws(()=>e.eval("__stasisEvalClassic('1','')"),/invalid classic script/);
+  e.dispose();
+});
+
+test('runtime safety: rejection tracker is bounded, drains once, and survives restore', async () => {
+  const e=await createEngine();
+  e.eval(`globalThis.p=Promise.reject(new Error('persist')); Promise.reject('handled').catch(()=>{}); globalThis.late=Promise.reject('handled later')`);
+  e.eval('late.catch(()=>{})');
+  const snap=e.snapshotFull(); e.dispose();
+  const r=await restoreEngine(snap);
+  assert.deepEqual(r.eval("__stasisTakeUnhandledRejections().rejections.map(x=>({same:x.promise===p,message:x.reason.message}))"),
+    [{same:true,message:'persist'}]);
+  assert.equal(r.eval('__stasisTakeUnhandledRejections().rejections.length'),0);
+  r.eval('for(let i=0;i<80;i++)Promise.reject(i)');
+  assert.deepEqual(r.eval('(()=>{let x=__stasisTakeUnhandledRejections();return [x.rejections.length,x.dropped]})()'),[64,16]);
+  r.dispose();
+});
