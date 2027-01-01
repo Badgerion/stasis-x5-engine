@@ -1455,7 +1455,7 @@ class StasisSVGAnimatedString {
     if (!(element instanceof StasisSVGElement)) throw new TypeError('Illegal constructor');
     this._element=element;this._attribute=attribute;
   }
-  get baseVal() { return this._element.getAttribute(this._attribute)||''; }
+  get baseVal() { return this._element.getAttribute(this._attribute) ?? (this._attribute==='href' ? (this._element.getAttribute('xlink:href')||'') : ''); }
   set baseVal(v) { this._element.setAttribute(this._attribute,String(v)); }
   get animVal() { return this.baseVal; } // No SVG animations are executed.
 }
@@ -1471,6 +1471,16 @@ class StasisSVGElement extends StasisElement {
   get viewportElement() { return this.ownerSVGElement; }
 }
 class StasisSVGSVGElement extends StasisSVGElement {}
+class StasisSVGAElement extends StasisSVGElement {
+  get href() {
+    if (!this._animatedHref) this._animatedHref=new StasisSVGAnimatedString(this,'href');
+    return this._animatedHref;
+  }
+  get target() {
+    if (!this._animatedTarget) this._animatedTarget=new StasisSVGAnimatedString(this,'target');
+    return this._animatedTarget;
+  }
+}
 class StasisHTMLIFrameElement extends StasisHTMLElement {
   get src() { return this._attrs.src ? new URL(this._attrs.src, this.baseURI).href : ''; }
   set src(v) { this.setAttribute('src',v); }
@@ -2358,7 +2368,7 @@ class StasisDocument extends StasisNode {
   createElement(tag) { return createElementInternal(tag, this); }
   createElementNS(ns, tag) {
     if (String(ns)==='http://www.w3.org/2000/svg') {
-      const el = String(tag)==='svg' ? new StasisSVGSVGElement() : new StasisSVGElement();
+      const el = String(tag)==='svg' ? new StasisSVGSVGElement() : String(tag)==='a' ? new StasisSVGAElement() : new StasisSVGElement();
       initElementFields(el,tag,this);
       el.tagName=el.nodeName=el.localName=String(tag);
       return el;
@@ -2489,6 +2499,7 @@ globalThis.Image.prototype=StasisHTMLImageElement.prototype;
 globalThis.SVGAnimatedString=StasisSVGAnimatedString;
 globalThis.SVGElement=StasisSVGElement;
 globalThis.SVGSVGElement=StasisSVGSVGElement;
+globalThis.SVGAElement=StasisSVGAElement;
 globalThis.HTMLSlotElement = StasisHTMLSlotElement;
 globalThis.Text = StasisText;
 globalThis.Comment = StasisComment;
