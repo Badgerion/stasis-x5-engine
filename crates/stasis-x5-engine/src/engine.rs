@@ -450,7 +450,7 @@ fn bootstrap_code() -> String {
         .chain(include_str!("../../../assets/intl.js").lines())
         .filter(|line| !line.trim_start().starts_with("//"))
         .map(|line| line.trim_start()).collect::<Vec<_>>().join("\n");
-    format!("{main}\n;globalThis.__stasisNativeInstallIntlSource({});delete globalThis.__stasisNativeInstallIntlSource;\n;globalThis.__stasisInstallFrames({});",
+    format!("{main}\n;globalThis.__stasisNativeInstallIntlSource({});delete globalThis.__stasisNativeInstallIntlSource;\n;globalThis.__stasisInstallFrames({});\n;delete globalThis.__stasisNativeWebGLSampleColor;",
         serde_json::to_string(&intl).expect("worker Intl bootstrap JSON"), serde_json::to_string(&frame).expect("frame bootstrap JSON"))
 }
 
