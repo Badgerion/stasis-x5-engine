@@ -73,3 +73,18 @@ test('animation quotas are enforced and cancellation releases actual effect slot
     assert.deepEqual(e.eval("last.effect=null;[last.effect,last.playState,targets[4].getAnimations().length]"),[null,'idle',0]);
   }finally{e.dispose()}
 });
+
+test('authored overshooting opacity is valid, computed keyframes clamp and continue after cold restore',async()=>{
+  let now=0;const clock=()=>now;let e=await createEngine({pool:false,clock});
+  try{
+    e.loadNativeDocument('<div id=box style="opacity:.4;width:20px;height:20px"></div>');
+    e.eval(`globalThis.box=document.querySelector('#box');globalThis.anim=box.animate([{opacity:-.2},{opacity:'120%'}],{duration:100,fill:'forwards'});globalThis.sample=()=>[getComputedStyle(box).opacity,box.style.opacity,anim.effect.getKeyframes().map(f=>f.opacity),anim.currentTime]`);
+    assert.deepEqual(e.eval('sample()'),['0','.4',['-0.2','120%'],0]);
+    now=50;e.tick();assert.deepEqual(e.eval('sample()'),['0.5','.4',['-0.2','120%'],50]);
+    const image=e.snapshotFull();e.dispose();e=await restoreEngine(image,{pool:false,clock});
+    assert.deepEqual(e.eval('sample()'),['0.5','.4',['-0.2','120%'],50]);now=100;e.tick();
+    assert.deepEqual(e.eval('sample()'),['1','.4',['-0.2','120%'],100]);
+    assert.throws(()=>e.eval("box.animate([{opacity:'9000000%'},{opacity:1}],100)"),/outside bounds/);
+    e.eval('anim.cancel()');assert.equal(e.eval('getComputedStyle(box).opacity'),'.4');
+  }finally{e.dispose()}
+});

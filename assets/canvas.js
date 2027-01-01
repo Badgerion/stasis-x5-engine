@@ -115,7 +115,7 @@ class CanvasGradient {
   }
 }
 class CanvasPattern {
-  constructor(surface,repeat){const [width,height]=surfaceDimensions(surface);this._surface={width,height,data:surface._pixels().slice()};this._repeat=repeat;this._inverse=I.slice();}
+  constructor(surface,repeat){const [width,height]=surfaceDimensions(surface);this._surface={width,height,data:sourcePixels(surface).slice()};this._repeat=repeat;this._inverse=I.slice();}
   setTransform(m){this._inverse=inverse(matrix(m));}
   _sample(x,y){
     if(!this._inverse)return [0,0,0,0];[x,y]=point(this._inverse,x,y);
@@ -396,7 +396,7 @@ class CanvasRenderingContext2D {
     if(sw<0){sx+=sw;sw=-sw;}if(sh<0){sy+=sh;sh=-sh;}if(dw<0){dx+=dw;dw=-dw;}if(dh<0){dy+=dh;dh=-dh;}
     const lx=Math.max(0,sx),ly=Math.max(0,sy),rx=Math.min(sw0,sx+sw),ry=Math.min(sh0,sy+sh);if(rx<=lx||ry<=ly)return;
     dx+=(lx-sx)*dw/sw;dy+=(ly-sy)*dh/sh;dw*=(rx-lx)/sw;dh*=(ry-ly)/sh;sx=lx;sy=ly;sw=rx-lx;sh=ry-ly;
-    const inv=inverse(this._state.transform);if(!inv)return;const pixels=source===this.canvas?source._pixels().slice():source._pixels(),smooth=this._state.imageSmoothingEnabled;
+    const inv=inverse(this._state.transform);if(!inv)return;const pixels=source===this.canvas?sourcePixels(source).slice():sourcePixels(source),smooth=this._state.imageSmoothingEnabled;
     const style={_sample(x,y){
       [x,y]=point(inv,x,y);const u=sx+(x-dx)*sw/dw,v=sy+(y-dy)*sh/dh;
       if(!smooth){const k=(clamp(Math.floor(v),0,sh0-1)*sw0+clamp(Math.floor(u),0,sw0-1))*4;return Array.from(pixels.subarray(k,k+4));}
@@ -518,7 +518,47 @@ function base64(bytes){
     if(s.length>=8192){all.push(s);s='';}
   }if(s)all.push(s);return all.join('');
 }
-const SURFACE=Symbol('stasis canvas surface'),offscreenStates=new WeakMap(),placeholders=new WeakMap(),htmlContexts=new WeakMap();
+const SURFACE=Symbol('stasis canvas surface'),offscreenStates=new WeakMap(),placeholders=new WeakMap(),htmlContexts=new WeakMap(),bitmapStates=new WeakMap();
+const imageRaster=globalThis.__stasisTakeImageRaster?.();
+const bitmapSecret={},BITMAP_PIXELS=1024*1024;
+function bitmapSize(w,h){checkSize(w,h);if(!w||!h||w*h>BITMAP_PIXELS)throw quota('ImageBitmap dimensions exceed limit');}
+function bitmapState(bitmap){const s=bitmapStates.get(bitmap);if(!s)throw new TypeError('Illegal invocation');if(s.closed)throw new DOMException('ImageBitmap is detached','InvalidStateError');return s;}
+function detachBitmap(value){const s=bitmapStates.get(value);if(!s)throw new TypeError('Illegal invocation');s.closed=true;s.pixels=null;}
+class ImageBitmap {
+  constructor(secret,w,h,pixels){if(secret!==bitmapSecret)throw new TypeError('Illegal constructor');bitmapSize(w,h);if(!(pixels instanceof Uint8ClampedArray)||pixels.length!==w*h*4)throw new DOMException('Invalid ImageBitmap pixels','DataCloneError');bitmapStates.set(this,{w,h,pixels,closed:false});}
+  get width(){const s=bitmapStates.get(this);if(!s)throw new TypeError('Illegal invocation');return s.closed?0:s.w;}
+  get height(){const s=bitmapStates.get(this);if(!s)throw new TypeError('Illegal invocation');return s.closed?0:s.h;}
+  close(){detachBitmap(this);}
+}
+Object.defineProperty(ImageBitmap.prototype,Symbol.toStringTag,{value:'ImageBitmap',configurable:true});
+globalThis.ImageBitmap=ImageBitmap;
+function sourcePixels(source){if(bitmapStates.has(source))return bitmapState(source).pixels;const img=source&&imageRaster?.(source);if(img)return img.pixels;return source._pixels();}
+globalThis.createImageBitmap=async function(source,...args){
+  let sw,sh,pixels;
+  if(source instanceof ImageData){sw=source.width;sh=source.height;pixels=source.data;}
+  else if(isSurface(source)){[sw,sh]=surfaceDimensions(source);pixels=sourcePixels(source);}
+  else throw new DOMException('Unsupported or unloaded ImageBitmap source','InvalidStateError');
+  if(!sw||!sh||pixels.length!==sw*sh*4)throw new DOMException('Empty or detached ImageBitmap source','InvalidStateError');
+  let x=0,y=0,w=sw,h=sh,options={};
+  if(args.length===1)options=args[0]??{};
+  else if(args.length===4||args.length===5){[x,y,w,h]=args.slice(0,4).map(v=>Math.trunc(Number(v)));options=args[4]??{};if(w<0){x+=w;w=-w;}if(h<0){y+=h;h=-h;}}
+  else if(args.length!==0)throw new TypeError('Invalid createImageBitmap arguments');
+  if(![x,y,w,h].every(Number.isSafeInteger)||!w||!h||w<0||h<0)throw new DOMException('Invalid ImageBitmap crop','IndexSizeError');
+  if(options.premultiplyAlpha&&!['default','none'].includes(options.premultiplyAlpha)||options.colorSpaceConversion&&!['default','none'].includes(options.colorSpaceConversion)||options.imageOrientation&&!['from-image','none','flipY'].includes(options.imageOrientation)||options.resizeQuality&&!['pixelated','low'].includes(options.resizeQuality))throw new DOMException('Unsupported ImageBitmap option','NotSupportedError');
+  const dw=options.resizeWidth===undefined?(options.resizeHeight===undefined?w:Math.round(Number(options.resizeHeight)*w/h)):Math.trunc(Number(options.resizeWidth));
+  const dh=options.resizeHeight===undefined?(options.resizeWidth===undefined?h:Math.round(Number(options.resizeWidth)*h/w)):Math.trunc(Number(options.resizeHeight));
+  bitmapSize(dw,dh);const out=new Uint8ClampedArray(dw*dh*4);
+  if(w===dw&&h===dh&&!x&&!y&&w===sw&&h===sh&&options.imageOrientation!=='flipY'){out.set(pixels);return new ImageBitmap(bitmapSecret,dw,dh,out);}
+  const sample=(xx,yy)=>xx<0||xx>=sw||yy<0||yy>=sh?[0,0,0,0]:pixels.subarray((yy*sw+xx)*4,(yy*sw+xx+1)*4);
+  for(let j=0;j<dh;j++)for(let i=0;i<dw;i++){
+    const u=x+(i+.5)*w/dw-.5,v=y+((options.imageOrientation==='flipY'?dh-1-j:j)+.5)*h/dh-.5,k=(j*dw+i)*4;
+    if(options.resizeQuality==='pixelated'){out.set(sample(Math.round(u),Math.round(v)),k);continue;}
+    const ux=Math.floor(u),vy=Math.floor(v),fx=u-ux,fy=v-vy,c=[0,0,0,0];
+    for(let a=0;a<2;a++)for(let b=0;b<2;b++){const p=sample(Math.max(x,Math.min(x+w-1,ux+a)),Math.max(y,Math.min(y+h-1,vy+b))),f=(a?fx:1-fx)*(b?fy:1-fy),alpha=p[3]/255;c[3]+=f*alpha;for(let q=0;q<3;q++)c[q]+=p[q]*f*alpha;}
+    if(c[3])for(let q=0;q<3;q++)out[k+q]=c[q]/c[3];out[k+3]=c[3]*255;
+  }
+  return new ImageBitmap(bitmapSecret,dw,dh,out);
+};
 // A linked surface publishes actual guest-owned RGBA through a private
 // transferred native MessagePort capability. Only one bitmap is in flight;
 // further mutations coalesce until the receiving placeholder acknowledges.
@@ -535,7 +575,7 @@ function configureChannels(){
 function linkSize(w,h){checkSize(w,h);if(w*h>LINK_PIXELS)throw quota('Linked OffscreenCanvas exceeds presentation bitmap limit');}
 function offscreenState(canvas){const s=offscreenStates.get(canvas);if(!s)throw new TypeError('Illegal invocation');return s;}
 function activeOffscreen(canvas){const s=offscreenState(canvas);if(s.detached)throw new DOMException('OffscreenCanvas is detached','InvalidStateError');return s;}
-function surfaceDimensions(canvas){if(offscreenStates.has(canvas))activeOffscreen(canvas);const p=placeholders.get(canvas);if(p)return [p.w,p.h];return [canvas.width,canvas.height];}
+function surfaceDimensions(canvas){if(bitmapStates.has(canvas)){const s=bitmapState(canvas);return [s.w,s.h];}const img=canvas&&imageRaster?.(canvas);if(img)return [img.width,img.height];if(offscreenStates.has(canvas))activeOffscreen(canvas);const p=placeholders.get(canvas);if(p)return [p.w,p.h];return [canvas.width,canvas.height];}
 function connectPublisher(canvas,port){
   const s=activeOffscreen(canvas);s.port=port;
   if(port)apply(portMessage,port,[e=>{if(e.data!==s.sequence||!s.waiting)return;s.waiting=false;if(s.dirty)publishCanvas(canvas);}]);
@@ -568,7 +608,7 @@ function bindPlaceholder(canvas,offscreen){
   }]);
   connectPublisher(offscreen,port2);
 }
-function isSurface(value){return !!value&&value[SURFACE]===true;}
+function isSurface(value){return !!value&&(bitmapStates.has(value)||!!imageRaster?.(value)||value[SURFACE]===true);}
 function surfacePixels(canvas){
   if(offscreenStates.has(canvas))activeOffscreen(canvas);
   const [w,h]=surfaceDimensions(canvas);checkSize(w,h);
@@ -648,6 +688,10 @@ globalThis.DOMMatrix=DOMMatrix;
 // not exposed to application code as a way to get at the private port.
 return {
   configureChannels,
+  isBitmap:value=>bitmapStates.has(value),
+  readBitmap(value){const s=bitmapState(value);return {w:s.w,h:s.h,pixels:s.pixels};},
+  closeBitmap:detachBitmap,
+  adoptBitmap(w,h,pixels){return new ImageBitmap(bitmapSecret,w,h,pixels);},
   is:value=>offscreenStates.has(value),
   prepare(value){const s=activeOffscreen(value);if(s.context||value._context2d)throw new DOMException('OffscreenCanvas already has a context','InvalidStateError');return {width:s.w,height:s.h,port:s.port};},
   detach(value){const s=activeOffscreen(value);s.detached=true;s.port=null;value._data=null;},

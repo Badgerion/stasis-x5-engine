@@ -64,10 +64,10 @@ function bootstrapCode() {
     const joined=names=>names.flatMap(name=>
       readFileSync(join(here, '..', 'assets', name), 'utf8').replace(/\r?\n$/, '').split(/\r?\n/))
       .filter(l => !l.trimStart().startsWith('//')).map(l => l.trimStart()).join('\n');
-    cachedBootstrap=joined(['guest.js','network.js','fonts.js','crypto.js','timing.js','image.js','blob.js','regexp-legacy.js','canvas.js','input.js','nested-wasm.js','workers.js','indexeddb.js','intl-data.js','intl.js']);
+    cachedBootstrap=joined(['guest.js','network.js','fonts.js','crypto.js','timing.js','image.js','blob.js','regexp-legacy.js','canvas.js','svg-raster.js','input.js','nested-wasm.js','workers.js','indexeddb.js','intl-data.js','intl.js']);
     const intl=joined(['intl-data.js','intl.js']);
     cachedBootstrap+='\n;globalThis.__stasisNativeInstallIntlSource('+JSON.stringify(intl)+');delete globalThis.__stasisNativeInstallIntlSource;';
-    const frame=joined(['guest.js','fonts.js','crypto.js','timing.js','image.js','regexp-legacy.js','canvas.js','input.js']);
+    const frame=joined(['guest.js','fonts.js','crypto.js','timing.js','image.js','regexp-legacy.js','canvas.js','svg-raster.js','input.js']);
     cachedBootstrap+='\n;globalThis.__stasisInstallFrames('+JSON.stringify(frame)+');';
   }
   return cachedBootstrap;

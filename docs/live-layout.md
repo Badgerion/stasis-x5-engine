@@ -192,3 +192,43 @@ Both public sources are fetched only by the opt-in real-world harness;
 the page code, captured layout input, and session snapshots are not
 committed. Use `bench/layout-cascade.mjs` with a captured native input
 for repeatable single-provider timings and output hashes.
+
+### Exact responsive-editor layout performance
+
+A captured live Mermaid editor layout request (1280×800, 2,569 transferred
+nodes, 693 element styles; compact wire enabled) exposed repeated native
+cascade and transfer work rather than expensive geometry. The native phase
+profile identified repeated custom-property registration projections/theme
+copies and repeated initial-value filtering and style-vector assembly.
+
+The native cascade now skips irrelevant registration resets, shares exact
+same-base custom-property deltas within one bounded cascade, and reuses
+the prior reset base for changes that are entirely non-inherited. The
+transfer encoder precomputes the initial-value elision table, looks up
+existing property/value strings by reference, and interns the custom
+prefix separately from the ordinary suffix, assembling a full style
+vector only for distinct styles. No selector matching, native geometry,
+computed-style values, or transfer ordering are skipped.
+
+On that exact request, two alternating native release helper comparisons
+measured process CPU time of 5,209 / 2,903 ms before, 834 / 628 ms after.
+The full native JSON transfer remained byte-identical (SHA-256
+`2ff2b832e9d20950dd98b43007e506218519e800a257da7be2bd2fbd137b3de3`).
+The standalone WASM provider independently returned identical 2,418,978
+raw bytes before/after (SHA-256
+`ead432fdfe51f0bf5f0d64ca09ef2ca645861ce92d831a8e06cb5f8d8c7db98c`).
+With host exact-result caching disabled for this comparison, the
+baseline cold portable call took 56.9 s elapsed under concurrent build
+load; the candidate cold call took 4.92 s elapsed (2.34 s CPU), and
+the second same-instance native computation took 3.26 s elapsed
+(1.03 s CPU). More importantly, measured portable linear-memory
+high-water dropped from 197,197,824 bytes to 33,030,144 bytes, within the
+existing 64 MiB retained-provider admission limit. This is actual Wasm
+linear memory, not process RSS. Timings are specific to the captured tree
+and contended test host, not a universal speed claim. No resource or wire
+capacity was raised.
+
+The 50 native tests include distinct and identical custom-map identities,
+registered inherited/non-inherited resets with/without initial values,
+exact compact dictionary pair/style ordering, and preservation of
+expanded transfer initial-value rules.
