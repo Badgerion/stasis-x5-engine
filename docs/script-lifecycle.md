@@ -27,11 +27,13 @@ NamedNodeMap, rather than a detached attributes array. That supports
 frameworks removing attributes from a captured collection while hydrating.
 Attribute value updates, removal, identity, transplant ownership, and
 cold restoration use the real attribute store. This is a non-namespaced
-subset, not complete DOM Namespaces support. Top-level Window relationship
-aliases are deliberately deferred: restoring accurate parent/top/frameElement
+subset, not complete DOM Namespaces support. This increment initially deferred
+top-level Window relationships: restoring accurate parent/top/frameElement
 activated a toolbar overflow update loop in the actual Excalidraw deployment.
-The same capture drew a rectangle with the aliases absent; all other
-lifecycle fixes remain. Existing sandboxed iframe proxy semantics are unchanged.
+The subsequent [scoped selector correction](browser-compatibility.md#scoped-selectors-and-top-level-window-relationships)
+fixed the underlying missing `:scope` query semantics, and the real top-level
+drawing gate now passes with the relationships enabled. Existing sandboxed
+iframe proxy semantics remain unchanged.
 
 Regression tests exercise microtask ordering/identity, subsequent timer
 scope, bounded job recovery, relative timing, and live attribute removal

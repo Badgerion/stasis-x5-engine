@@ -1,5 +1,5 @@
 export type NativeViewport = { width: number; height: number };
-export type NativeLayoutProvider = (tree: unknown, viewport?: NativeViewport, extras?: {stylesheets?: Record<string,string>;nativeTransferred?: boolean}) => Record<string,unknown>;
+export type NativeLayoutProvider = (tree: unknown, viewport?: NativeViewport, extras?: {stylesheets?: Record<string,string>;nativeTransferred?: boolean;compactStyles?: boolean}) => Record<string,unknown>;
 export declare const nativeLayout: NativeLayoutProvider;
 export interface StasisEngine {
   readonly poisoned: boolean;
@@ -31,6 +31,9 @@ export interface EngineOptions {
   /** Trusted, page-aligned per-instance nested Wasm ceiling (16–64 MiB).
    * Default 16 MiB. Restore must match the image policy; total reservation remains 64 MiB. */
   nestedWasmMemoryBytes?: number;
+  /** Hard outer Wasm linear-memory ceiling (page-aligned 16 MiB to 2 GiB).
+   * Default 2 GiB; choose a lower bound for deployed sessions. */
+  maxGuestMemoryBytes?: number;
   wasmBytes?: Buffer | Uint8Array;
   wasmPath?: string;
   layoutProvider?: NativeLayoutProvider;
@@ -116,5 +119,9 @@ export interface FrameDocumentCapture {
   /** Exact absolute URL -> source text. Every entry must be host-approved. */
   resources?: Record<string,string>;
   stylesheets?: Record<string,string>;
+  /** Exact approved worker source URLs, separate from document resources. */
+  workerResources?: Record<string,string>;
+  /** Exact anonymous HTTP 200 GET capture; body bytes encoded as canonical base64. */
+  responseResources?: Record<string, {url:string; status:200; headers:[string,string][]; bodyBase64:string}>;
 }
 export declare function frameResolverHostEntry(allowedDocumentUrls: string[], resolver: (url:string)=>FrameDocumentCapture|null|undefined): Record<string,(...args:any[])=>unknown>;

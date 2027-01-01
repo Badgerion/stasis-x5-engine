@@ -35,7 +35,17 @@ globalThis.__stasisRunTimers = function () {
   return fired;
 };
 if (typeof globalThis.queueMicrotask !== 'function') {
-  globalThis.queueMicrotask = function (fn) { Promise.resolve().then(fn); };
+  // Scheduling is a host primitive; replacing the public Promise
+  // constructor (e.g. core-js) must not recursively call its own queue.
+  // Also pin the anchor's species, since native then consults the
+  // promise's constructor even when the then function was captured.
+  const NativePromise=globalThis.Promise;
+  const anchor=NativePromise.resolve(), then=NativePromise.prototype.then, apply=Reflect.apply;
+  Object.defineProperty(anchor,'constructor',{value:Object.freeze({[Symbol.species]:NativePromise})});
+  globalThis.queueMicrotask = function (fn) {
+    if(typeof fn!=='function')throw new TypeError('queueMicrotask callback must be a function');
+    apply(then,anchor,[()=>fn()]);
+  };
 }
 globalThis.requestAnimationFrame = function (fn) {
   return __stasisSchedule(function () { fn(__stasisNow()); }, 16, false, []);
@@ -385,6 +395,17 @@ globalThis.removeEventListener = function (type, fn, options) { removeListenerIm
 globalThis.dispatchEvent = function (event) { return dispatchEventImpl(globalThis, event); };
 // ---- Mutation observation ----
 const __stasisObservers = [];
+// A document's effective <base href> candidate is independent of layout.
+// Cache it across URL reflections; any structural DOM mutation or relevant
+// base href mutation invalidates the owning document's candidate. Invalidate
+// even during suppressed parser/transfer mutations.
+const __stasisBaseCandidates=new WeakMap();
+function __stasisInvalidateDocumentBase(record){
+  const target=record.target;
+  if(record.type!=='childList'&&!(record.type==='attributes'&&target.localName==='base'&&record.attributeName==='href'))return;
+  const doc=target.nodeType===9?target:target.ownerDocument;
+  if(doc&&__stasisBaseCandidates.has(doc))__stasisBaseCandidates.delete(doc);
+}
 let __stasisSuppressMutations = 0;
 globalThis.__stasisLayoutDirty = false;
 // Only changes to the serialized active document can affect native
@@ -397,6 +418,7 @@ function __stasisInLayoutTree(node) {
   return false;
 }
 function queueMutation(record) {
+  __stasisInvalidateDocumentBase(record);
   if (__stasisSuppressMutations > 0) return;
   const unchanged = record.type === 'attributes' &&
     record.target.getAttribute(record.attributeName) === record.oldValue;
@@ -888,21 +910,18 @@ function descendants(root, out) {
 function hyphenate(name) { return String(name).replace(/[A-Z]/g, c => '-' + c.toLowerCase()); }
 function camelize(name) { return String(name).replace(/-([a-z])/g, (m, c) => c.toUpperCase()); }
 class StasisStyleDeclaration {
-  constructor(el) { this._el = el; this._props = {}; }
+  constructor(el) { this._el = el; this._props = Object.create(null); this._priorities = Object.create(null); }
+  _name(name){name=String(name).trim();return name.startsWith('--')?name:name.toLowerCase();}
   get cssText() {
-    return Object.keys(this._props).map(k => k + ': ' + this._props[k] + ';').join(' ');
+    return Object.keys(this._props).map(k => k + ': ' + this._props[k] + (this._priorities[k]?' !important':'')+';').join(' ');
   }
-  set cssText(value) {
-    this._props = {};
-    for (const decl of String(value).split(';')) {
-      const colon = decl.indexOf(':');
-      if (colon < 0) continue;
-      const name = decl.slice(0, colon).trim().toLowerCase();
-      const val = decl.slice(colon + 1).trim().replace(/\s*!important\s*$/, '');
-      if (name && val) this._props[name] = val;
+  _fromText(value){
+    this._props=Object.create(null);this._priorities=Object.create(null);
+    for(const [name,decl] of __cssDeclarations(value)){
+      this._props[name]=decl.value;if(decl.priority)this._priorities[name]=decl.priority;
     }
-    this._sync();
   }
+  set cssText(value) { this._fromText(value); this._sync(); }
   _sync() {
     if (!this._el) return;
     const text = this.cssText;
@@ -910,19 +929,23 @@ class StasisStyleDeclaration {
     if (text) this._el._attrs.style = text; else {__stasisForgetAttr(this._el,'style',old);delete this._el._attrs.style;}
     queueMutation({ type: "attributes", target: this._el, attributeName: "style", oldValue: old, addedNodes: [], removedNodes: [] });
   }
-  setProperty(name, value) {
-    name = String(name).trim().toLowerCase();
-    value = String(value).trim().replace(/\s*!important\s*$/, '');
-    if (!value) { delete this._props[name]; } else this._props[name] = value;
+  setProperty(name, value,priority='') {
+    name=this._name(name);value=String(value??'').trim();priority=String(priority??'').toLowerCase();
+    if(!value){this.removeProperty(name);return;}
+    if(priority!==''&&priority!=='important')return;
+    if(!/^(--[^\s:;{}]+|-?[a-zA-Z][a-zA-Z0-9-]*)$/.test(name)||__cssFind(value,0,';{}')>=0||/\s*!\s*important\s*$/i.test(value))return;
+    this._props[name]=value;
+    if(priority)this._priorities[name]=priority;else delete this._priorities[name];
     this._sync();
   }
-  getPropertyValue(name) { return this._props[String(name).trim().toLowerCase()] || ''; }
+  getPropertyValue(name) { return this._props[this._name(name)] || ''; }
+  getPropertyPriority(name){return this._priorities[this._name(name)]||'';}
   removeProperty(name) {
-    name = String(name).trim().toLowerCase();
-    const old = this._props[name] || '';
-    delete this._props[name];
-    this._sync();
-    return old;
+    name=this._name(name);
+    const old=this._props[name]||'';
+    if(!Object.prototype.hasOwnProperty.call(this._props,name))return old;
+    delete this._props[name];delete this._priorities[name];
+    this._sync();return old;
   }
   get length() { return Object.keys(this._props).length; }
   item(i) { return Object.keys(this._props)[i] || ''; }
@@ -1444,18 +1467,7 @@ class StasisElement extends StasisNode {
       try { setHandlerImpl(this,name.slice(2),new Function('event',value)); }
       catch (_) { setHandlerImpl(this,name.slice(2),null); }
     }
-    if (name === 'style') {
-      const keep = this._styleDecl._props;
-      this._styleDecl._props = {};
-      for (const decl of value.split(';')) {
-        const colon = decl.indexOf(':');
-        if (colon < 0) continue;
-        const n = decl.slice(0, colon).trim().toLowerCase();
-        const v = decl.slice(colon + 1).trim().replace(/\s*!important\s*$/, '');
-        if (n && v) this._styleDecl._props[n] = v;
-      }
-      void keep;
-    }
+    if(name==='style')this._styleDecl._fromText(value);
     if (name === 'value' && 'value' in this && !this._valueDirty) this._value = value;
     if (name === 'checked' && '_checked' in this && !this._checkedDirty) this._checked = true;
     if (name === 'selected' && '_selected' in this) this._selected = true;
@@ -1479,7 +1491,7 @@ class StasisElement extends StasisNode {
     delete this._attrs[name];
     this._attributeNamespaces?.delete(name);
     if(name.startsWith('on')&&__stasisHandlerEvents.includes(name.slice(2))) setHandlerImpl(this,name.slice(2),null);
-    if (name === "style") this._styleDecl._props = {};
+    if (name === "style") this._styleDecl._fromText("");
     if (name === 'checked' && '_checked' in this && !this._checkedDirty) this._checked = false;
     if (name === 'selected' && '_selected' in this) this._selected = false;
     queueMutation({ type: 'attributes', target: this, attributeName: name, oldValue: old, addedNodes: [], removedNodes: [], previousSibling: null, nextSibling: null });
@@ -1505,7 +1517,7 @@ class StasisElement extends StasisNode {
   closest(selector) {
     let n = this;
     while (n && n.nodeType === 1) {
-      if (matchSelector(n, selector)) return n;
+      if (matchSelector(n, selector, this)) return n;
       n = n.parentElement;
     }
     return null;
@@ -1653,7 +1665,20 @@ class StasisElement extends StasisNode {
   set scrollTop(v) { __stasisEnsureLayout(); this._scrollTop=Math.max(0,Math.min(Number(v)||0,this.scrollHeight-this.clientHeight)); __stasisScheduleLayoutObservers(); }
   get scrollLeft() { __stasisEnsureLayout(); return Math.min(this._scrollLeft||0,Math.max(0,this.scrollWidth-this.clientWidth)); }
   set scrollLeft(v) { __stasisEnsureLayout();this._scrollLeft=Math.max(0,Math.min(Number(v)||0,this.scrollWidth-this.clientWidth)); __stasisScheduleLayoutObservers(); }
-  scrollTo(x,y) { if (typeof x==="object") {y=x.top;x=x.left;} if(x!==undefined)this.scrollLeft=x;if(y!==undefined)this.scrollTop=y; }
+  scrollTo(x,y) {
+    if (x===null || typeof x==="object") {y=x?.top;x=x?.left;}
+    const coordinate=v=>Number.isFinite(Number(v))?Number(v):0;
+    if(x!==undefined)this.scrollLeft=coordinate(x);
+    if(y!==undefined)this.scrollTop=coordinate(y);
+  }
+  scroll(x,y) { this.scrollTo(x,y); }
+  scrollBy(x,y) {
+    if (x===null || typeof x==="object") {y=x?.top;x=x?.left;}
+    const delta=v=>Number.isFinite(Number(v))?Number(v):0;
+    // This runtime's scroll model is instantaneous; the existing native
+    // geometry-derived setters clamp both axes and schedule observers.
+    this.scrollTo(this.scrollLeft+delta(x),this.scrollTop+delta(y));
+  }
   scrollIntoView() { const r=this.getBoundingClientRect(); globalThis.scrollTo(globalThis.scrollX||0,r.top+(globalThis.scrollY||0)); }
 }
 class StasisHTMLElement extends StasisElement {
@@ -2083,6 +2108,126 @@ class StasisHTMLImageElement extends StasisHTMLElement {
   get width() { return this.clientWidth; } set width(v) { this.setAttribute('width',v); }
   get height() { return this.clientHeight; } set height(v) { this.setAttribute('height',v); }
 }
+// Media DOM identity and control state are independent of a decoder. Stasis
+// has no media transport or playback backend: unsupported playback rejects,
+// canPlayType returns empty, and no loaded/playing state is fabricated.
+class StasisMediaError {
+  constructor(code,message){this._code=code;this._message=message;}
+  get code(){return this._code;}
+  get message(){return this._message;}
+}
+class StasisTimeRanges {
+  get length(){return 0;}
+  start(){throw new DOMException('Time range index out of bounds','IndexSizeError');}
+  end(){throw new DOMException('Time range index out of bounds','IndexSizeError');}
+}
+class StasisHTMLMediaElement extends StasisHTMLElement {
+  constructor(){
+    super();this._mediaTime=0;this._mediaVolume=1;this._mediaMuted=null;
+    this._mediaRate=1;this._mediaDefaultRate=1;this._mediaError=null;
+    this._mediaNetwork=0;this._mediaTimer=null;this._mediaCurrentSrc='';
+  }
+  get src(){return __stasisReflectURL(this,'src');}
+  set src(v){this.setAttribute('src',v);}
+  get currentSrc(){return this._mediaCurrentSrc;}
+  get networkState(){return this._mediaNetwork;}
+  get readyState(){return 0;}
+  get duration(){return NaN;}
+  get paused(){return true;}
+  get seeking(){return false;}
+  get ended(){return false;}
+  get buffered(){return new StasisTimeRanges();}
+  get played(){return new StasisTimeRanges();}
+  get seekable(){return new StasisTimeRanges();}
+  get error(){return this._mediaError;}
+  get currentTime(){return this._mediaTime;}
+  set currentTime(v){v=Number(v);if(!Number.isFinite(v))throw new TypeError('Non-finite media time');this._mediaTime=Math.max(0,v);}
+  get volume(){return this._mediaVolume;}
+  set volume(v){
+    v=Number(v);if(!Number.isFinite(v))throw new TypeError('Non-finite volume');
+    if(v<0||v>1)throw new DOMException('Volume outside [0,1]','IndexSizeError');
+    if(v!==this._mediaVolume){this._mediaVolume=v;this._queueMediaEvent('volumechange');}
+  }
+  get muted(){return this._mediaMuted===null?this.defaultMuted:this._mediaMuted;}
+  set muted(v){const b=!!v;const old=this.muted;this._mediaMuted=b;if(b!==old)this._queueMediaEvent('volumechange');}
+  get playbackRate(){return this._mediaRate;}
+  set playbackRate(v){this._setMediaRate('_mediaRate',v);}
+  get defaultPlaybackRate(){return this._mediaDefaultRate;}
+  set defaultPlaybackRate(v){this._setMediaRate('_mediaDefaultRate',v);}
+  _setMediaRate(key,value){
+    value=Number(value);if(!Number.isFinite(value))throw new TypeError('Non-finite playback rate');
+    if(value!==this[key]){this[key]=value;this._queueMediaEvent('ratechange');}
+  }
+  get preload(){const v=(this.getAttribute('preload')||'').toLowerCase();return ['metadata','none','auto'].includes(v)?v:'auto';}
+  set preload(v){this.setAttribute('preload',v);}
+  get crossOrigin(){const v=this.getAttribute('crossorigin');return v===null?null:v.toLowerCase()==='use-credentials'?'use-credentials':'anonymous';}
+  set crossOrigin(v){if(v===null)this.removeAttribute('crossorigin');else this.setAttribute('crossorigin',v);}
+  canPlayType(){return '';}
+  pause(){/* Already paused; there is no backend to start. */}
+  play(){
+    if(!this._mediaError&&!this._mediaTimer)this.load();
+    return Promise.reject(new DOMException('Media playback is not supported by this runtime','NotSupportedError'));
+  }
+  load(){
+    if(this._mediaTimer!==null)clearTimeout(this._mediaTimer);
+    this._mediaTimer=null;this._mediaError=null;this._mediaCurrentSrc='';this._mediaTime=0;
+    this._mediaNetwork=0;
+    if(this.ownerDocument!==globalThis.document||globalThis.__stasisFrameScriptAllowed===false)return;
+    const candidate=this.hasAttribute('src')?this.src:
+      Array.from(this.children).find(c=>c.tagName==='SOURCE'&&c.hasAttribute('src'))?.src;
+    if(!this.hasAttribute('src')&&!candidate)return;
+    this._mediaCurrentSrc=candidate||'';this._mediaNetwork=2;
+    // A single bounded task records the unsupported selection. It never
+    // invokes a network resolver, fetches a URL or claims a decoded frame.
+    this._mediaTimer=setTimeout(()=>{
+      this._mediaTimer=null;this._mediaNetwork=3;
+      this._mediaError=new StasisMediaError(4,'No supported media decoder');
+      this.dispatchEvent(new StasisEvent('error'));
+    },0);
+  }
+  _queueMediaEvent(type){
+    if(this.ownerDocument===globalThis.document&&globalThis.__stasisFrameScriptAllowed!==false)
+      setTimeout(()=>this.dispatchEvent(new StasisEvent(type)),0);
+  }
+  _attributeChanged(name,oldValue,newValue){
+    super._attributeChanged(name,oldValue,newValue);
+    if(name==='src'&&oldValue!==newValue&&!__stasisSuppressMutations&&this.ownerDocument===globalThis.document)this.load();
+  }
+}
+for(const [name,attr] of [['autoplay','autoplay'],['controls','controls'],['loop','loop'],['defaultMuted','muted']]){
+  Object.defineProperty(StasisHTMLMediaElement.prototype,name,{configurable:true,enumerable:true,
+    get(){return this.hasAttribute(attr);},set(v){this.toggleAttribute(attr,!!v);}});
+}
+for(const type of ['play','pause','playing','waiting','seeking','seeked','timeupdate','durationchange','ratechange','volumechange','ended','loadstart','loadedmetadata','loadeddata','canplay','canplaythrough','progress','stalled','suspend','emptied']){
+  Object.defineProperty(StasisHTMLMediaElement.prototype,'on'+type,{configurable:true,enumerable:true,
+    get(){return this._onHandlers?.[type]||null;},set(fn){setHandlerImpl(this,type,fn);}});
+}
+for(const [ctor,constants] of [[StasisMediaError,{MEDIA_ERR_ABORTED:1,MEDIA_ERR_NETWORK:2,MEDIA_ERR_DECODE:3,MEDIA_ERR_SRC_NOT_SUPPORTED:4}],
+  [StasisHTMLMediaElement,{NETWORK_EMPTY:0,NETWORK_IDLE:1,NETWORK_LOADING:2,NETWORK_NO_SOURCE:3,HAVE_NOTHING:0,HAVE_METADATA:1,HAVE_CURRENT_DATA:2,HAVE_FUTURE_DATA:3,HAVE_ENOUGH_DATA:4}]]){
+  for(const [name,value] of Object.entries(constants)){
+    Object.defineProperty(ctor,name,{value,enumerable:true});
+    Object.defineProperty(ctor.prototype,name,{value,enumerable:true});
+  }
+}
+class StasisHTMLAudioElement extends StasisHTMLMediaElement {}
+class StasisHTMLVideoElement extends StasisHTMLMediaElement {
+  get poster(){return __stasisReflectURL(this,'poster');}
+  set poster(v){this.setAttribute('poster',v);}
+  get width(){return Math.max(0,parseInt(this.getAttribute('width'),10)||0);}
+  set width(v){this.setAttribute('width',Number(v)>>>0);}
+  get height(){return Math.max(0,parseInt(this.getAttribute('height'),10)||0);}
+  set height(v){this.setAttribute('height',Number(v)>>>0);}
+  get videoWidth(){return 0;}
+  get videoHeight(){return 0;}
+  get playsInline(){return this.hasAttribute('playsinline');}
+  set playsInline(v){this.toggleAttribute('playsinline',!!v);}
+}
+class StasisHTMLSourceElement extends StasisHTMLElement {
+  get src(){return __stasisReflectURL(this,'src');}
+  set src(v){this.setAttribute('src',v);}
+  get type(){return this.getAttribute('type')||'';}
+  set type(v){this.setAttribute('type',v);}
+}
 class StasisSVGAnimatedString {
   constructor(element,attribute) {
     if (!(element instanceof StasisSVGElement)) throw new TypeError('Illegal constructor');
@@ -2260,8 +2405,11 @@ function nthMatches(index1, nth) {
 function elementSiblings(el) {
   return el.parentNode ? el.parentNode.children : [el];
 }
-function matchCompound(el, compound) {
-  if (!el || el.nodeType !== 1) return false;
+function matchCompound(el, compound, scope) {
+  if (!el) return false;
+  // A non-Element scoping root (DocumentFragment/ShadowRoot) can anchor
+  // a relative child/descendant selector, but cannot match a type/class.
+  if (el.nodeType !== 1) return el === scope && compound.toLowerCase() === ':scope';
   let rest = compound;
   const tagMatch = rest.match(/^(\*|[a-zA-Z][\w-]*)/);
   if (tagMatch) {
@@ -2320,16 +2468,17 @@ function matchCompound(el, compound) {
         case 'nth-last-of-type': ok = nthMatches(ofType.length - typeIndex, parseNth(arg)); break;
         case 'empty': ok = el.childNodes.every(c => c.nodeType === 8 || (c.nodeType === 3 && c.data === '')); break;
         case 'root': ok = el.ownerDocument && el === el.ownerDocument.documentElement; break;
+        case 'scope': ok = el === scope; break;
         case 'checked': ok = !!el.checked || !!el.selected; break;
         case 'disabled': ok = !!el.disabled; break;
         case 'enabled': ok = el.disabled === false; break;
         case 'required': ok = !!el.required; break;
-        case 'not': ok = !splitSelectorGroups(arg || '').some(g => matchSelector(el, g)); break;
-        case 'is': case 'where': ok = splitSelectorGroups(arg || '').some(g => matchSelector(el, g)); break;
+        case 'not': ok = !splitSelectorGroups(arg || '').some(g => matchSelector(el, g, scope)); break;
+        case 'is': case 'where': ok = splitSelectorGroups(arg || '').some(g => matchSelector(el, g, scope)); break;
         case 'has': {
           const rel = (arg || '').trim();
-          if (rel.startsWith('>')) ok = el.children.some(c => matchSelector(c, rel.slice(1).trim()));
-          else if (rel.startsWith('+')) ok = !!el.nextElementSibling && matchSelector(el.nextElementSibling, rel.slice(1).trim());
+          if (rel.startsWith('>')) ok = el.children.some(c => matchSelector(c, rel.slice(1).trim(), el));
+          else if (rel.startsWith('+')) ok = !!el.nextElementSibling && matchSelector(el.nextElementSibling, rel.slice(1).trim(), el);
           else ok = queryAll(el, rel).length > 0;
           break;
         }
@@ -2342,42 +2491,43 @@ function matchCompound(el, compound) {
   }
   return true;
 }
-function matchComplex(el, parts, index) {
-  if (!matchCompound(el, parts[index].compound)) return false;
+function matchComplex(el, parts, index, scope) {
+  if (!matchCompound(el, parts[index].compound, scope)) return false;
   if (index === 0) return true;
   const combinator = parts[index].combinator || ' ';
   if (combinator === '>') {
-    return !!el.parentElement && matchComplex(el.parentElement, parts, index - 1);
+    return !!el.parentNode && matchComplex(el.parentNode, parts, index - 1, scope);
   }
   if (combinator === '+') {
-    return !!el.previousElementSibling && matchComplex(el.previousElementSibling, parts, index - 1);
+    return !!el.previousElementSibling && matchComplex(el.previousElementSibling, parts, index - 1, scope);
   }
   if (combinator === '~') {
     let sib = el.previousElementSibling;
     while (sib) {
-      if (matchComplex(sib, parts, index - 1)) return true;
+      if (matchComplex(sib, parts, index - 1, scope)) return true;
       sib = sib.previousElementSibling;
     }
     return false;
   }
-  let ancestor = el.parentElement;
+  let ancestor = el.parentNode;
   while (ancestor) {
-    if (matchComplex(ancestor, parts, index - 1)) return true;
-    ancestor = ancestor.parentElement;
+    if (matchComplex(ancestor, parts, index - 1, scope)) return true;
+    ancestor = ancestor.parentNode;
   }
   return false;
 }
-function matchSelector(el, selector) {
+function matchSelector(el, selector, scope=el) {
   for (const group of splitSelectorGroups(selector)) {
     const parts = parseComplexSelector(group);
-    if (parts.length && matchComplex(el, parts, parts.length - 1)) return true;
+    if (parts.length && matchComplex(el, parts, parts.length - 1, scope)) return true;
   }
   return false;
 }
 function queryAll(root, selector) {
   const groups = splitSelectorGroups(selector).map(parseComplexSelector).filter(p => p.length);
   if (!groups.length) return [];
-  return descendants(root, []).filter(el => groups.some(parts => matchComplex(el, parts, parts.length - 1)));
+  const scope = root.nodeType === 9 ? root.documentElement : root;
+  return descendants(root, []).filter(el => groups.some(parts => matchComplex(el, parts, parts.length - 1, scope)));
 }
 
 // ---- Custom elements ----
@@ -2437,6 +2587,9 @@ const __stasisElementClasses = {
   LINK: StasisHTMLLinkElement,
   BASE: StasisHTMLBaseElement,
   IMG: StasisHTMLImageElement,
+  AUDIO: StasisHTMLAudioElement,
+  VIDEO: StasisHTMLVideoElement,
+  SOURCE: StasisHTMLSourceElement,
   SLOT: StasisHTMLSlotElement,
 };
 function createElementInternal(tag, doc) {
@@ -2719,7 +2872,7 @@ function getComputedStyleImpl(el) {
     rules.sort((a, b) => a.specificity - b.specificity || a.order - b.order);
     for (const rule of rules) {
       let matched = false;
-      try { matched = matchSelector(el, rule.selector); } catch (e) { matched = false; }
+      try { matched = matchSelector(el, rule.selector, el.ownerDocument?.documentElement); } catch (e) { matched = false; }
       if (!matched) continue;
       for (const decl of rule.body.split(';')) {
         const colon = decl.indexOf(':');
@@ -3154,7 +3307,24 @@ function makeStorageProxy(storage) {
 // ---- Document ----
 function __stasisDocumentBase(doc) {
   const fallback=doc.URL;
-  const base=doc.querySelector('base[href]');
+  let base=__stasisBaseCandidates.get(doc);
+  if(base===undefined){
+    // Tree order, excluding shadow roots and template contents. Internal
+    // base resolution must not invoke an application-overridden selector.
+    const pending=doc.childNodes.slice().reverse();
+    base=null;
+    while(pending.length){
+      const node=pending.pop();
+      if(node.nodeType!==1)continue;
+      if(node.localName==='base'&&node.namespaceURI==='http://www.w3.org/1999/xhtml'&&node.hasAttribute('href')){
+        base=node;break;
+      }
+      for(let i=node.childNodes.length-1;i>=0;i--)pending.push(node.childNodes[i]);
+    }
+    __stasisBaseCandidates.set(doc,base);
+  }
+  // Resolve against the live document URL, even when a history change
+  // does not mutate DOM. The cached value is the node, never its href.
   if(base) try { return new URL(base.getAttribute('href'),fallback).href; } catch (_) {}
   return fallback;
 }
@@ -3577,6 +3747,23 @@ class StasisDOMParser {
 globalThis.document = new StasisDocument();
 globalThis.window = globalThis;
 globalThis.self = globalThis;
+// These relationships for the top-level virtual browsing context refer
+// to its own window. Isolated child realms replace them at bootstrap.
+if (typeof globalThis.__stasisWorkerPost!=='function') Object.defineProperties(globalThis,{
+  parent:{value:globalThis,configurable:true,writable:true,enumerable:true},
+  top:{value:globalThis,enumerable:true},
+  frameElement:{get(){return null;},configurable:true,enumerable:true}
+});
+// The guest context's real global is its Window. Keep its current native
+// prototype unchanged (it is also the global lexical environment), and
+// brand only this realm's global rather than arbitrary window-like objects.
+const __stasisRealmWindow=globalThis;
+class StasisWindow extends StasisEventTarget {
+  constructor(){throw new TypeError('Illegal constructor');}
+  static [Symbol.hasInstance](value){return value===__stasisRealmWindow;}
+}
+Object.defineProperty(StasisWindow.prototype,Symbol.toStringTag,{value:'Window',configurable:true});
+globalThis.Window=StasisWindow;
 defineHandlerProperties(StasisNode.prototype);
 defineHandlerProperties(globalThis);
 globalThis.Node = StasisNode;
@@ -3616,6 +3803,14 @@ for(const proto of [StasisDocument.prototype,StasisDocumentFragment.prototype]){
   Object.defineProperty(proto,'adoptedStyleSheets',{get(){return __cssAdopted(this);},set(value){__cssSetAdopted(this,value);},configurable:true});
 }
 globalThis.HTMLImageElement=StasisHTMLImageElement;
+globalThis.HTMLMediaElement=StasisHTMLMediaElement;
+globalThis.HTMLAudioElement=StasisHTMLAudioElement;
+globalThis.HTMLVideoElement=StasisHTMLVideoElement;
+globalThis.HTMLSourceElement=StasisHTMLSourceElement;
+globalThis.MediaError=StasisMediaError;
+globalThis.TimeRanges=StasisTimeRanges;
+globalThis.Audio=function(src){const el=document.createElement('audio');el.preload='auto';if(src!==undefined)el.src=src;return el;};
+globalThis.Audio.prototype=StasisHTMLAudioElement.prototype;
 globalThis.Image=function(width,height){const el=document.createElement('img');if(width!==undefined)el.width=width;if(height!==undefined)el.height=height;return el;};
 globalThis.Image.prototype=StasisHTMLImageElement.prototype;
 globalThis.SVGAnimatedString=StasisSVGAnimatedString;
@@ -3674,8 +3869,30 @@ globalThis.getSelection = function () { return globalThis.document.getSelection(
 // Host parse transfer: build guest DOM nodes from a serialized tree the
 // host parsed. Guest nodes are authoritative after this; snapshot and
 // listeners behave exactly as with guest-parsed DOM.
+// Decode the optional native style dictionary without expanding repeated
+// inherited strings. Compact maps are immutable and may be shared by
+// nodes with identical computed values; CSSOM still delivers independent
+// declarations. Legacy providers may supply an expanded computed map.
+function __stasisTransferStyleReader(tree) {
+  const table=tree.styleTable;
+  const styles=table?.styles?.map(ids=>{
+    const map=Object.create(null);
+    for(const id of ids){
+      const pair=table.pairs[id];
+      if(!Array.isArray(pair)||pair.length!==2||pair.some(v=>typeof v!=="string"))throw new Error("Invalid layout style pair");
+      map[pair[0]]=pair[1];
+    }
+    return Object.freeze(map);
+  });
+  return node=>{
+    if(node.computedRef===undefined)return node.computed||null;
+    if(!Number.isSafeInteger(node.computedRef)||node.computedRef<0||!styles||!styles[node.computedRef])throw new Error("Invalid layout style reference");
+    return styles[node.computedRef];
+  };
+}
 globalThis.__stasisLoadTransfer = function (tree) {
   const doc = globalThis.document;
+  const computed=__stasisTransferStyleReader(tree);
   function build(node) {
     if (node.kind === 'text') {
       const text=doc.createTextNode(node.text||'');
@@ -3699,7 +3916,8 @@ globalThis.__stasisLoadTransfer = function (tree) {
     try {
       for (const pair of node.attributes || []) el.setAttribute(pair[0], pair[1]);
     } finally { __stasisSuppressMutations--; }
-    if (node.computed) el._computedStyle = node.computed;
+    const style=computed(node);
+    if (style) el._computedStyle = style;
     if (node.geometry) el._geometry = node.geometry;
     if (node.columnRules) el._columnRules = node.columnRules;
     for (const child of node.children || []) el.appendChild(build(child));
@@ -3719,6 +3937,7 @@ globalThis.__stasisLoadTransfer = function (tree) {
   const removed = doc.childNodes.slice();
   for (const child of removed) { child.parentNode = null; }
   doc.childNodes = [];
+  __stasisBaseCandidates.delete(doc);
   let top = 0;
   __stasisSuppressMutations++;
   try {
@@ -4107,6 +4326,7 @@ globalThis.__stasisSerializeForRelayout = function () {
 // Node identity, listeners, and application state are untouched.
 globalThis.__stasisApplyGeometry = function (tree) {
   const doc = globalThis.document;
+  const computed=__stasisTransferStyleReader(tree);
   let applied = 0;
   let mismatches = 0;
   function applyChildren(transferNodes, guestParent) {
@@ -4127,7 +4347,7 @@ globalThis.__stasisApplyGeometry = function (tree) {
       }
       g._geometry = t.geometry || null;
       if (t.geometry) applied++;
-      g._computedStyle = t.computed || null;
+      g._computedStyle = computed(t);
       g._columnRules = t.columnRules || [];
       applyChildren(t.children, g);
       if (t.template && g.content) applyChildren(t.template.children, g.content);
@@ -4154,7 +4374,7 @@ globalThis.__stasisRelayout = function (options) {
   const payload = globalThis.__stasisSerializeForRelayout();
   const host = globalThis.__stasisRelayoutHost || globalThis.__stasisNativeLayout;
   if (typeof host !== "function") return {dirty:payload.dirty,tree:payload.tree,viewport:payload.viewport,needsHost:true};
-  const extras = {stylesheets:Object.assign({}, payload.stylesheets, options && options.stylesheets),nativeTransferred:payload.nativeTransferred};
+  const extras = {stylesheets:Object.assign({}, payload.stylesheets, options && options.stylesheets),nativeTransferred:payload.nativeTransferred,compactStyles:true};
   __stasisLayoutBusy = true;
   try {
     const tree = host(payload.tree, payload.viewport, extras);
@@ -4191,6 +4411,34 @@ function __stasisScheduleLayoutObservers() {
   if (__stasisLayoutObserverDelivering) setTimeout(run,16); else queueMicrotask(run);
 }
 function __stasisObserverRect(x,y,w,h) { return {x,y,left:x,top:y,right:x+w,bottom:y+h,width:w,height:h}; }
+const __stasisResizeEntryToken={};
+class StasisResizeObserverSize {
+  #inline;#block;
+  constructor(token,inlineSize,blockSize){
+    if(token!==__stasisResizeEntryToken)throw new TypeError('Illegal constructor');
+    this.#inline=inlineSize;this.#block=blockSize;
+  }
+  get inlineSize(){return this.#inline;}
+  get blockSize(){return this.#block;}
+}
+class StasisResizeObserverEntry {
+  #target;#rect;#content;#border;#device;
+  constructor(token,target,rect,content,border,device){
+    if(token!==__stasisResizeEntryToken)throw new TypeError('Illegal constructor');
+    this.#target=target;
+    this.#rect=Object.freeze(rect);
+    this.#content=Object.freeze([content]);this.#border=Object.freeze([border]);this.#device=Object.freeze([device]);
+  }
+  get target(){return this.#target;}
+  get contentRect(){return this.#rect;}
+  get contentBoxSize(){return this.#content;}
+  get borderBoxSize(){return this.#border;}
+  get devicePixelContentBoxSize(){return this.#device;}
+}
+for(const [Ctor,name] of [[StasisResizeObserverSize,'ResizeObserverSize'],[StasisResizeObserverEntry,'ResizeObserverEntry']]){
+  Object.defineProperty(Ctor.prototype,Symbol.toStringTag,{value:name,configurable:true});
+  for(const key of Object.getOwnPropertyNames(Ctor.prototype))if(key!=='constructor')Object.defineProperty(Ctor.prototype,key,{enumerable:true});
+}
 class StasisResizeObserver {
   constructor(callback) {
     if (typeof callback!=="function") throw new TypeError("ResizeObserver callback must be a function");
@@ -4212,11 +4460,11 @@ class StasisResizeObserver {
       const g=target.isConnected&&target._geometry;
       const cw=g?g.contentWidth:0,ch=g?g.contentHeight:0,bw=g?g.width:0,bh=g?g.height:0;
       const writing=target._computedStyle&&target._computedStyle["writing-mode"]||"horizontal-tb";
-      const size=(w,h)=>({inlineSize:writing.startsWith("horizontal")?w:h,blockSize:writing.startsWith("horizontal")?h:w});
+      const size=(w,h)=>new StasisResizeObserverSize(__stasisResizeEntryToken,writing.startsWith("horizontal")?w:h,writing.startsWith("horizontal")?h:w);
       const selected=state.box==="border-box"?[bw,bh]:[cw,ch];
       if (state.last && state.last[0]===selected[0] && state.last[1]===selected[1]) continue;
       state.last=selected;
-      this._queue.push({target,contentRect:__stasisObserverRect(0,0,cw,ch),contentBoxSize:[size(cw,ch)],borderBoxSize:[size(bw,bh)],devicePixelContentBoxSize:[size(cw,ch)]});
+      this._queue.push(new StasisResizeObserverEntry(__stasisResizeEntryToken,target,__stasisObserverRect(0,0,cw,ch),size(cw,ch),size(bw,bh),size(cw,ch)));
     }
   }
 }
@@ -4273,6 +4521,8 @@ class StasisIntersectionObserver {
   }
 }
 globalThis.ResizeObserver=StasisResizeObserver;
+globalThis.ResizeObserverEntry=StasisResizeObserverEntry;
+globalThis.ResizeObserverSize=StasisResizeObserverSize;
 globalThis.IntersectionObserver=StasisIntersectionObserver;
 globalThis.scrollX=globalThis.scrollY=globalThis.pageXOffset=globalThis.pageYOffset=0;
 globalThis.scrollTo=function(x,y){

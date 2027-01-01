@@ -182,3 +182,51 @@ test('runtime safety: rejection tracker is bounded, drains once, and survives re
   assert.deepEqual(r.eval('(()=>{let x=__stasisTakeUnhandledRejections();return [x.rejections.length,x.dropped]})()'),[64,16]);
   r.dispose();
 });
+
+test('outer guest memory ceiling is a real Wasm limit and is reauthorized before restore', async () => {
+  const MiB=1024*1024;
+  const small=await createEngine({pool:false,maxGuestMemoryBytes:16*MiB});
+  assert.throws(()=>small.eval('globalThis.large=new ArrayBuffer(32*1024*1024); true'));
+  if (!small.poisoned) assert.equal(small.memoryImage().length,16*MiB);
+  small.dispose();
+  const large=await createEngine({pool:false,maxGuestMemoryBytes:64*MiB});
+  assert.equal(large.eval('globalThis.large=new ArrayBuffer(32*1024*1024); large.byteLength'),32*MiB);
+  const snapshot=large.snapshotFull();
+  assert.ok(decodeHeader(snapshot).memorySize>16*MiB);
+  await assert.rejects(restoreEngine(snapshot,{pool:false,maxGuestMemoryBytes:16*MiB}),e=>e.code==='guest-memory-limit');
+  const revived=await large.restore(snapshot,{pool:false});
+  assert.equal(revived.eval('large.byteLength'),32*MiB);
+  assert.throws(()=>revived.eval('globalThis.second=new ArrayBuffer(64*1024*1024); true'));
+  if (!revived.poisoned) assert.ok(revived.memoryImage().length<=64*MiB);
+  revived.dispose();large.dispose();
+});
+
+test('pool separates guest memory ceilings and bounds cold fallback', async () => {
+  const MiB=1024*1024;
+  const base=await createBaseImage({maxGuestMemoryBytes:64*MiB});
+  const pool=createPool({size:1,base});
+  await pool.warmup(1,{maxGuestMemoryBytes:64*MiB});
+  const low=await pool.fork({maxGuestMemoryBytes:16*MiB});
+  assert.equal(pool.stats().hits,0);
+  assert.throws(()=>low.eval('new ArrayBuffer(32*1024*1024); true'));
+  low.dispose();
+  const high=await pool.fork({maxGuestMemoryBytes:64*MiB});
+  assert.ok(pool.stats().hits>=1);
+  assert.equal(high.eval('new ArrayBuffer(32*1024*1024).byteLength'),32*MiB);
+  high.dispose();pool.dispose();
+});
+
+test('oversized host bridge responses are refused without poisoning or repeated host calls', async () => {
+  let calls=0;
+  const engine=await createEngine({pool:false,host:{
+    tooLarge:()=>{calls++;return 'x'.repeat(64*1024*1024);},
+    small:()=>42,
+    cycle:()=>{const value={};value.self=value;return value;}
+  }});
+  assert.throws(()=>engine.eval('tooLarge()'),/host response size invalid/);
+  assert.equal(calls,1);
+  assert.equal(engine.poisoned,false);
+  assert.throws(()=>engine.eval('cycle()'),/not JSON serializable/);
+  assert.equal(engine.eval('small()'),42);
+  engine.dispose();
+});

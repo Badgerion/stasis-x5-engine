@@ -12,7 +12,18 @@ export function state(e,name){
  jquery:`({value:document.querySelector('#datepicker')?.value,calendar:document.querySelector('#ui-datepicker-div .ui-datepicker-title')?.textContent,days:document.querySelectorAll('#ui-datepicker-div td[data-handler=selectDay]').length})`,
  codemirror:`({ready:typeof editor!=='undefined'&&!!editor?.getValue,value:typeof editor!=='undefined'&&editor?.getValue?editor.getValue():null,history:typeof editor!=='undefined'&&editor?.historySize?editor.historySize():null,rendered:document.querySelectorAll('.CodeMirror-code .CodeMirror-line').length})`,
  stopwatch:`({app:document.querySelector('#app')?.textContent.trim().slice(0,1000),buttons:Array.from(document.querySelectorAll('#app button')).map(x=>[x.textContent.trim(),x.className])})`,
- paint:`({canvas:Array.from(document.querySelectorAll('canvas')).map(c=>[c.width,c.height,c.className]),title:document.title,menus:document.querySelectorAll('[role=menuitem]').length})`,
+ paint:`(()=>{const c=document.querySelector('canvas.main-canvas');
+  const ready=!!c&&globalThis.__stasisScriptResults?.some(s=>s.src?.endsWith('/src/app.js')&&s.status==='ok')&&typeof current_history_node!=='undefined'&&current_history_node.name!=='App Not Loaded Properly - Please send a bug report.';
+  if(!ready)return {ready:false,canvas:!!c,menus:document.querySelectorAll('[role=menuitem]').length};
+  const r=c.getBoundingClientRect(),ctx=c.getContext('2d'),data=ctx.getImageData(0,0,c.width,c.height).data;
+  let hash=2166136261,black=0;
+  for(let i=0;i<data.length;i++){hash=Math.imul(hash^data[i],16777619);if(i%4===3&&data[i]===255&&data[i-1]===0&&data[i-2]===0&&data[i-3]===0)black++;}
+  let history=0;for(let n=current_history_node;n?.parent;n=n.parent){if(++history>4096)break;}
+  const sample=(x,y)=>Array.from(ctx.getImageData(x,y,1,1).data);
+  return {ready:true,hash:hash>>>0,black,width:c.width,height:c.height,rect:[r.x,r.y,r.width,r.height],
+    tool:selected_tool.id,strokeSize:stroke_size,history,historyName:current_history_node.name,
+    canvasIdentity:globalThis.__paintCanvasOriginal===c,first:sample(30,16),second:sample(30,40)};
+ })()`,
  osm:`(()=>{const map=document.querySelector('#map'),control=map?.querySelector('[aria-label="Zoom In"]'),hash=location.hash,parts=hash.match(/^#map=(\\d+)\\/([^/]+)\\/([^&]+)/);return {map:map?.className,zoom:parts?Number(parts[1]):null,center:parts?parts.slice(2):null,hash,control:!!control,tileUrls:Array.from(map?.querySelectorAll('.leaflet-tile')||[]).map(n=>n.getAttribute('src')).filter(Boolean).sort(),mapIdentity:!!globalThis.__osmMapOriginal&&__osmMapOriginal===map,controlIdentity:!!globalThis.__osmControlOriginal&&__osmControlOriginal===control}})()`,
  mermaid:`({editor:document.querySelectorAll('.monaco-editor,.cm-editor').length,svg:document.querySelectorAll('svg').length,textarea:document.querySelectorAll('textarea').length})`,
  markdown:`({editor:document.querySelectorAll('.monaco-editor,.cm-editor,.ace_editor').length,editable:document.querySelectorAll('[contenteditable=true],textarea').length,text:document.body.textContent.slice(0,250)})`,
@@ -71,6 +82,41 @@ export function action(e,name,second,pump){
   pump(12);
   return {clicked,before,after:state(e,name)};
  }
+ if(name==='paint'){
+  // The actual application reports unsupported WebGL. A user may dismiss
+  // that warning and use its real one-pixel Line tool. Do not pretend WebGL
+  // works or dispatch through an obscuring warning dialog.
+  const dismissed=e.eval(`(()=>{let count=0;
+    for(const w of Array.from(document.querySelectorAll('.window'))){
+      if(!w.textContent.includes('Failed to get WebGL context'))continue;
+      const ok=Array.from(w.querySelectorAll('button')).find(b=>b.textContent.trim()==='OK');
+      if(ok){ok.click();count++}
+    }
+    return count;
+  })()`);
+  const picked=e.eval(`(()=>{
+    if(Array.from(document.querySelectorAll('.window')).some(w=>w.textContent.includes('Failed to get WebGL context')))return false;
+    const tool=document.querySelector('.tool[title="Line"]');if(!tool)return false;
+    if(selected_tool.id!=='TOOL_LINE')tool.click();
+    return selected_tool.id==='TOOL_LINE';
+  })()`);
+  const before=state(e,name);
+  if(!picked||!before.ready||before.tool!=='TOOL_LINE'||before.strokeSize!==1||before.width<64||before.height<64||before.rect?.[2]<=0||before.rect?.[3]<=0)
+    return {why:'real paint app or one-pixel Line tool not ready',picked,dismissed,before};
+  const stroke=e.eval(`(()=>{
+    const c=document.querySelector('canvas.main-canvas'),r=c.getBoundingClientRect(),y=${second?40:16};
+    if(!${second})globalThis.__paintCanvasOriginal=c;
+    const point=(x,y)=>({pointerId:1,clientX:r.left+(x+0.5)*r.width/c.width,clientY:r.top+(y+0.5)*r.height/c.height});
+    const start=point(12,y),end=point(48,y);
+    const visible=p=>p.clientX>=0&&p.clientY>=0&&p.clientX<innerWidth&&p.clientY<innerHeight;
+    if(!visible(start)||!visible(end))return {pressed:false,why:'canvas stroke outside viewport'};
+    __stasisDispatchPointer(c,'pointerdown',start);
+    __stasisDispatchPointer(c,'pointermove',end);
+    __stasisDispatchPointer(c,'pointerup',point(48,y));
+    return {pressed:true,finished:!pointer_active};
+  })()`);
+  return {before,picked,dismissedWebGLWarnings:dismissed,stroke,after:state(e,name)};
+ }
  if(name==='stopwatch'){
   return e.eval(`(()=>{const btn=Array.from(document.querySelectorAll('#app button')).find(b=>${second?'/lap|split/i':'/^start$/i'}.test(b.textContent.trim()));if(!btn)return {why:'requested actual stopwatch button missing'};btn.click();return {button:btn.textContent.trim()}})()`);
  }
@@ -91,6 +137,15 @@ export function outcome(name,f,r){
      JSON.stringify(first.center)===JSON.stringify(a.center)&&JSON.stringify(a.center)===JSON.stringify(c.center)&&
      matchingTiles(a)&&matchingTiles(c)&&JSON.stringify(a.tileUrls)!==JSON.stringify(c.tileUrls)&&a.mapIdentity&&r.preActionState.mapIdentity&&
      r.preActionState.controlIdentity&&c.mapIdentity&&c.controlIdentity);
+ }
+ if(name==='paint'){
+   if ([...(f.steps||[]),...(r.steps||[])].some(x=>x.error)||f.before?.scripts?.some(x=>x.status==='error')||f.rejections?.rejections?.length||r.rejections?.rejections?.length)return false;
+   const black=v=>JSON.stringify(v)==='[0,0,0,255]',white=v=>JSON.stringify(v)==='[255,255,255,255]';
+   const first=f.action?.before;
+   return !!(first?.ready&&f.action?.picked&&r.action?.picked&&f.action?.stroke?.pressed&&f.action.stroke.finished&&r.action?.stroke?.pressed&&r.action.stroke.finished&&
+     a.canvasIdentity&&b.canvasIdentity&&c.canvasIdentity&&a.history===first.history+1&&c.history===a.history+1&&
+     white(first.first)&&white(first.second)&&black(a.first)&&white(a.second)&&black(c.first)&&black(c.second)&&
+     first.hash!==a.hash&&a.hash!==c.hash&&a.black>first.black&&c.black>a.black);
  }
  if(name==='2048')return !!(a.game&&c.game&&f.action?.key&&r.action?.key&&JSON.stringify(a.game)!==JSON.stringify(c.game)&&a.tiles.length&&c.tiles.length&&JSON.stringify(a.tiles)!==JSON.stringify(c.tiles));
  if(name==='lit'&&!(a.style?.fontSize==='24px'&&a.style.paddingLeft==='60px'&&a.style.width>0&&a.style.height>0&&a.style.adopted>0&&c.style?.fontSize==='24px'&&c.style.paddingLeft==='60px'&&c.style.width>0))return false;

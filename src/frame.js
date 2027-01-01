@@ -1,7 +1,7 @@
 // Explicit embedder navigation capture. No transport is supplied by Stasis.
 // All documents/resources returned by this callback must be public,
 // anonymously captured, and approved for embedding by the embedder.
-const LIMIT=512*1024;
+const LIMIT=512*1024, WORKER_LIMIT=16*1024*1024, WORKER_ITEM=8*1024*1024, DATA_LIMIT=8*1024*1024, DATA_ITEM=1024*1024;
 function url(value,fragments=false) {
   if(typeof value!=='string'||!value||Buffer.byteLength(value)>8192||/[\s\x00-\x1f\x7f\\]/.test(value))throw new TypeError('invalid frame URL');
   const u=new URL(value);
@@ -19,6 +19,51 @@ function resources(value) {
     if(typeof source!=='string'||Object.hasOwn(result,normalized))throw new TypeError('invalid or duplicate captured frame resource');
     result[normalized]=source;
   }
+  return result;
+}
+function workerResources(value) {
+  const result=resources(value);
+  if(Object.keys(result).length>32)throw new RangeError('captured frame worker resource count exceeded');
+  for(const source of Object.values(result))if(Buffer.byteLength(source)>WORKER_ITEM)throw new RangeError('captured frame worker script exceeds 8 MiB');
+  if(Buffer.byteLength(JSON.stringify(result))>WORKER_LIMIT)throw new RangeError('captured frame worker resources exceed 16 MiB');
+  return result;
+}
+// Exact anonymous 200 GET captures. No fetch or credential authority.
+function responseResources(value,documentUrl) {
+  if(value===undefined)return {};
+  if(!value||typeof value!=='object'||Array.isArray(value))throw new TypeError('invalid captured frame data responses');
+  const entries=Object.entries(value);
+  if(entries.length>64)throw new RangeError('captured frame data response count exceeded');
+  const result=Object.create(null);
+  for(const [key,response] of entries){
+    const address=url(key),canonical=address.href;
+    if(Object.hasOwn(result,canonical)||!response||typeof response!=='object'||url(response.url).href!==canonical||response.status!==200||
+       !Array.isArray(response.headers)||response.headers.length>64||typeof response.bodyBase64!=='string'||response.bodyBase64.length>Math.ceil(DATA_ITEM/3)*4)
+      throw new TypeError('invalid or redirected captured frame data response');
+    const bytes=Buffer.from(response.bodyBase64,'base64');
+    if(bytes.length>DATA_ITEM||bytes.toString('base64')!==response.bodyBase64)throw new TypeError('captured frame data body invalid or exceeds 1 MiB');
+    let allowOrigin=null,headerBytes=0;
+    const headers=[];
+    for(const pair of response.headers){
+      if(!Array.isArray(pair)||pair.length!==2||pair.some(v=>typeof v!=='string'||/[\x00-\x1f\x7f]/.test(v))||! /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(pair[0]))
+        throw new TypeError('invalid captured frame data response headers');
+      const [name,content]=pair,key=name.toLowerCase();
+      headerBytes+=Buffer.byteLength(name)+Buffer.byteLength(content);
+      if(headerBytes>65536)throw new RangeError('captured frame data response headers exceed limit');
+      if(key==='access-control-allow-origin'){
+        if(allowOrigin!==null)throw new TypeError('duplicate captured frame data CORS origin');
+        allowOrigin=content.trim();
+      }
+      if((key==='vary'&&/(?:cookie|authorization)/i.test(content))||(key==='cache-control'&&/\bprivate\b/i.test(content)))
+        throw new TypeError('captured frame data must be public and credential-independent');
+      // Do not surface cookies or encoding metadata for decoded bytes.
+      if(!['set-cookie','set-cookie2','content-encoding','transfer-encoding','content-length'].includes(key))headers.push([key,content]);
+    }
+    if(address.origin!==documentUrl.origin && allowOrigin!=='*' && allowOrigin!==documentUrl.origin)
+      throw new TypeError('captured frame data CORS origin not authorized');
+    result[canonical]={url:canonical,status:200,headers,allowOrigin,bodyBase64:response.bodyBase64};
+  }
+  if(Buffer.byteLength(JSON.stringify(result))>DATA_LIMIT)throw new RangeError('captured frame data response capacity exceeded');
   return result;
 }
 export function frameResolverHostEntry(allowedDocumentUrls,resolver) {
@@ -46,6 +91,12 @@ export function frameResolverHostEntry(allowedDocumentUrls,resolver) {
     if(mime!=='text/html')throw new TypeError('frame capture must be HTML');
     const capture={url:u.href,origin:u.origin,html:value.html,allowScripts:value.allowScripts===true,resources:resources(value.resources),stylesheets:resources(value.stylesheets)};
     if(Buffer.byteLength(JSON.stringify(capture))>LIMIT)throw new RangeError('frame capture exceeds 512 KiB');
+    // Optional, separate source bytes used only by frame-owned workers.
+    // Ordinary document and parser resources keep their 512 KiB bound.
+    if(value.workerResources!==undefined)capture.workerResources=workerResources(value.workerResources);
+    if(value.responseResources!==undefined)capture.responseResources=responseResources(value.responseResources,u);
+    if(Buffer.byteLength(JSON.stringify({workers:capture.workerResources||{},data:capture.responseResources||{}}))>WORKER_LIMIT)
+      throw new RangeError('combined frame worker and data capture exceeds 16 MiB');
     return capture;
   }};
 }

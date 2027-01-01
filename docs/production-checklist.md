@@ -48,8 +48,9 @@ API is an explicit follow-up, not a silent pass.
 
 ## Production engine hardening
 
-- [ ] Snapshot container bounds, exact guest/ABI/host policy checks, malformed
-  page and chain rejection, tenant-isolated warm pools and capacity accounting.
+- [x] Snapshot container bounds, exact guest/ABI/host policy checks, malformed
+  page and chain rejection, tenant-isolated warm pools and capacity accounting
+  (PR #20 merged, 169 JS and 119 Rust tests).
 - [ ] Explicit per-session resource admission and validated host deadlines;
   distinguish cooperative guest interruption from external process limits.
 - [ ] Bounded host bridges, isolation/negative tests and realistic load/snapshot

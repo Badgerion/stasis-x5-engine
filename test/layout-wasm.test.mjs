@@ -73,3 +73,47 @@ test('dynamic, small and large virtual viewport units resolve to the embedder vi
     assert.deepEqual([find(tree.children,'b').geometry.width,find(tree.children,'b').geometry.height],[Math.min(viewport.width,viewport.height)*.2,Math.max(viewport.width,viewport.height)*.1]);
   }
 });
+
+test('compact native style dictionary is lossless, with repeated and distinct styles',()=>{
+  const text='abc'.repeat(600),viewport={width:800,height:500};
+  const html='<style>body{--long-theme:'+text+';color:blue} .x{color:red}</style>'+
+    '<div id=outer>'+Array.from({length:140},(_,i)=>'<div class="'+(i%2?'x':'y')+'" style="margin-left:'+i+'px"><span>word</span></div>').join('')+
+    '<div><template shadowrootmode=open><span>shadow</span></template></div><template><i>inert</i></template></div>';
+  const full=layout([html,viewport,{}]).v;
+  const compact=layout([html,viewport,{compactStyles:true}]).v;
+  assert.ok(compact.styleTable?.pairs.length);
+  assert.ok(JSON.stringify(compact).length < JSON.stringify(full).length / 3,'wire transfer must actually reduce bytes');
+  const table=compact.styleTable;
+  const decode=n=>{
+    if(n.computedRef!==undefined){
+      n.computed=Object.fromEntries(table.styles[n.computedRef].map(id=>table.pairs[id]));
+      delete n.computedRef;
+    }
+    n.children?.forEach(decode);
+    if(n.shadow)decode(n.shadow);
+    if(n.template)decode(n.template);
+  };
+  compact.children.forEach(decode);
+  delete compact.styleTable;
+  assert.deepEqual(compact,full,'style dictionary may not lose geometry, text fragmentation, or declarations');
+});
+
+test('Monaco-scale inherited theme variables fit the existing bounded layout wire',()=>{
+  const count=1700,nodes=1700;
+  const declarations=Array.from({length:count},(_,i)=>['--vscode-theme-color-'+i,'rgba(20, 30, 40, 0.5)']);
+  const css=':root{'+declarations.map(([p,v])=>p+':'+v).join(';')+'} .row{display:block;width:90px;height:1px;color:var(--vscode-theme-color-1234)}';
+  const html='<style>'+css+'</style><main>'+Array.from({length:nodes},(_,i)=>'<div class=row id=row'+i+'></div>').join('')+'</main>';
+  const originalThemeBytes=JSON.stringify(Object.fromEntries(declarations)).length*nodes;
+  assert.ok(originalThemeBytes>64*1024*1024,'expanded inherited theme alone would exceed wire ceiling');
+  const result=layout([html,{width:800,height:500},{compactStyles:true}]);
+  assert.ok(result.v,result.e);
+  assert.ok(JSON.stringify(result).length<3*1024*1024,'dictionary must stay comfortably within limit without dropping declarations');
+  const row=find(result.v.children,'row1699');
+  const table=result.v.styleTable;
+  const values=Object.fromEntries(table.styles[row.computedRef].map(i=>table.pairs[i]));
+  assert.equal(row.geometry.width,90);
+  assert.equal(row.geometry.height,1);
+  assert.equal(values['--vscode-theme-color-1699'],'rgba(20, 30, 40, 0.5)');
+  assert.equal(values.color,'rgba(20, 30, 40, 0.5)');
+  assert.equal(find(result.v.children,'row0').computedRef,row.computedRef,'identical row style encoded once');
+});

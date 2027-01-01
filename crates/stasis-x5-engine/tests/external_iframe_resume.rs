@@ -70,3 +70,65 @@ fn actual_external_frame_cross_node_rust_node_with_new_navigation_authority() {
     "#,&[b.to_str().unwrap()]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn dedicated_frame_workers_and_pending_messages_cross_node_rust_node() {
+    let dir=std::env::temp_dir().join(format!("stasis-frame-workers-interop-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a=dir.join("node.bin");let b=dir.join("rust.bin");
+    node(r#"
+      import {createEngine,frameResolverHostEntry} from './src/index.js';import {writeFileSync} from 'node:fs';import assert from 'node:assert/strict';
+      const url='https://child.example/frame.html';
+      const host=frameResolverHostEntry([url],url=>({url,status:200,headers:[['content-type','text/html']],allowScripts:true,
+        html:'<script>globalThis.log=[];globalThis.binary=null;fetch("https://cdn.example/data.bin").then(r=>r.arrayBuffer()).then(b=>binary=Array.from(new Uint8Array(b)));globalThis.worker=new Worker("./worker.js");worker.onmessage=e=>log.push(e.data);worker.postMessage("first")</script>',
+        responseResources:{'https://cdn.example/data.bin':{url:'https://cdn.example/data.bin',status:200,headers:[['access-control-allow-origin','*']],bodyBase64:'AH+A/w=='}},
+        workerResources:{'https://child.example/worker.js':'let n=0;onmessage=e=>postMessage([++n,e.data])'}}));
+      const e=await createEngine({pool:false,host});e.runScripts([],'https://parent.example/');
+      e.eval(`globalThis.frame=document.createElement('iframe');frame.src=${JSON.stringify(url)};document.body.append(frame);`);
+      for(let i=0;i<6;i++)e.tick();
+      const id=e.eval('__stasisFrameIds()[0].id');assert.deepEqual(e.evalFrame(id,'log'),[[1,'first']]);assert.deepEqual(e.evalFrame(id,'binary'),[0,127,128,255]);
+      e.evalFrame(id,"globalThis.original=worker;worker.postMessage('queued')");writeFileSync(process.argv[1],e.snapshotFull());e.dispose();
+    "#,&[a.to_str().unwrap()]);
+    let bytes=std::fs::read(&a).unwrap();
+    let calls=Arc::new(Mutex::new(vec![]));let recorded=calls.clone();
+    let resolver=frame_resolver_host_entry(&[NEXT.into()],Arc::new(move|url|{
+        recorded.lock().unwrap().push(url.to_string());
+        Some(json!({"url":url,"status":200,"headers":[["content-type","text/html"]],"html":"<p>new</p>","allowScripts":true}))
+    })).unwrap();
+    let mut e=restore_engine(&[&bytes],None,host_table(vec![resolver]),system_clock()).unwrap();
+    let id=e.eval("__stasisFrameIds()[0].id").unwrap().as_u64().unwrap() as u32;
+    assert_eq!(e.eval_frame(id,"original===worker").unwrap(),json!(true));
+    for _ in 0..4 {e.tick().unwrap();}
+    assert_eq!(e.eval_frame(id,"log").unwrap(),json!([[1,"first"],[2,"queued"]]));
+    e.eval_frame(id,"globalThis.fromRustData=null;fetch('https://cdn.example/data.bin').then(r=>r.arrayBuffer()).then(b=>fromRustData=Array.from(new Uint8Array(b)));worker.postMessage('rust');true").unwrap();
+    for _ in 0..4 {e.tick().unwrap();}
+    assert_eq!(e.eval_frame(id,"log").unwrap(),json!([[1,"first"],[2,"queued"],[3,"rust"]]));
+    assert_eq!(e.eval_frame(id,"fromRustData").unwrap(),json!([0,127,128,255]));
+    assert!(calls.lock().unwrap().is_empty());
+    std::fs::write(&b,e.snapshot_full()).unwrap();e.dispose();
+    node(r#"
+      import {restoreEngine,frameResolverHostEntry} from './src/index.js';import {readFileSync} from 'node:fs';import assert from 'node:assert/strict';
+      let calls=0;const host=frameResolverHostEntry([],url=>{calls++;return null});
+      const e=await restoreEngine(readFileSync(process.argv[1]),{pool:false,host});
+      const id=e.eval('__stasisFrameIds()[0].id');assert.equal(e.evalFrame(id,'original===worker'),true);assert.deepEqual(e.evalFrame(id,'fromRustData'),[0,127,128,255]);
+      e.evalFrame(id,"worker.postMessage('node')");for(let i=0;i<4;i++)e.tick();
+      assert.deepEqual(e.evalFrame(id,'log'),[[1,'first'],[2,'queued'],[3,'rust'],[4,'node']]);assert.equal(calls,0);e.dispose();
+    "#,&[b.to_str().unwrap()]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn exact_anon_binary_frame_capture_host_cors_and_body_checks() {
+    let url="https://cdn.example/data.bin";
+    for (allow,body,expected) in [("*","AH+A/w==",true),("https://child.example","",true),("https://other.example","AA==",false),("*","YR==",false)]{
+        let resolver=frame_resolver_host_entry(&[CHILD.into()],Arc::new(move|u|{
+            Some(json!({"url":u,"status":200,"headers":[["content-type","text/html"]],"html":"<p>ok</p>","responseResources":{(url):{"url":url,"status":200,"headers":[["access-control-allow-origin",allow],["set-cookie","never"]],"bodyBase64":body}}}))
+        })).unwrap();
+        let response=(resolver.1)(&[json!(CHILD)]);
+        assert_eq!(response.is_ok(),expected,"{allow} {body}");
+        if let Ok(capture)=response {
+            assert_eq!(capture["responseResources"][url]["bodyBase64"],json!(body));
+            assert_eq!(capture["responseResources"][url]["headers"],json!([["access-control-allow-origin",allow]]));
+        }
+    }
+}

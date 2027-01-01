@@ -60,3 +60,25 @@ The first freezes a pending Blob-worker startup before any import. A distinct pr
 The cross-host Rust `classic_worker_import_resume` test exercises Node → Rust → fresh Node with a changed exact grant at each restore. Captured state persists but previously authorized script imports are denied on future calls unless the current host grants them.
 
 The native guest artifact is reproducible with the shipped `guest/build.sh` and WASI SDK 35. Because the guest binary and bootstrap change, previously issued snapshots fail closed on guest-image fingerprint mismatch; no in-place snapshot migration is implied.
+
+### Bounded queue-pressure relief
+
+A normal cooperative host tick still advances one task and at most one
+outgoing event per active worker. Native queue counts and byte/realm limits
+are unchanged. When any worker/frame inbox or outbox reaches 32 queued
+messages, the Node and Rust hosts may run up to eight additional worker
+checkpoint calls around the normal tick. Each checkpoint is a separate
+guest eval, including its native Promise microtask drain. This preserves
+task ordering and avoids invoking worker callbacks reentrantly during a
+`postMessage` clone/transfer transaction. The pressure pump distinguishes each owned child's inbox and outbox.
+A pressured inbox consumes worker work before dispatching an outgoing
+parent callback that might enqueue more messages; a pressured outbox
+drains outgoing events before starting another producer task. If relief
+made progress but the queue remains at least half full (64 entries), the
+host returns a bounded pressure-only turn and defers ordinary producer
+timers to its next tick. A no-progress turn may run normal tasks needed
+for startup or network/timer readiness. It neither loops unboundedly
+nor raises queue limits. The pressure value
+is read through a trusted host WASM export; it is not exposed to page or
+worker JavaScript. An individual over-quota synchronous producer burst
+still fails normally.

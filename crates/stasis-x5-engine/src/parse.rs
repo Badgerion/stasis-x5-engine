@@ -5,13 +5,13 @@
 //! The guest stays authoritative for mutation, listeners, and snapshots,
 //! so the snapshot format and dirty-page diff are unchanged.
 
-use crate::native::css::{compute_document_styles_scoped_with_viewport, initial_value, ComputedStyleMap, CORE_PROPERTIES};
+use crate::native::css::{compute_document_styles_scoped_shared, initial_value, CascadedStyles, CustomStyle, CORE_PROPERTIES};
 use crate::native::dom::{Document, Namespace, NodeId, NodeKind, QuirksMode, Doctype};
 use crate::native::html::parse_document;
 use crate::native::layout::{layout_document, ColumnRule, Geometry, LayoutTree, TextFragment, Viewport};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TransferNode {
@@ -26,6 +26,8 @@ pub struct TransferNode {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub computed: Option<BTreeMap<String, String>>,
+    #[serde(rename = "computedRef", skip_serializing_if = "Option::is_none")]
+    pub computed_ref: Option<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<TransferNode>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,6 +49,8 @@ pub struct TransferTree {
     pub quirks: &'static str,
     pub node_count: usize,
     pub children: Vec<TransferNode>,
+    #[serde(rename = "styleTable", skip_serializing_if = "Option::is_none")]
+    pub style_table: Option<TransferStyleTable>,
     /// External stylesheet hrefs the host resolver supplied, in order.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub stylesheets: Vec<String>,
@@ -54,6 +58,84 @@ pub struct TransferTree {
     pub stylesheet_sources: BTreeMap<String, String>,
     pub viewport: Viewport,
     pub document_height: f64,
+}
+
+/// Optional compact transfer dictionary. Pairs and full computed styles are
+/// deduplicated independently, in stable tree traversal order. The native
+/// public parse API defaults to the original expanded transfer.
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferStyleTable {
+    pub pairs: Vec<(String, String)>,
+    pub styles: Vec<Vec<usize>>,
+}
+
+impl TransferTree {
+    /// Consume duplicate maps before serializing the host response. This
+    /// encodes even near-identical styles efficiently when they share long
+    /// custom properties, e.g. a theme or embedded CSS asset.
+    pub fn compact_styles(&mut self) {
+        if self.style_table.is_some() { return; }
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut pair_ids: HashMap<(String, String), usize> = HashMap::new();
+        let mut styles = Vec::new();
+        let mut style_ids = HashMap::new();
+        fn visit(node: &mut TransferNode, pairs: &mut Vec<(String,String)>,
+            pair_ids: &mut HashMap<(String,String),usize>, styles: &mut Vec<Vec<usize>>,
+            style_ids: &mut HashMap<Vec<usize>,usize>) {
+            if let Some(computed) = node.computed.take() {
+                let ids: Vec<_> = computed.into_iter().map(|pair| {
+                    *pair_ids.entry(pair.clone()).or_insert_with(|| {
+                        let id=pairs.len(); pairs.push(pair); id
+                    })
+                }).collect();
+                node.computed_ref=Some(*style_ids.entry(ids.clone()).or_insert_with(|| {
+                    let id=styles.len(); styles.push(ids); id
+                }));
+            }
+            for child in &mut node.children { visit(child,pairs,pair_ids,styles,style_ids); }
+            if let Some(template)=&mut node.template { visit(template,pairs,pair_ids,styles,style_ids); }
+            if let Some(shadow)=&mut node.shadow { visit(shadow,pairs,pair_ids,styles,style_ids); }
+        }
+        for child in &mut self.children { visit(child,&mut pairs,&mut pair_ids,&mut styles,&mut style_ids); }
+        if !styles.is_empty() { self.style_table=Some(TransferStyleTable { pairs, styles }); }
+    }
+}
+
+/// Build the compact dictionary directly from shared cascade maps. A
+/// large inherited custom-property map is encoded once per identity, not
+/// cloned and rehashed for every descendant.
+#[derive(Default)]
+struct StyleEncoder {
+    pairs: Vec<(String,String)>,
+    pair_ids: HashMap<(String,String),usize>,
+    styles: Vec<Vec<usize>>,
+    style_ids: HashMap<Vec<usize>,usize>,
+    custom_ids: HashMap<usize,Vec<usize>>,
+}
+impl StyleEncoder {
+    fn pair(&mut self,p:&str,v:&str)->usize {
+        let key=(p.to_string(),v.to_string());
+        *self.pair_ids.entry(key.clone()).or_insert_with(||{
+            let id=self.pairs.len(); self.pairs.push(key); id
+        })
+    }
+    fn style(&mut self,ordinary:&BTreeMap<String,String>,custom:Option<&CustomStyle>)->usize {
+        let mut ids=if let Some(custom)=custom {
+            let key=CustomStyle::as_ptr(custom) as usize;
+            if !self.custom_ids.contains_key(&key) {
+                let ids=custom.iter().map(|(p,v)|self.pair(p,v)).collect();
+                self.custom_ids.insert(key,ids);
+            }
+            self.custom_ids[&key].clone()
+        } else { Vec::new() };
+        ids.extend(ordinary.iter().map(|(p,v)|self.pair(p,v)));
+        *self.style_ids.entry(ids.clone()).or_insert_with(||{
+            let id=self.styles.len(); self.styles.push(ids); id
+        })
+    }
+    fn finish(self)->Option<TransferStyleTable>{
+        if self.styles.is_empty(){None}else{Some(TransferStyleTable {pairs:self.pairs,styles:self.styles})}
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -77,15 +159,16 @@ fn namespace_name(ns: Namespace) -> Option<&'static str> {
 fn convert(
     doc: &Document,
     id: NodeId,
-    styles: Option<&ComputedStyleMap>,
+    styles: Option<&CascadedStyles>,
     layout: Option<&LayoutTree>,
     count: &mut usize,
+    encoder: &mut Option<StyleEncoder>,
 ) -> Option<TransferNode> {
     *count += 1;
     let node = doc.get(id)?;
     let children: Vec<TransferNode> = doc
         .children(id).into_iter()
-        .filter_map(|child| convert(doc, child, styles, layout, count))
+        .filter_map(|child| convert(doc, child, styles, layout, count,encoder))
         .collect();
     let base = TransferNode {
         kind: "element",
@@ -94,6 +177,7 @@ fn convert(
         attributes: Vec::new(),
         text: None,
         computed: None,
+        computed_ref: None,
         children,
         template: None,
         shadow: None,
@@ -129,16 +213,25 @@ fn convert(
             // Native computed cascade, including initial values and custom properties.
             // Do not let a second guest-side cascade override it.
             let tag = doc.resolve(data.name);
-            let computed = styles.and_then(|map| map.get(&id)).map(|style| style.iter()
+            let mut computed = styles.and_then(|map| map.ordinary.get(&id)).map(|style| style.iter()
                 .filter(|(prop,value)| prop.as_str()=="display" || !CORE_PROPERTIES.contains(&prop.as_str()) || initial_value(prop,tag).as_deref() != Some(value.as_str()))
-                .map(|(p,v)|(p.clone(),v.clone())).collect());
+                .map(|(p,v)|(p.clone(),v.clone())).collect::<BTreeMap<_,_>>());
+            let custom=styles.and_then(|map|map.custom.get(&id));
+            let computed_ref=if let Some(encoder)=encoder.as_mut() {
+                computed.take().map(|ordinary|encoder.style(&ordinary,custom))
+            }else{
+                if let (Some(ordinary),Some(custom))=(&mut computed,custom) {
+                    ordinary.extend(custom.iter().map(|(p,v)|(p.clone(),v.clone())));
+                }
+                None
+            };
             let template = data
                 .template_contents
-                .and_then(|contents| convert(doc, contents, styles, layout, count))
+                .and_then(|contents| convert(doc, contents, styles, layout, count,encoder))
                 .map(Box::new);
             let shadow = data
                 .shadow_contents
-                .and_then(|contents| convert(doc, contents, styles, layout, count))
+                .and_then(|contents| convert(doc, contents, styles, layout, count,encoder))
                 .map(Box::new);
             let shadow_mode = data.shadow_mode.clone();
             TransferNode {
@@ -151,6 +244,7 @@ fn convert(
                     .map(|attr| (doc.resolve(attr.name).to_string(), attr.value.clone()))
                     .collect(),
                 computed,
+                computed_ref,
                 template,
                 shadow,
                 shadow_mode,
@@ -255,7 +349,7 @@ pub fn parse_html_transfer_options(
     resolver: Option<&mut StylesheetResolver>,
 ) -> TransferTree {
     let doc = parse_document(html);
-    transfer_document(&doc, options, resolver, None)
+    transfer_document(&doc, options, resolver, None,false)
 }
 
 /// CSSOM-only data belongs to the live transfer protocol, not the DOM arena.
@@ -265,7 +359,7 @@ struct LiveCss {
     adopted: Vec<(Option<NodeId>, String)>,
 }
 
-fn transfer_document(doc: &Document, options: TransferOptions, resolver: Option<&mut StylesheetResolver>, live_css: Option<&LiveCss>) -> TransferTree {
+fn transfer_document(doc: &Document, options: TransferOptions, resolver: Option<&mut StylesheetResolver>, live_css: Option<&LiveCss>,compact_styles:bool) -> TransferTree {
     let mut loaded: Vec<String> = Vec::new();
     let mut stylesheet_sources = BTreeMap::new();
     let mut resolver = resolver;
@@ -324,22 +418,23 @@ fn transfer_document(doc: &Document, options: TransferOptions, resolver: Option<
             }
             sheets
         };
-        Some(compute_document_styles_scoped_with_viewport(doc, sheets, options.viewport))
+        Some(compute_document_styles_scoped_shared(doc, sheets, options.viewport))
     } else {
         None
     };
     let layout = if options.layout {
-        styles.as_ref().map(|styles| layout_document(&doc, styles, options.viewport))
+        styles.as_ref().map(|styles| layout_document(&doc, &styles.ordinary, options.viewport))
     } else {
         None
     };
     let document_height = layout.as_ref().map(|tree| tree.document_height).unwrap_or(0.0);
     let transfer_styles = if options.with_styles { styles.as_ref() } else { None };
     let mut count = 0usize;
+    let mut encoder=compact_styles.then(StyleEncoder::default);
     let children: Vec<TransferNode> = doc
         .children(doc.root())
         .into_iter()
-        .filter_map(|child| convert(&doc, child, transfer_styles, layout.as_ref(), &mut count))
+        .filter_map(|child| convert(&doc, child, transfer_styles, layout.as_ref(), &mut count,&mut encoder))
         .collect();
     TransferTree {
         quirks: match doc.quirks_mode() {
@@ -349,6 +444,7 @@ fn transfer_document(doc: &Document, options: TransferOptions, resolver: Option<
         },
         node_count: count,
         children,
+        style_table: encoder.and_then(StyleEncoder::finish),
         stylesheets: loaded,
         stylesheet_sources,
         viewport: options.viewport,
@@ -768,7 +864,7 @@ pub fn relayout_transfer(args: &[Value], options: TransferOptions, resolver: Opt
         let doc = crate::native::html::parse_inert_document(html)?;
         return Ok(transfer_document(&doc, TransferOptions {
             with_styles: false, layout: false, ..options
-        }, None, None));
+        }, None, None,false));
     }
     let mut opts = options;
     if let Some(viewport) = args.get(1) {
@@ -794,11 +890,12 @@ pub fn relayout_transfer(args: &[Value], options: TransferOptions, resolver: Opt
         guest_sheets.get(href).cloned()
             .or_else(|| resolver.as_mut().and_then(|r| r(href)))
     };
+    let compact_styles=args.get(2).and_then(|v|v.get("compactStyles")).and_then(Value::as_bool)==Some(true);
     let tree = if let Some(html) = input.as_str() {
-        parse_html_transfer_options(html, opts, Some(&mut resolve))
+        transfer_document(&parse_document(html),opts,Some(&mut resolve),None,compact_styles)
     } else {
         let (doc, css)=live_document(input)?;
-        transfer_document(&doc, opts, Some(&mut resolve), Some(&css))
+        transfer_document(&doc, opts, Some(&mut resolve), Some(&css),compact_styles)
     };
     Ok(tree)
 }
@@ -832,7 +929,7 @@ impl crate::engine::Engine {
         let cached = payload.get("stylesheets").and_then(Value::as_object);
         let mut resolve = |href: &str| resolver.as_mut().and_then(|r| r(href))
             .or_else(|| cached.and_then(|m| m.get(href)).and_then(Value::as_str).map(str::to_owned));
-        let tree = transfer_document(&doc, opts, Some(&mut resolve), Some(&css));
+        let tree = transfer_document(&doc, opts, Some(&mut resolve), Some(&css),true);
         self.eval(&apply_geometry_js(&tree))
     }
 }

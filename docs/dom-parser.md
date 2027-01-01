@@ -138,3 +138,21 @@ requires same-origin worker imports, so the real worker rejects with
 make that test pass. Explicit host-authorized cross-origin worker
 script dependencies remain a distinct compatibility task. The normal
 Dillinger draft-metadata gate is separate and does not claim editor parity.
+
+### Compact transfer of repeated computed styles
+
+Live relayout and the Node engine's initial native document load request
+`compactStyles: true`. The same native cascade and geometry calculation
+run as before; only the transport changes. The transfer may carry a
+`styleTable` with a dictionary of `[property,value]` pairs and a list of
+styles (arrays of pair indices); each styled node has a `computedRef` into
+that list. The guest stores immutable maps shared only by nodes with identical
+computed values. Each public CSSOM declaration remains independent. The
+dictionary is derived anew on each layout call; the snapshot retains the
+ordinary guest-owned references, never host state. Native cascade shares
+inherited custom-property maps and encodes each such map once rather than
+cloning thousands of theme properties per descendant. Custom layout providers may ignore the
+option and keep returning the original expanded `computed` maps.
+Standalone `nativeLayout()` and Rust's public parse transfer keep the
+expanded representation by default. The 16 MiB input and 64 MiB output
+limits are unchanged; this is lossless deduplication, not truncation.

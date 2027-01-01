@@ -76,3 +76,49 @@ test('layout skips detached and same-value writes without skipping MutationObser
     assert.equal(calls,restoredCalls+2,'insertion of formerly detached content invalidates');
   }finally{if(r)r.dispose();else e.dispose()}
 });
+
+test('compact live layout supports legacy providers and preserves independent CSSOM declarations after restore',async()=>{
+  const calls=[];
+  const provider=(tree,viewport,extras)=>{
+    calls.push(extras.compactStyles);
+    return nativeLayout(tree,viewport,extras);
+  };
+  const e=await createEngine({layoutProvider:provider,pool:false});
+  let r;
+  try{
+    e.loadNativeDocument('<style>body{--theme:dodgerblue;color:red} span{display:inline-block;width:40px}</style><span id=a>one</span><span id=b>two</span>',{viewport:{width:800,height:500}});
+    e.eval("globalThis.a=document.getElementById('a');globalThis.b=document.getElementById('b')");
+    assert.equal(e.eval("a._computedStyle===b._computedStyle&&Object.isFrozen(a._computedStyle)&&getComputedStyle(a)!==getComputedStyle(b)"),true);
+    assert.deepEqual(e.eval("[getComputedStyle(a).getPropertyValue('--theme'),getComputedStyle(b).color,a.offsetWidth]"),['dodgerblue','rgb(255, 0, 0)',40]);
+    e.eval("a.style.width='60px'");
+    assert.deepEqual(e.eval("[a.offsetWidth,b.offsetWidth]"),[60,40]);
+    assert.deepEqual(calls,[true,true]);
+    const bytes=e.snapshotFull();
+    e.dispose();
+    r=await restoreEngine(bytes,{layoutProvider:(tree,viewport,extras)=>nativeLayout(tree,viewport,{...extras,compactStyles:false}),pool:false});
+    assert.equal(r.eval("a===document.getElementById('a')&&getComputedStyle(a)!==getComputedStyle(b)"),true);
+    r.eval("document.body.style.setProperty('--theme','coral')");
+    assert.deepEqual(r.eval("[getComputedStyle(a).getPropertyValue('--theme'),getComputedStyle(b).getPropertyValue('--theme'),a.offsetWidth,b.offsetWidth]"),['coral','coral',60,40]);
+  }finally{if(r)r.dispose();else if(!e.poisoned)e.dispose()}
+});
+
+test('Window identity and typed ResizeObserver records preserve native dimensions and live restoration',async()=>{
+  const e=await createEngine({pool:false});
+  e.loadNativeDocument('<div id=a style="width:100px;height:40px"></div>');
+  assert.deepEqual(e.eval('[window instanceof Window,document.defaultView instanceof Window,({}) instanceof Window]'),[true,true,false]);
+  assert.throws(()=>e.eval('new Window()'),/Illegal constructor/);
+  assert.throws(()=>e.eval('new ResizeObserverEntry()'),/Illegal constructor/);
+  assert.throws(()=>e.eval('new ResizeObserverSize()'),/Illegal constructor/);
+  e.eval(`globalThis.a=document.getElementById('a');
+    globalThis.records=[];globalThis.ro=new ResizeObserver(entries=>records.push(entries[0]));
+    ro.observe(a)`);
+  const read='records.map(x=>[x instanceof ResizeObserverEntry,x.target===a,x.contentRect.width,x.contentBoxSize[0] instanceof ResizeObserverSize,x.contentBoxSize[0].inlineSize,x.borderBoxSize[0].inlineSize,Object.isFrozen(x.contentBoxSize)])';
+  assert.deepEqual(e.eval(read),[[true,true,100,true,100,100,true]]);
+  const snap=e.snapshotFull();e.dispose();
+  const r=await restoreEngine(snap,{pool:false});
+  assert.equal(r.eval('window instanceof Window'),true);
+  assert.deepEqual(r.eval(read),[[true,true,100,true,100,100,true]]);
+  r.eval("a.style.width='160px';a.getBoundingClientRect()");
+  assert.deepEqual(r.eval(read),[[true,true,100,true,100,100,true],[true,true,160,true,160,160,true]]);
+  r.dispose();
+});

@@ -128,3 +128,165 @@ test('dynamic stylesheet load applies actual authorized CSS after restore',async
     assert.notEqual(r.eval("document.querySelector('#box').getBoundingClientRect().width"),137);
   }finally{r.dispose()}
 });
+
+test('scoped selectors retain the context root for child combinators, matches and closest',async()=>{
+  const e=await createEngine({pool:false});
+  e.eval(`
+    document.body.innerHTML='<section id="root"><div class="item" id="one"></div><div id="two"><span class="item" id="nested"></span></div></section><span class="item" id="outside"></span>';
+    globalThis.root=document.getElementById('root');
+    globalThis.frag=document.createDocumentFragment();const f=document.createElement('span');f.id='frag-item';frag.append(f);
+    globalThis.selectorProof=()=>[
+      root.querySelectorAll(':scope > .item').map(x=>x.id),
+      root.querySelectorAll(':scope .item').map(x=>x.id),
+      root.querySelectorAll(':scope > #two > .item, :scope > #one').map(x=>x.id),
+      root.querySelectorAll(':scope > #outside').length,
+      root.matches(':scope'),root.matches('body :scope'),root.closest(':scope')===root,
+      root.closest(':scope > body')===null,
+      document.querySelector(':scope')===document.documentElement,
+      frag.querySelector(':scope > span')===frag.firstChild
+    ];`);
+  const expected=[['one'],['one','nested'],['one','nested'],0,true,true,true,true,true,true];
+  assert.deepEqual(e.eval('selectorProof()'),expected);
+  const bytes=e.snapshotFull();e.dispose();
+  const r=await restoreEngine(bytes,{pool:false});
+  try {
+    assert.deepEqual(r.eval('selectorProof()'),expected);
+    r.eval("root.firstElementChild.remove()");
+    assert.deepEqual(r.eval("root.querySelectorAll(':scope > .item').map(x=>x.id)"),[]);
+  } finally{r.dispose();}
+});
+
+test('top-level window relationships are real aliases and isolated frames keep their own proxy',async()=>{
+ const e=await createEngine({pool:false});
+ e.runScripts([],'https://parent.example/');
+ assert.deepEqual(e.eval('[window===self,window===parent,window===top,frameElement===null,document.defaultView===window]'),[true,true,true,true,true]);
+ e.eval(`
+   const f=document.createElement('iframe');
+   f.setAttribute('sandbox','allow-scripts');f.srcdoc='<button>child</button>';
+   document.body.append(f);
+ `);
+ for(let i=0;i<3;i++)e.tick();
+ const id=e.eval('__stasisFrameIds()[0].id');
+ const frameProof="[parent===top,parent!==window,frameElement===null,typeof parent.document,Object.getOwnPropertyDescriptor(window,'parent').configurable]";
+ assert.deepEqual(e.evalFrame(id,frameProof),[true,true,true,'undefined',false]);
+ const bytes=e.snapshotFull();e.dispose();
+ const r=await restoreEngine(bytes,{pool:false});
+ try{
+  assert.deepEqual(r.eval('[window===parent,window===top,frameElement===null]'),[true,true,true]);
+  assert.deepEqual(r.evalFrame(id,frameProof),[true,true,true,'undefined',false]);
+ }finally{r.dispose();}
+});
+
+test('base URI resolves from live first HTML base without rescanning on repeated URL reflection',async()=>{
+  const e=await createEngine({pool:false});
+  e.loadNativeDocument('<head><base href="/first/"></head><body><a id=a href="x">x</a></body>');
+  e.configureNetwork(new NetworkPolicy('https://app.example/doc/page','base-url-cache'));
+  try{
+    assert.equal(e.eval("document.querySelector('#a').href"),'https://app.example/first/x');
+    assert.deepEqual(e.eval(`(()=>{
+      const first=document.querySelector('base'),a=document.querySelector('#a'),second=document.createElement('base');
+      second.href='/second/';document.head.append(second);
+      const out=[a.href];document.head.insertBefore(second,first);out.push(a.href);
+      second.removeAttribute('href');out.push(a.href);
+      second.href='/new-first/';out.push(a.href);second.remove();out.push(a.href);
+      first.setAttribute('href','relative/');out.push(a.href);
+      history.replaceState({},'','/another/page');out.push(a.href);
+      first.remove();out.push(a.href);
+      const shadow=document.createElement('div');document.body.append(shadow);
+      shadow.attachShadow({mode:'open'}).innerHTML='<base href="https://ignored.example/">';
+      const t=document.createElement('template');t.innerHTML='<base href="https://ignored.example/">';
+      document.body.append(t);out.push(a.href);
+      const detached=document.implementation.createHTMLDocument('inert');
+      detached.head.innerHTML='<base href="https://detached.example/">';
+      const b=detached.createElement('a');b.href='x';detached.body.append(b);out.push(b.href,a.href);
+      document.head.append(document.adoptNode(detached.head.querySelector('base')));out.push(a.href,b.href);
+      globalThis.originalLink=a;
+      return out;
+    })()`),['https://app.example/first/x','https://app.example/second/x','https://app.example/first/x',
+      'https://app.example/new-first/x','https://app.example/first/x','https://app.example/doc/relative/x',
+      'https://app.example/another/relative/x','https://app.example/another/x','https://app.example/another/x',
+      'https://detached.example/x','https://app.example/another/x','https://detached.example/x','x']);
+    // URL reflection is an internal browser operation; a page override of
+    // querySelector cannot change the document's actual base candidate.
+    assert.equal(e.eval("document.querySelector=()=>{throw Error('unexpected selector scan')};originalLink.href"),'https://detached.example/x');
+    const snapshot=e.snapshotFull();e.dispose();
+    const r=await restoreEngine(snapshot,{pool:false});
+    try{
+      assert.equal(r.eval('originalLink.href'),'https://detached.example/x');
+      r.eval("delete document.querySelector;document.head.innerHTML='<base href=\"/restored/\">'");
+      assert.equal(r.eval('originalLink.href'),'https://app.example/restored/x');
+      r.loadNativeDocument('<a id=next href="next">next</a>');
+      assert.equal(r.eval("document.querySelector('#next').href"),'https://app.example/another/next');
+    }finally{r.dispose()}
+  }finally{e.dispose()}
+});
+
+test('element relative scrollBy uses live geometry and retains clamped scroll across snapshots',async()=>{
+ const e=await createEngine({pool:false});
+ e.loadNativeDocument('<!doctype html><style>#s {width:80px;height:50px;overflow:auto} #child {width:260px;height:230px}</style><div id="s"><div id="child"></div></div>',{viewport:{width:400,height:300}});
+ e.eval("globalThis.sc=document.querySelector('#s');globalThis.child=document.querySelector('#child');globalThis.origin=child.getBoundingClientRect().toJSON()");
+ const bounds=e.eval('[sc.scrollWidth-sc.clientWidth,sc.scrollHeight-sc.clientHeight]');
+ assert.ok(bounds[0]>=60&&bounds[1]>=60);
+ e.eval('sc.scrollBy({left:23,top:37,behavior:"instant"})');
+ assert.deepEqual(e.eval('[sc.scrollLeft,sc.scrollTop,origin.x-child.getBoundingClientRect().x,origin.y-child.getBoundingClientRect().y]'),[23,37,23,37]);
+ e.eval('sc.scrollBy(-5,100000)');
+ assert.deepEqual(e.eval('[sc.scrollLeft,sc.scrollTop]'),[18,bounds[1]]);
+ const bytes=e.snapshotFull();e.dispose();
+ const r=await restoreEngine(bytes,{pool:false});
+ try{
+  assert.deepEqual(r.eval('[sc.scrollLeft,sc.scrollTop]'),[18,bounds[1]]);
+  r.eval('sc.scrollBy({left:11})');
+  assert.deepEqual(r.eval('[sc.scrollLeft,sc.scrollTop]'),[29,bounds[1]]);
+  r.eval('sc.scroll({left:0,top:0})');
+  assert.deepEqual(r.eval('[sc.scrollLeft,sc.scrollTop]'),[0,0]);
+ }finally{r.dispose();}
+});
+
+test('inline CSSStyleDeclaration retains priority, valid writes and actual native cascade across restore',async()=>{
+  const e=await createEngine({pool:false});
+  e.loadNativeDocument('<style>#box {width:41px !important;height:10px}</style><div id="box" style="width:120px !important; width:80px; --Theme: Blue; background-image:url(\'data:x;y\')"></div>');
+  try{
+    assert.deepEqual(e.eval(`(()=>{
+      const b=document.querySelector('#box'),s=b.style;
+      globalThis.box=b;globalThis.styleRef=s;
+      return [s.getPropertyValue('width'),s.getPropertyPriority('width'),s.getPropertyValue('--Theme'),s.getPropertyValue('--theme'),s.backgroundImage,b.offsetWidth]
+    })()`),['120px','important','Blue','','url(\'data:x;y\')',120]);
+    assert.deepEqual(e.eval(`(()=>{
+      const s=box.style;s.setProperty('width','140px','IMPORTANT');
+      s.setProperty('width','10px','invalid');s.setProperty('width','20px !important');
+      return [s.width,s.getPropertyPriority('width'),box.offsetWidth,box.getAttribute('style').includes('width: 140px !important')]
+    })()`),['140px','important',140,true]);
+    const snap=e.snapshotFull();e.dispose();
+    const r=await restoreEngine(snap,{pool:false});
+    try{
+      assert.deepEqual(r.eval('[box.style===styleRef,box.style.getPropertyPriority("width"),box.offsetWidth]'),[true,'important',140]);
+      assert.deepEqual(r.eval("box.style.width='160px'; [box.style.getPropertyPriority('width'),box.offsetWidth]"),['',41]);
+      assert.deepEqual(r.eval("box.style.cssText='width:180px ! important;opacity:.8;'; [box.style.getPropertyPriority('width'),box.offsetWidth]"),['important',180]);
+      assert.deepEqual(r.eval("box.style.removeProperty('width'); [box.style.getPropertyValue('width'),box.style.getPropertyPriority('width'),box.offsetWidth]"),['','',41]);
+      r.eval("box.setAttribute('style','width:200px !important');box.removeAttribute('style')");
+      assert.deepEqual(r.eval("[box.style.getPropertyValue('width'),box.style.getPropertyPriority('width'),box.offsetWidth]"),['','',41]);
+    }finally{r.dispose()}
+  }finally{e.dispose()}
+});
+
+test('queueMicrotask stays bound to native scheduling when a polyfill replaces Promise and then',async()=>{
+  const e=await createEngine({pool:false,clock:()=>0});
+  e.eval(`
+    globalThis.results=[];
+    const nativePromise=Promise;
+    nativePromise.prototype.then=function(){throw Error('public then replaced')};
+    globalThis.Promise=class ReplacementPromise{
+      static resolve(){throw Error('public Promise.resolve replaced')}
+    };
+    queueMicrotask(()=>{results.push('first');queueMicrotask(()=>results.push('nested'))});
+    setTimeout(()=>queueMicrotask(()=>results.push('restored')),0);
+  `);
+  assert.deepEqual(e.eval('results'),['first','nested']);
+  assert.equal(e.eval("(()=>{try{queueMicrotask(1)}catch(e){return e.name}})()"),'TypeError');
+  const snap=e.snapshotFull();e.dispose();
+  const r=await restoreEngine(snap,{pool:false,clock:()=>0});
+  assert.deepEqual(r.eval('results'),['first','nested']);
+  r.tick();
+  assert.deepEqual(r.eval('results'),['first','nested','restored']);
+  r.dispose();
+});

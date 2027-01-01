@@ -295,3 +295,59 @@ test('classic worker import attempt limit survives snapshots and module workers 
   assert.equal(hits,256);
  }finally{e.dispose();}
 });
+
+test('bounded worker pressure relief preserves FIFO and microtask checkpoints across restore',async()=>{
+ let e=await tab({clock:()=>0,pool:false});
+ try{
+  register(e,{'pressure.js':"onmessage=({data})=>{postMessage([data,'direct']);Promise.resolve().then(()=>postMessage([data,'microtask']));}"});
+  e.eval("globalThis.events=[];globalThis.w=new Worker('pressure.js');w.onmessage=e=>events.push(e.data);for(let i=0;i<80;i++)w.postMessage(i)");
+  assert.equal(e.eval('events.length'),0,'worker callback is never reentrant in postMessage');
+  const bytes=e.snapshotFull();e.dispose();e=await restoreEngine(bytes,{clock:()=>0,pool:false});
+  assert.equal(e._inst.ex.stasis_worker_pressure(),80);
+  const work=e.tick();
+  assert.ok(work>1&&work<=18,'bounded extra separate checkpoints, not unbounded draining');
+  assert.ok(e._inst.ex.stasis_worker_pressure()<80);
+  for(let i=0;i<220&&e.eval('events.length')<160;i++)e.tick();
+  const expected=Array.from({length:80},(_,i)=>[[i,'direct'],[i,'microtask']]).flat();
+  assert.deepEqual(e.eval('events'),expected);
+  assert.equal(e._inst.ex.stasis_worker_pressure(),0);
+  assert.equal(e.eval('typeof stasis_worker_pressure'),'undefined','trusted pressure export is not a page capability');
+ }finally{e.dispose()}
+});
+
+test('cooperative pressure relief catches up with recurring main-page producer bursts without raising caps',async()=>{
+ let time=0,e=await tab({clock:()=>time,pool:false});
+ try{
+  register(e,{'echo.js':"onmessage=({data})=>postMessage(data);"});
+  e.eval("globalThis.events=[];globalThis.w=new Worker('echo.js');w.onmessage=e=>events.push(e.data);globalThis.sent=0;globalThis.producer=setInterval(()=>{for(let n=0;n<8;n++)w.postMessage(sent++)},1)");
+  for(let i=0;i<180&&e.eval('sent')<360;i++){time++;e.tick();}
+  const sent=e.eval("clearInterval(producer);sent");
+  assert.equal(sent,360);
+  for(let i=0;i<200&&e.eval('events.length')<sent;i++)e.tick();
+  assert.deepEqual(e.eval('events'),Array.from({length:sent},(_,i)=>i));
+  assert.equal(e._inst.ex.stasis_worker_pressure(),0);
+  assert.throws(()=>e.eval("for(let i=0;i<129;i++)w.postMessage(i)"),/worker message queue limit exceeded/,'single-task over-quota burst still fails');
+ }finally{e.dispose()}
+});
+
+test('full inbox gets headroom before outgoing callbacks and due main timer producers',async()=>{
+ let time=0,e=await tab({clock:()=>time,pool:false});
+ try{
+  register(e,{'burst.js':"postMessage('ready');onmessage=({data})=>postMessage(data);"});
+  e.eval("globalThis.events=[];globalThis.w=new Worker('burst.js');w.onmessage=e=>{events.push(e.data);if(e.data==='ready'){for(let n=0;n<12;n++)w.postMessage(128+n)}};for(let i=0;i<128;i++)w.postMessage(i);globalThis.fired=false;setTimeout(()=>{fired=true;for(let n=0;n<12;n++)w.postMessage(140+n)},1)");
+  assert.equal(e._inst.ex.stasis_worker_pressure(),128);
+  time=5;
+  const work=e.tick();
+  assert.ok(work>0&&work<=18);
+  assert.equal(e.eval('fired'),false,'a normal timer is deferred while pressure relief needs headroom');
+  assert.ok(e._inst.ex.stasis_worker_pressure()<128);
+  for(let i=0;i<250&&e.eval('events.length')<153;i++)e.tick();
+  const actual=e.eval('events');
+  assert.equal(actual[0],'ready');
+  assert.deepEqual(actual.slice(1,129),Array.from({length:128},(_,i)=>i));
+  assert.equal(new Set(actual.slice(1)).size,152);
+  assert.deepEqual(actual.slice(1).sort((a,b)=>a-b),Array.from({length:152},(_,i)=>i));
+  assert.equal(e.eval('fired'),true);
+  assert.equal(e._inst.ex.stasis_worker_pressure(),0);
+ }finally{e.dispose()}
+});

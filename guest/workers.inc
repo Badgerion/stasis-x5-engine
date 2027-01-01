@@ -12,6 +12,8 @@
 #define WORKER_TRANSFER_MAX 64
 #define WORKER_SOURCE_MAX (8u * 1024 * 1024)
 #define WORKER_BOOTSTRAP_MAX (256u * 1024)
+#define FRAME_WORKER_CAPTURE_MAX (16u * 1024 * 1024)
+#define FRAME_WORKER_CAPTURE_GUEST (32u * 1024 * 1024)
 /* Classic importScripts is synchronous, so cap all attempted reads and
    total imported source bytes across the lifetime of each worker and guest.
    Counters live in guest memory and cannot reset on checkpoint/resumption. */
@@ -33,23 +35,24 @@ typedef struct {
 } WorkerQueue;
 
 typedef struct WorkerState {
-    uint32_t id;
+    uint32_t id, owner; /* 0 main; otherwise an actual owning frame ID. */
     JSContext *realm;
     char *url; /* Immutable normalized URL, guest malloc allocation. */
     JSValue code; /* Immutable entry source string, retained until reap. */
-    int module, frame, started, ready, closed, prefer_timer;
+    int module, frame, started, ready, closed, prefer_timer, child_operation;
     unsigned classic_import_count;
-    size_t classic_import_bytes;
+    size_t classic_import_bytes, frame_worker_capture_bytes;
     WorkerQueue inbox, outbox;
 } WorkerState;
 
 static WorkerState worker_slots[WORKER_COUNT_MAX];
 static uint32_t worker_seq;
-static size_t worker_queued_bytes;
+static size_t worker_queued_bytes, frame_worker_capture_bytes;
 static unsigned classic_import_count;
 static size_t classic_import_bytes;
 static int worker_classic_import_host_id=-1;
 static unsigned worker_active;
+static unsigned port_active;
 static JSClassID worker_arraybuffer_class;
 
 static WorkerState *worker_find(uint32_t id)
@@ -66,6 +69,44 @@ static WorkerState *worker_for_context(JSContext *c)
     for (unsigned i=0; i<WORKER_COUNT_MAX; i++)
         if (worker_slots[i].realm == c) return &worker_slots[i];
     return NULL;
+}
+
+static JSContext *worker_owner_context(WorkerState *w)
+{
+    if (!w->owner) return ctx;
+    WorkerState *owner=worker_find(w->owner);
+    return owner && owner->frame && !owner->closed ? owner->realm : NULL;
+}
+
+static int worker_caller(JSContext *c, uint32_t *id)
+{
+    if (port_active) return -1;
+    if (c == ctx) {
+        if (worker_active) return -1;
+        *id=0; return 0;
+    }
+    WorkerState *owner=worker_for_context(c);
+    if (!owner || !owner->frame || owner->closed || owner->child_operation) return -1;
+    *id=owner->id; return 0;
+}
+
+static int worker_id(JSContext *c, JSValueConst value, uint32_t *id)
+{
+    double d;
+    if(!JS_IsNumber(value)||JS_ToFloat64(c,&d,value)||!(d>=1&&d<=UINT_MAX)||(double)(uint32_t)d!=d)return -1;
+    *id=(uint32_t)d; return 0;
+}
+
+static void worker_enter_child(uint32_t owner)
+{
+    if(owner)worker_find(owner)->child_operation++;
+    worker_active++;
+}
+
+static void worker_leave_child(uint32_t owner)
+{
+    worker_active--;
+    if(owner)worker_find(owner)->child_operation--;
 }
 
 static JSValue worker_native_class(JSContext *c, JSValueConst t, int argc, JSValueConst *argv)
@@ -191,7 +232,7 @@ struct PortEndpoint {
     unsigned closed, pending_free;
 };
 static PortEndpoint *port_endpoints;
-static unsigned port_count, port_active;
+static unsigned port_count;
 static uint64_t port_sequence,port_identity;
 static JSClassID port_handle_class;
 
@@ -588,14 +629,14 @@ static JSValue worker_clone(JSContext *c, JSValueConst t, int argc, JSValueConst
 static JSValue worker_main_send(JSContext *c, JSValueConst t, int argc, JSValueConst *argv)
 {
     (void)t;
-    uint32_t id;
-    if (c != ctx || worker_active || port_active) return JS_ThrowTypeError(c, "reentrant worker operation");
-    if (argc != 4 || JS_ToUint32(c,&id,argv[0])) return JS_ThrowTypeError(c,"invalid worker message");
+    uint32_t id,owner;
+    if (worker_caller(c,&owner)) return JS_ThrowTypeError(c, "reentrant worker operation");
+    if (argc != 4 || worker_id(c,argv[0],&id)) return JS_ThrowTypeError(c,"invalid worker message");
     WorkerState *w=worker_find(id);
-    if(!w||w->closed||!w->realm)return JS_UNDEFINED;
-    worker_active++;
+    if(!w||w->owner!=owner||w->closed||!w->realm)return JS_UNDEFINED;
+    worker_enter_child(owner);
     JSValue v=worker_copy_graph(c,w->realm,argv[1],argv[2],argv[3],&w->inbox);
-    worker_active--;
+    worker_leave_child(owner);
     return v;
 }
 
@@ -605,8 +646,10 @@ static JSValue worker_child_send(JSContext *c, JSValueConst t, int argc, JSValue
     WorkerState *w=worker_for_context(c);
     if(!w||w->closed)return JS_UNDEFINED;
     if(argc!=3)return JS_ThrowTypeError(c,"invalid worker message");
+    JSContext *owner=worker_owner_context(w);
+    if(!owner)return JS_UNDEFINED;
     worker_active++;
-    JSValue v=worker_copy_graph(c,ctx,argv[0],argv[1],argv[2],&w->outbox);
+    JSValue v=worker_copy_graph(c,owner,argv[0],argv[1],argv[2],&w->outbox);
     worker_active--;
     return v;
 }
@@ -618,8 +661,10 @@ static void worker_error_message(WorkerState *w, const char *message)
     if (!worker_queue_room(&w->outbox,len+64)) return;
     WorkerMessage *m = malloc(sizeof(*m));
     if (!m) return;
-    JSValue value = JS_NewStringLen(ctx,message,len);
-    if (JS_IsException(value)) { worker_clear_exception(ctx); free(m); return; }
+    JSContext *owner=worker_owner_context(w);
+    if(!owner){free(m);return;}
+    JSValue value = JS_NewStringLen(owner,message,len);
+    if (JS_IsException(value)) { worker_clear_exception(owner); free(m); return; }
     m->data = value; m->kind = 1; m->bytes = len+64;
     worker_queue_append(&w->outbox,m);
 }
@@ -662,10 +707,26 @@ static void worker_discard_rejections(JSContext *c)
 static void worker_reap_closed(void)
 {
     if (worker_active || port_active) return;
-    for (unsigned i=0; i<WORKER_COUNT_MAX; i++) {
+    /* Retire descendants before their owner context: outbox messages are
+       allocated in that realm, including transferred port handles. */
+    for(unsigned i=0;i<WORKER_COUNT_MAX;i++){
+        WorkerState *w=&worker_slots[i];
+        if(!w->id||!w->owner)continue;
+        WorkerState *owner=worker_find(w->owner);
+        if(!owner||owner->closed||!owner->realm){
+            w->closed=1;
+            if(owner&&owner->realm)worker_queue_clear(owner->realm,&w->outbox);
+            /* Normally the queue is already empty if its owner is gone. */
+            else worker_queue_clear(ctx,&w->outbox);
+            if(!w->realm)worker_release_slot(w);
+        }
+    }
+    for (unsigned pass=0;pass<2;pass++) for (unsigned i=0; i<WORKER_COUNT_MAX; i++) {
         WorkerState *w = &worker_slots[i];
-        if (!w->closed || !w->realm) continue;
+        if (!w->closed || !w->realm || (pass==0 && !w->owner)||(pass==1 && w->owner)) continue;
         JSContext *c = w->realm;
+        frame_worker_capture_bytes-=w->frame_worker_capture_bytes;
+        w->frame_worker_capture_bytes=0;
         port_retire_realm(w->id);
         JS_DiscardContextJobs(c);
         worker_discard_rejections(c);
@@ -709,43 +770,45 @@ static JSValue worker_resolver(JSContext *c, JSValueConst t, int argc, JSValueCo
         JS_FreeCString(c,u);
         if (same) return JS_DupValue(c,w->code);
     }
+    JSContext *owner=worker_owner_context(w);
+    if(!owner)return JS_ThrowTypeError(c,"worker owner is closed");
     JSValue args[3];
-    args[0]=JS_NewString(ctx,w->url);
-    for (int i=0;i<argc;i++) args[i+1]=JS_DupValue(ctx,argv[i]);
-    JSValue global=JS_GetGlobalObject(ctx);
+    args[0]=JS_NewString(owner,w->url);
+    for (int i=0;i<argc;i++) args[i+1]=JS_DupValue(owner,argv[i]);
+    JSValue global=JS_GetGlobalObject(owner);
     const char *name=classic ? (read ? "__stasisWorkerClassicSourceGateway":"__stasisWorkerClassicNormalizeGateway") :
                                 (read ? "__stasisWorkerSourceGateway":"__stasisWorkerNormalizeGateway");
-    JSValue fn=JS_GetPropertyStr(ctx,global,name);
-    JS_FreeValue(ctx,global);
+    JSValue fn=JS_GetPropertyStr(owner,global,name);
+    JS_FreeValue(owner,global);
     JSValue result;
-    worker_active++;
-    if (JS_IsFunction(ctx,fn)) result=JS_Call(ctx,fn,JS_UNDEFINED,argc+1,args);
-    else result=JS_ThrowTypeError(ctx,"worker source gateway unavailable");
+    worker_enter_child(w->owner);
+    if (JS_IsFunction(owner,fn)) result=JS_Call(owner,fn,JS_UNDEFINED,argc+1,args);
+    else result=JS_ThrowTypeError(owner,"worker source gateway unavailable");
     /* The canonical gateway returns null for an external classic source.
        Only this native path, authenticated by the actual worker context,
        may invoke the hidden trusted host binding with immutable entry URL.
        A user calling the JS gateway from main never obtains external text. */
-    if (classic && read && JS_IsNull(result))
+    if (!w->owner && classic && read && JS_IsNull(result))
         result=invoke_private_host(ctx,worker_classic_import_host_id,argc+1,args);
-    worker_active--;
-    JS_FreeValue(ctx,fn);
-    for(int i=0;i<argc+1;i++) JS_FreeValue(ctx,args[i]);
+    worker_leave_child(w->owner);
+    JS_FreeValue(owner,fn);
+    for(int i=0;i<argc+1;i++) JS_FreeValue(owner,args[i]);
     if (!JS_IsString(result)) {
-        if(JS_IsException(result)) worker_clear_exception(ctx);
-        JS_FreeValue(ctx,result);
+        if(JS_IsException(result)) worker_clear_exception(owner);
+        JS_FreeValue(owner,result);
         return JS_ThrowTypeError(c,read?"worker source unavailable or blocked":"worker URL unavailable or blocked");
     }
     if (classic && read) {
         size_t bytes;
-        const char *source=JS_ToCStringLen(ctx,&bytes,result);
+        const char *source=JS_ToCStringLen(owner,&bytes,result);
         if(!source) {
-            worker_clear_exception(ctx); JS_FreeValue(ctx,result);
+            worker_clear_exception(owner); JS_FreeValue(owner,result);
             return JS_ThrowTypeError(c,"worker script source unavailable");
         }
-        JS_FreeCString(ctx,source);
+        JS_FreeCString(owner,source);
         if(bytes > WORKER_SOURCE_MAX || bytes > CLASSIC_IMPORT_WORKER_BYTES_MAX-w->classic_import_bytes ||
            bytes > CLASSIC_IMPORT_GUEST_BYTES_MAX-classic_import_bytes) {
-            JS_FreeValue(ctx,result);
+            JS_FreeValue(owner,result);
             return JS_ThrowRangeError(c,"classic worker import byte capacity exceeded");
         }
         w->classic_import_bytes+=bytes;
@@ -836,7 +899,7 @@ static JSValue worker_network_submit(JSContext *c, JSValueConst this_val,int arg
 {
     (void)this_val;
     WorkerState *w=worker_for_context(c);
-    if(!w||w->closed)return JS_ThrowTypeError(c,"worker is closed");
+    if(!w||w->closed||w->owner||w->frame)return JS_ThrowTypeError(c,"worker network is unavailable");
     if(argc!=1||!worker_network_string(c,argv[0],WORKER_NETWORK_JSON_MAX)){
         worker_clear_exception(c);return JS_ThrowTypeError(c,"invalid worker network request");
     }
@@ -850,7 +913,7 @@ static JSValue worker_network_cancel(JSContext *c,JSValueConst this_val,int argc
 {
     (void)this_val;
     WorkerState *w=worker_for_context(c);
-    if(!w||w->closed)return JS_FALSE;
+    if(!w||w->closed||w->owner||w->frame)return JS_FALSE;
     int64_t seq;
     if(argc!=1||worker_network_sequence(c,argv[0],&seq))return JS_ThrowTypeError(c,"invalid worker network identifier");
     JSValue args[2]={JS_NewUint32(ctx,w->id),JS_NewInt64(ctx,seq)};
@@ -865,7 +928,7 @@ static JSValue worker_main_network_alive(JSContext *c,JSValueConst this_val,int 
     uint32_t id;
     if(c!=ctx||argc!=1||JS_ToUint32(c,&id,argv[0]))return JS_ThrowTypeError(c,"invalid worker id");
     WorkerState *w=worker_find(id);
-    return JS_NewBool(c,w&&w->realm&&!w->closed&&!w->frame);
+    return JS_NewBool(c,w&&w->realm&&!w->closed&&!w->frame&&!w->owner);
 }
 
 static JSValue worker_main_network_complete(JSContext *c,JSValueConst this_val,int argc,JSValueConst *argv)
@@ -879,7 +942,7 @@ static JSValue worker_main_network_complete(JSContext *c,JSValueConst this_val,i
         worker_clear_exception(c);return JS_ThrowTypeError(c,"invalid worker network delivery");
     }
     WorkerState *w=worker_find(id);
-    if(!w||!w->realm||w->closed||w->frame)return JS_FALSE;
+    if(!w||!w->realm||w->closed||w->frame||w->owner)return JS_FALSE;
     JSContext *child=w->realm;
     JSValue args[2]={JS_NewInt64(child,seq),JS_DupValue(child,argv[2])};
     worker_active++;
@@ -899,11 +962,20 @@ static void worker_def(JSContext *c, JSValue global, const char *name, JSCFuncti
     JS_DefinePropertyValueStr(c,global,name,JS_NewCFunction(c,fn,name,argc),0);
 }
 
+static JSValue worker_main_create(JSContext *,JSValueConst,int,JSValueConst *);
+static JSValue worker_main_step(JSContext *,JSValueConst,int,JSValueConst *);
+static JSValue worker_main_take(JSContext *,JSValueConst,int,JSValueConst *);
+static JSValue worker_main_terminate(JSContext *,JSValueConst,int,JSValueConst *);
+static JSValue worker_main_exists(JSContext *,JSValueConst,int,JSValueConst *);
+static JSValue worker_main_queue_counts(JSContext *,JSValueConst,int,JSValueConst *);
+
 static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSValueConst *argv,int frame)
 {
     (void)t;
-    if(c!=ctx || worker_active || port_active) return JS_ThrowTypeError(c,"reentrant worker creation");
-    if(argc!=4 || !JS_IsString(argv[0]) || !JS_IsString(argv[1]) || !JS_IsString(argv[2]))
+    uint32_t owner;
+    if(worker_caller(c,&owner)||(frame&&owner))return JS_ThrowTypeError(c,"reentrant worker creation");
+    if(argc!=(frame?5:4) || !JS_IsString(argv[0]) || !JS_IsString(argv[1]) || !JS_IsString(argv[2]) ||
+       (frame&&!JS_IsString(argv[4])))
         return JS_ThrowTypeError(c,"invalid worker source");
     worker_reap_closed();
     WorkerState *w=NULL;
@@ -919,18 +991,45 @@ static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSV
         worker_clear_exception(c);
         return JS_ThrowRangeError(c,"worker source exceeds limits or URL is invalid");
     }
+    size_t capture_len=0;
+    const char *capture=NULL;
+    if(frame){
+        capture=JS_ToCStringLen(c,&capture_len,argv[4]);
+        if(!capture||capture_len>FRAME_WORKER_CAPTURE_MAX||
+           capture_len>FRAME_WORKER_CAPTURE_GUEST-frame_worker_capture_bytes){
+            if(capture)JS_FreeCString(c,capture);
+            JS_FreeCString(c,url);JS_FreeCString(c,code);JS_FreeCString(c,boot);
+            worker_clear_exception(c);return JS_ThrowRangeError(c,"frame worker capture exceeds capacity");
+        }
+    }
     w->url=malloc(url_len+1);
-    if(!w->url) { JS_FreeCString(c,url);JS_FreeCString(c,code);JS_FreeCString(c,boot);return JS_ThrowOutOfMemory(c); }
+    if(!w->url) { JS_FreeCString(c,url);JS_FreeCString(c,code);JS_FreeCString(c,boot);if(capture)JS_FreeCString(c,capture);return JS_ThrowOutOfMemory(c); }
     memcpy(w->url,url,url_len+1);
-    w->id=++worker_seq; w->frame=frame; w->module=frame?0:JS_ToBool(c,argv[3]);
+    w->id=++worker_seq; w->owner=owner; w->frame=frame; w->module=frame?0:JS_ToBool(c,argv[3]);
     w->realm=JS_NewContext(rt);
     JS_FreeCString(c,url); JS_FreeCString(c,code);
-    if(!w->realm) { free(w->url);memset(w,0,sizeof(*w));JS_FreeCString(c,boot);return JS_ThrowOutOfMemory(c); }
+    if(!w->realm) { free(w->url);memset(w,0,sizeof(*w));JS_FreeCString(c,boot);if(capture)JS_FreeCString(c,capture);return JS_ThrowOutOfMemory(c); }
     JSContext *child=w->realm;
     /* Code is a string (no realm-owned object). Retain it before constructor
        returns so an immediately revoked Blob URL still boots this worker. */
     w->code=JS_DupValue(child,argv[1]);
     JSValue g=JS_GetGlobalObject(child);
+    if(frame){
+        /* Copy a data-only captured source table into the frame, separate
+           from executable bootstrap size and ordinary document assets. */
+        JSValue sources=JS_ParseJSON(child,capture,capture_len,"<stasis-frame-worker-sources>");
+        JS_FreeCString(c,capture);
+        if(JS_IsException(sources)||!JS_IsObject(sources)){
+            worker_clear_exception(child);JS_FreeValue(child,sources);JS_FreeValue(child,g);
+            w->closed=1;worker_reap_closed();JS_FreeCString(c,boot);
+            return JS_ThrowTypeError(c,"invalid frame worker capture");
+        }
+        frame_worker_capture_bytes+=capture_len;w->frame_worker_capture_bytes=capture_len;
+        if(JS_DefinePropertyValueStr(child,g,"__stasisFrameWorkerResources",sources,JS_PROP_CONFIGURABLE)<0){
+            worker_clear_exception(child);JS_FreeValue(child,g);w->closed=1;worker_reap_closed();JS_FreeCString(c,boot);
+            return JS_ThrowTypeError(c,"frame worker source initialization failed");
+        }
+    }
     worker_def(child,g,"__stasisNow",now_fn,0);
     worker_def(child,g,"__stasisEvalClassic",eval_classic,2);
     worker_def(child,g,"__stasisTakeUnhandledRejections",drain_rejections,0);
@@ -948,8 +1047,10 @@ static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSV
     if (!frame) {
     install_nested_api(child,g);
     worker_def(child,g,"__stasisWorkerClose",worker_child_close,0);
-    worker_def(child,g,"__stasisWorkerNetworkSubmit",worker_network_submit,1);
-    worker_def(child,g,"__stasisWorkerNetworkCancel",worker_network_cancel,1);
+    if (!owner) {
+        worker_def(child,g,"__stasisWorkerNetworkSubmit",worker_network_submit,1);
+        worker_def(child,g,"__stasisWorkerNetworkCancel",worker_network_cancel,1);
+    }
     JS_DefinePropertyValueStr(child,g,"__stasisWorkerResolve",
         JS_NewCFunctionMagic(child,worker_resolver,"__stasisWorkerResolve",2,JS_CFUNC_generic_magic,0),0);
     JS_DefinePropertyValueStr(child,g,"__stasisWorkerRead",
@@ -963,6 +1064,15 @@ static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSV
     JS_DefinePropertyValueStr(child,g,"__stasisWorkerEntryURL",JS_NewString(child,w->url),0);
     JS_DefinePropertyValueStr(child,g,"__stasisWorkerIsModule",JS_NewBool(child,w->module),0);
     } else {
+        /* Native ownership checks make these routes frame-local. There is
+           no frame creation or network broker in an isolated frame. */
+        worker_def(child,g,"__stasisNativeWorkerCreate",worker_main_create,4);
+        worker_def(child,g,"__stasisNativeWorkerSend",worker_main_send,4);
+        worker_def(child,g,"__stasisNativeWorkerStep",worker_main_step,2);
+        worker_def(child,g,"__stasisNativeWorkerTake",worker_main_take,1);
+        worker_def(child,g,"__stasisNativeWorkerTerminate",worker_main_terminate,1);
+        worker_def(child,g,"__stasisNativeWorkerExists",worker_main_exists,1);
+        worker_def(child,g,"__stasisNativeWorkerQueueCounts",worker_main_queue_counts,1);
         /* Pure reserved layout only; never copy an application host callback. */
         JSValue parent_global=JS_GetGlobalObject(ctx);
         JSValue layout=JS_GetPropertyStr(ctx,parent_global,"__stasisNativeLayout");
@@ -978,9 +1088,9 @@ static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSV
     JS_DefinePropertyValueStr(child,g,"__stasisRandomBytes",JS_NewCFunctionData(child,host_fn,1,0,1,&entropy_id),0);
     JS_FreeValue(child,entropy_id);
     JS_FreeValue(child,g);
-    worker_active++;
+    worker_enter_child(owner);
     JSValue init=JS_Eval(child,boot,boot_len,"<stasis-worker-bootstrap>",JS_EVAL_TYPE_GLOBAL);
-    worker_active--;
+    worker_leave_child(owner);
     JS_FreeCString(c,boot);
     if(JS_IsException(init)) {
         worker_clear_exception(child); w->closed=1; worker_reap_closed();
@@ -996,14 +1106,19 @@ static JSValue frame_main_create(JSContext *c, JSValueConst t,int argc,JSValueCo
 static JSValue worker_main_step(JSContext *c, JSValueConst t,int argc,JSValueConst *argv)
 {
     (void)t;
-    uint32_t id;
-    if(c!=ctx || worker_active || port_active) return JS_ThrowTypeError(c,"reentrant worker operation");
-    if(argc!=1 || JS_ToUint32(c,&id,argv[0])) return JS_ThrowTypeError(c,"invalid worker id");
+    uint32_t id,owner;
+    if(worker_caller(c,&owner)) return JS_ThrowTypeError(c,"reentrant worker operation");
+    if((argc!=1&&argc!=2)||worker_id(c,argv[0],&id)||(argc==2&&!JS_IsBool(argv[1])))
+        return JS_ThrowTypeError(c,"invalid worker step");
+    int pressure=argc==2&&JS_ToBool(c,argv[1]);
     WorkerState *w=worker_find(id);
-    if(!w || w->closed || !w->realm) { worker_reap_closed();return JS_NewInt32(c,0); }
+    if(!w || w->owner!=owner || w->closed || !w->realm) { worker_reap_closed();return JS_NewInt32(c,0); }
+    /* A pressure checkpoint is not a general timer tick. Do not even
+       start an unrelated idle child; an existing inbox may need startup. */
+    if(pressure&&!w->started&&!w->inbox.head)return JS_NewInt32(c,0);
     JSContext *child=w->realm; JSValue result=JS_UNDEFINED;
     int did_work=0;
-    worker_active++;
+    worker_enter_child(owner);
     if(!w->started) {
         w->started=1; did_work=1;
         if(w->module) result=module_hook(child,"__stasisWorkerStartModule",0,NULL);
@@ -1019,8 +1134,8 @@ static JSValue worker_main_step(JSContext *c, JSValueConst t,int argc,JSValueCon
         /* Alternate task sources. A continuous message stream cannot
            starve a due timer; do not run two callbacks in the same step. */
         int have_message = w->ready && w->inbox.head;
-        if (!have_message || w->prefer_timer) {
-            result=module_hook(child,"__stasisWorkerTick",0,NULL);
+        if ((!pressure||w->frame) && (!have_message || w->prefer_timer)) {
+            result=module_hook(child,pressure?"__stasisWorkerPressureTick":"__stasisWorkerTick",0,NULL);
             if(JS_IsException(result)) { worker_report_exception(w);did_work=1; }
             else did_work=JS_ToBool(child,result);
             if(!did_work && have_message && !w->closed) {
@@ -1037,7 +1152,7 @@ static JSValue worker_main_step(JSContext *c, JSValueConst t,int argc,JSValueCon
         } else w->prefer_timer=0;
     }
     JS_FreeValue(child,result);
-    worker_active--;
+    worker_leave_child(owner);
     worker_reap_closed();
     return JS_NewInt32(c,did_work);
 }
@@ -1045,17 +1160,17 @@ static JSValue worker_main_step(JSContext *c, JSValueConst t,int argc,JSValueCon
 static JSValue worker_main_take(JSContext *c, JSValueConst t,int argc,JSValueConst *argv)
 {
     (void)t;
-    uint32_t id;
-    if(c!=ctx || worker_active || port_active) return JS_ThrowTypeError(c,"reentrant worker operation");
-    if(argc!=1 || JS_ToUint32(c,&id,argv[0])) return JS_ThrowTypeError(c,"invalid worker id");
+    uint32_t id,owner;
+    if(worker_caller(c,&owner)) return JS_ThrowTypeError(c,"reentrant worker operation");
+    if(argc!=1 || worker_id(c,argv[0],&id)) return JS_ThrowTypeError(c,"invalid worker id");
     WorkerState *w=worker_find(id);
-    if(!w) return JS_NULL;
+    if(!w||w->owner!=owner) return JS_NULL;
     WorkerMessage *m=worker_queue_pop(&w->outbox);
     if(!m) { worker_release_slot(w);return JS_NULL; }
-    JSValue event=JS_NewObject(c);
+    JSValue event=JS_NewObjectProto(c,JS_NULL);
     if(JS_IsException(event)) { JS_FreeValue(c,m->data);free(m);return event; }
-    JS_SetPropertyStr(c,event,"kind",JS_NewInt32(c,m->kind));
-    JS_SetPropertyStr(c,event,"data",m->data);
+    JS_DefinePropertyValueStr(c,event,"kind",JS_NewInt32(c,m->kind),JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(c,event,"data",m->data,JS_PROP_C_W_E);
     free(m);
     worker_release_slot(w);
     return event;
@@ -1064,20 +1179,33 @@ static JSValue worker_main_take(JSContext *c, JSValueConst t,int argc,JSValueCon
 static JSValue worker_main_terminate(JSContext *c, JSValueConst t,int argc,JSValueConst *argv)
 {
     (void)t;
-    uint32_t id;
-    if(c!=ctx || worker_active || port_active) return JS_ThrowTypeError(c,"reentrant worker operation");
-    if(argc!=1 || JS_ToUint32(c,&id,argv[0])) return JS_ThrowTypeError(c,"invalid worker id");
+    uint32_t id,owner;
+    if(worker_caller(c,&owner)) return JS_ThrowTypeError(c,"reentrant worker operation");
+    if(argc!=1 || worker_id(c,argv[0],&id)) return JS_ThrowTypeError(c,"invalid worker id");
     WorkerState *w=worker_find(id);
-    if(w) { w->closed=1;worker_queue_clear(c,&w->outbox);worker_reap_closed();worker_release_slot(w); }
+    if(w&&w->owner==owner) { w->closed=1;worker_queue_clear(c,&w->outbox);worker_reap_closed();worker_release_slot(w); }
     return JS_UNDEFINED;
 }
 
 static JSValue worker_main_exists(JSContext *c, JSValueConst t,int argc,JSValueConst *argv)
 {
     (void)t;
-    uint32_t id;
-    if(c!=ctx || argc!=1 || JS_ToUint32(c,&id,argv[0])) return JS_ThrowTypeError(c,"invalid worker id");
-    return JS_NewBool(c,worker_find(id)!=NULL);
+    uint32_t id,owner;
+    if(worker_caller(c,&owner)||argc!=1||worker_id(c,argv[0],&id)) return JS_ThrowTypeError(c,"invalid worker id");
+    WorkerState *w=worker_find(id);return JS_NewBool(c,w&&w->owner==owner);
+}
+
+/* Pressure scheduler metadata only. Counts are bounded to 128 and the
+   same authenticated owner check as send/take/step prevents probing a
+   sibling's queue. No message bytes or identities are returned. */
+static JSValue worker_main_queue_counts(JSContext *c,JSValueConst t,int argc,JSValueConst *argv)
+{
+    (void)t;
+    uint32_t id,owner;
+    if(worker_caller(c,&owner)||argc!=1||worker_id(c,argv[0],&id))
+        return JS_ThrowTypeError(c,"invalid worker queue query");
+    WorkerState *w=worker_find(id);
+    return JS_NewUint32(c,w&&w->owner==owner?(uint32_t)(w->inbox.count|(w->outbox.count<<8)):0);
 }
 
 static void install_worker_main_api(JSContext *c, JSValue global)
@@ -1094,12 +1222,13 @@ static void install_worker_main_api(JSContext *c, JSValue global)
     worker_def(c,global,"__stasisNativePortTake",port_take,1);
     worker_def(c,global,"__stasisNativePortPost",port_post,4);
     worker_def(c,global,"__stasisNativeWorkerCreate",worker_main_create,4);
-    worker_def(c,global,"__stasisNativeFrameCreate",frame_main_create,4);
+    worker_def(c,global,"__stasisNativeFrameCreate",frame_main_create,5);
     worker_def(c,global,"__stasisNativeWorkerSend",worker_main_send,4);
-    worker_def(c,global,"__stasisNativeWorkerStep",worker_main_step,1);
+    worker_def(c,global,"__stasisNativeWorkerStep",worker_main_step,2);
     worker_def(c,global,"__stasisNativeWorkerTake",worker_main_take,1);
     worker_def(c,global,"__stasisNativeWorkerTerminate",worker_main_terminate,1);
     worker_def(c,global,"__stasisNativeWorkerExists",worker_main_exists,1);
+    worker_def(c,global,"__stasisNativeWorkerQueueCounts",worker_main_queue_counts,1);
     worker_def(c,global,"__stasisNativeWorkerNetworkAlive",worker_main_network_alive,1);
     worker_def(c,global,"__stasisNativeWorkerNetworkComplete",worker_main_network_complete,3);
 }

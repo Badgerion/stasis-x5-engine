@@ -1825,6 +1825,24 @@ fn matches_from(doc: &Document, id: NodeId, selector: &ComplexSelector, index: u
 
 pub type ComputedStyleMap = HashMap<NodeId, BTreeMap<String, String>>;
 
+/// Internal cascade representation: layout reads only ordinary properties,
+/// and inherited custom values are shared by immutable map identity until
+/// a winning declaration actually changes one. Public style APIs expand
+/// these maps only when their callers require the expanded form.
+pub(crate) type CustomStyle = std::rc::Rc<BTreeMap<String, String>>;
+pub(crate) struct CascadedStyles {
+    pub ordinary: ComputedStyleMap,
+    pub custom: HashMap<NodeId, CustomStyle>,
+}
+impl CascadedStyles {
+    fn expanded(mut self) -> ComputedStyleMap {
+        for (node,style) in &mut self.ordinary {
+            if let Some(custom)=self.custom.get(node) { style.extend(custom.iter().map(|(k,v)|(k.clone(),v.clone()))); }
+        }
+        self.ordinary
+    }
+}
+
 const INHERITED: &[&str] = &[
     "color", "font-family", "font-size", "font-style", "font-weight",
     "font-variant", "font-stretch", "line-height", "visibility",
@@ -2169,6 +2187,14 @@ pub fn compute_document_styles_scoped_with_viewport(
     sheets: Vec<(Option<NodeId>, String)>,
     viewport: Viewport,
 ) -> ComputedStyleMap {
+    compute_document_styles_scoped_shared(doc,sheets,viewport).expanded()
+}
+
+pub(crate) fn compute_document_styles_scoped_shared(
+    doc: &Document,
+    sheets: Vec<(Option<NodeId>, String)>,
+    viewport: Viewport,
+) -> CascadedStyles {
     #[cfg(target_arch = "wasm32")]
     {
         // A private WASM layout instance can reuse parsed sheets during
@@ -2199,7 +2225,7 @@ pub fn compute_document_styles_scoped_with_viewport(
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
-    compute_styles_scoped_impl(doc, sheets, true, viewport)
+    compute_parsed_styles(doc, &ParsedStyles::new(sheets), true, viewport)
 }
 
 struct ParsedStyles {
@@ -2242,7 +2268,7 @@ fn compute_styles_scoped_impl(
     indexed: bool,
     viewport: Viewport,
 ) -> ComputedStyleMap {
-    compute_parsed_styles(doc, &ParsedStyles::new(sheets), indexed, viewport)
+    compute_parsed_styles(doc, &ParsedStyles::new(sheets), indexed, viewport).expanded()
 }
 
 fn compute_parsed_styles(
@@ -2250,11 +2276,15 @@ fn compute_parsed_styles(
     parsed: &ParsedStyles,
     indexed: bool,
     viewport: Viewport,
-) -> ComputedStyleMap {
+) -> CascadedStyles {
     let rules = &parsed.rules;
     let registered = &parsed.registered;
     let rule_index = RuleIndex::new(rules);
     let mut computed: ComputedStyleMap = HashMap::new();
+    let mut computed_custom: HashMap<NodeId, CustomStyle> = HashMap::new();
+    let custom_initial=CustomStyle::new(registered.iter().filter_map(|(k,r)|r.initial.as_ref().map(|v|(k.clone(),v.clone()))).collect());
+    let reset_registered=registered.values().any(|r|!r.inherits);
+    let mut custom_bases: HashMap<usize,CustomStyle> = HashMap::new();
     // Initial styles are independent of document state except for the tag.
     // Cache only within this layout call. Do not retain tenant DOM/CSS.
     let mut initial_by_tag: HashMap<String, BTreeMap<String, String>> = HashMap::new();
@@ -2440,41 +2470,37 @@ fn compute_parsed_styles(
             }
         }
 
-        let parent_style = {
+        let parent_node = {
             let mut current = doc.parent(id);
             let mut found = None;
             while let Some(parent) = current {
-                if let Some(style) = computed.get(&parent) {
-                    found = Some(style);
-                    break;
-                }
+                if computed.contains_key(&parent) { found = Some(parent); break; }
                 current = doc.parent(parent);
             }
             found
         };
+        let parent_style=parent_node.and_then(|p|computed.get(&p));
 
-        // Custom properties first: registered initial values,
-        // inherited (unless @property inherits: false), own winners.
-        let mut custom: BTreeMap<String, String> = BTreeMap::new();
-        for (property, registration) in registered {
-            if let Some(initial) = &registration.initial {
-                custom.insert(property.clone(), initial.clone());
-            }
-        }
-        if let Some(parent) = parent_style {
-            for (property, value) in parent {
-                if property.starts_with("--")
-                    && registered.get(property).map(|r| r.inherits).unwrap_or(true)
-                {
-                    custom.insert(property.clone(), value.clone());
-                }
-            }
-        }
-        for (property, winner) in &winners {
-            if property.starts_with("--") {
-                custom.insert(property.clone(), winner.value.clone());
-            }
-        }
+        // Reset registered non-inherited values to their initial values,
+        // then inherit everything else. Cache the reset base by immutable
+        // parent map identity for only this cascade. All maps remain rooted
+        // through computed_custom until the cascade completes.
+        let parent_custom=parent_node.and_then(|p|computed_custom.get(&p));
+        let custom_base=match parent_custom {
+            Some(parent) if !reset_registered=>parent.clone(),
+            Some(parent)=>custom_bases.entry(CustomStyle::as_ptr(parent) as usize).or_insert_with(||{
+                let mut base=(*custom_initial).clone();
+                base.extend(parent.iter().filter(|(k,_)|registered.get(*k).map(|r|r.inherits).unwrap_or(true)).map(|(k,v)|(k.clone(),v.clone())));
+                if base==**parent { parent.clone() } else { CustomStyle::new(base) }
+            }).clone(),
+            None=>custom_initial.clone(),
+        };
+        let changed=winners.iter().any(|(p,w)|p.starts_with("--")&&custom_base.get(p)!=Some(&w.value));
+        let custom=if changed {
+            let mut values=(*custom_base).clone();
+            values.extend(winners.iter().filter(|(p,_)|p.starts_with("--")).map(|(p,w)|(p.clone(),w.value.clone())));
+            CustomStyle::new(values)
+        } else { custom_base };
 
         // Most properties have no author declaration. Clone a precomputed
         // initial map instead of scanning an expanding property vector and
@@ -2493,7 +2519,6 @@ fn compute_parsed_styles(
                 }
             }
         }
-        style.extend(custom.iter().map(|(property, value)| (property.clone(), value.clone())));
         for (property, winner) in &winners {
             if property.starts_with("--") { continue; }
             let substituted = substitute_vars(&winner.value, &custom, 0);
@@ -2553,8 +2578,9 @@ fn compute_parsed_styles(
             }
         }
         computed.insert(id, style);
+        computed_custom.insert(id,custom);
     }
-    computed
+    CascadedStyles {ordinary:computed,custom:computed_custom}
 }
 
 fn resolve_keyword(
@@ -2710,6 +2736,25 @@ mod tests {
             .find(|node| doc.attribute(*node, "id") == Some(id_attr))
             .unwrap();
         styles.get(&node).unwrap().clone()
+    }
+
+    #[test]
+    fn inherited_custom_maps_share_unchanged_values_but_reset_registered_properties() {
+        let html="<div id=a style='--theme:red;--local:changed'><span id=b></span><span id=c style='--theme:blue'></span><span id=d></span></div>";
+        let css="@property --local { inherits: false; initial-value: green; } span { color: var(--theme); }";
+        let doc=parse_document(html);
+        let find=|name| doc.descendants(doc.root()).into_iter().find(|n|doc.attribute(*n,"id")==Some(name)).unwrap();
+        let (a,b,c,d)=(find("a"),find("b"),find("c"),find("d"));
+        let shared=compute_document_styles_scoped_shared(&doc,vec![(None,css.to_owned())],Viewport::default());
+        assert_eq!(shared.custom[&a]["--local"],"changed");
+        assert_eq!(shared.custom[&b]["--local"],"green");
+        assert!(CustomStyle::ptr_eq(&shared.custom[&b],&shared.custom[&d]));
+        assert!(!CustomStyle::ptr_eq(&shared.custom[&b],&shared.custom[&c]));
+        assert_eq!(shared.ordinary[&b]["color"],"rgb(255, 0, 0)");
+        assert_eq!(shared.ordinary[&c]["color"],"rgb(0, 0, 255)");
+        let expanded=shared.expanded();
+        assert_eq!(expanded[&d]["--theme"],"red");
+        assert_eq!(expanded[&d]["--local"],"green");
     }
 
     #[test]
