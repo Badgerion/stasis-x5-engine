@@ -143,3 +143,62 @@ export interface CapturedPngStore {
   paintLayer(viewport:{x:number;y:number;width:number;height:number}, placements:{url:string;x:number;y:number;width:number;height:number;opacity?:number}[]):{width:number;height:number;pixels:Uint8Array;paintedPixels:number};
 }
 export declare function createCapturedPngStore():CapturedPngStore;
+
+/** Isolated subprocess options are serializable. The optional trusted
+ * local hostModule exports createHostOptions(config), returning host,
+ * clock and/or layoutProvider callbacks constructed in the child. */
+export interface HostSessionOptions {
+  engineOptions?: Pick<EngineOptions,'base'|'maxGuestMemoryBytes'|'nestedWasmMemoryBytes'|'wasmBytes'|'wasmPath'>;
+  hostModule?: string | URL;
+  hostConfig?: unknown;
+}
+export interface HostSessionNetworkPolicy {
+  documentUrl: string;
+  scope: string;
+  allowMutations?: boolean;
+  allowWorkerNetwork?: boolean;
+  corsOrigins?: string[];
+}
+export interface HostSessionManagerOptions {
+  /** Maximum simultaneous starting, running or terminating child sessions. Default 4. */
+  maxActiveSessions?: number;
+  /** Per-operation supervisor wall-clock deadline in ms. Default 5000. */
+  deadlineMs?: number;
+  /** Child startup/restore deadline in ms. Default 30000. */
+  startupDeadlineMs?: number;
+  /** Maximum serialized protocol message, not total process memory. Default 128 MiB. */
+  maxMessageBytes?: number;
+}
+export interface HostSessionExit { code: number | null; signal: string | null; }
+/** One active child session with at most one outstanding async operation. */
+export interface StasisHostSession {
+  readonly state: 'starting' | 'active' | 'terminating' | 'closed';
+  readonly poisoned: boolean;
+  readonly pid: number | null;
+  waitForExit(): Promise<HostSessionExit>;
+  close(): Promise<HostSessionExit>;
+  eval(code: string): Promise<unknown>;
+  evalFrame(id: number, code: string): Promise<unknown>;
+  tick(): Promise<unknown>;
+  loadNativeDocument(html: string, options?: {viewport?: NativeViewport; stylesheets?: Record<string,string>}): Promise<unknown>;
+  registerModules(sources: Record<string,string>, base?: string): Promise<unknown>;
+  runScripts(entries: ScriptEntry[], documentUrl?: string): Promise<unknown>;
+  configureNetwork(policy: HostSessionNetworkPolicy): Promise<void>;
+  drainNetwork(policy: HostSessionNetworkPolicy): Promise<{requests: NetworkRequest[]; cancellations: {sequence:number;operationId:string}[]}>;
+  pendingNetwork(): Promise<{sequence:number;state:'queued'|'leased'}[]>;
+  completeNetwork(policy: HostSessionNetworkPolicy, sequence:number, response:NetworkResponse|NetworkFailure): Promise<boolean>;
+  snapshot(options?: {full?:boolean;rebase?:boolean}): Promise<Buffer>;
+  snapshotFull(options?: {kind?:string;rebasedFrom?:string}): Promise<Buffer>;
+  snapshotIncremental(base:Buffer|Buffer[]): Promise<Buffer>;
+  dirtyPages(): Promise<{dirtyCount:number;totalPages:number;against:string}>;
+  memoryImage(): Promise<Buffer>;
+  freezeStats(): Promise<StasisEngine['lastFreezeStats']>;
+}
+export declare class StasisHostSessionManager {
+  constructor(options?: HostSessionManagerOptions);
+  stats(): {maxActiveSessions:number;active:number;starting:number;running:number;terminating:number};
+  create(options?: HostSessionOptions): Promise<StasisHostSession>;
+  restore(snapshot:Buffer|Uint8Array|Array<Buffer|Uint8Array>,options?: HostSessionOptions): Promise<StasisHostSession>;
+  close(): Promise<void>;
+}
+export declare function createHostSessionManager(options?: HostSessionManagerOptions): StasisHostSessionManager;

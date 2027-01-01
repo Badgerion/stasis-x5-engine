@@ -409,3 +409,30 @@ messages. It verifies exact FIFO order across separate pressure evals
 and restoration, denied raw cross-owner step IDs, and that unrelated
 frame and worker timers do not run until an ordinary tick. This native
 pressure-specific test passed against the rebuilt guest.
+
+### Bounded capture admission and pool regression
+
+Before copying/encoding a host-approved frame response, admission now
+checks raw UTF-8 HTML and aggregate source/data bytes as well as the final
+encoded JSON envelope limits. Rust counts the encoded bytes through a
+bounded writer instead of constructing a complete temporary serialized
+buffer or cloning the combined resource maps. Neither host raises any
+existing document, worker or captured response quota. Escape expansion in
+JSON is still checked against the final wire-size ceiling.
+
+The Node multi-tenant integration test (`test/frame-data-resume.test.mjs`)
+uses a single retained 16 MiB instance and three explicitly different
+resolver closures for the same approved frame/worker/data URLs. Every
+fresh lease starts without the preceding lease's globals, storage or
+frames. Each snapshot retains only its own data, original worker closure,
+and pending message; reverse-order restoration with a narrowed resolver
+continues each worker independently, without resolver calls. In one local
+shared-compute run, all six leases hit that one pool record, no fallback
+occurred, and snapshots were 1,646,068 / 1,646,043 / 1,646,003 bytes. Setup
+including capability capture, worker interaction and freeze took
+993 / 588 / 1,346 ms and restore plus worker continuation took
+224 / 122 / 112 ms respectively. These small controlled fixtures measure
+correctness and local cost, not production concurrency, hard wall-clock
+SLA, or OS process isolation. Public captures must still be truly anonymous
+and authorized by the trusted embedder; snapshot bytes belong to that
+session and must be protected by the host's access-control layer.

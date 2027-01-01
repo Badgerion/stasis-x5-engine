@@ -197,6 +197,10 @@ pub fn parse_stylesheet_layered(
     order_start: usize,
     layers: &mut Vec<String>,
 ) -> Vec<Rule> {
+    parse_stylesheet_layered_viewport(input,order_start,layers,Viewport::default())
+}
+
+fn parse_stylesheet_layered_viewport(input:&str,order_start:usize,layers:&mut Vec<String>,viewport:Viewport)->Vec<Rule>{
     let cleaned = strip_comments(input);
     let mut parser = CssParser {
         input: cleaned,
@@ -205,6 +209,7 @@ pub fn parse_stylesheet_layered(
         layers: std::mem::take(layers),
         layer: None,
         scope_selector: None,
+        viewport,
     };
     let rules = parser.rules(false);
     *layers = parser.layers;
@@ -223,6 +228,7 @@ struct CssParser {
     layers: Vec<String>,
     layer: Option<usize>,
     scope_selector: Option<(Vec<ComplexSelector>, Option<Vec<ComplexSelector>>)>,
+    viewport: Viewport,
 }
 
 impl CssParser {
@@ -315,7 +321,7 @@ impl CssParser {
         self.pos = prelude_end + 1;
         match name.as_str() {
             "media" => {
-                if media_matches(&prelude) {
+                if media_matches(&prelude,self.viewport) {
                     self.rules(true)
                 } else {
                     self.read_block();
@@ -401,7 +407,7 @@ impl CssParser {
                 }
                 BlockItem::At { name, prelude, block } => {
                     match name.as_str() {
-                        "media" if media_matches(&prelude) => {
+                        "media" if media_matches(&prelude,self.viewport) => {
                             let (decls, nested) = self.expand_nested(parent, &block);
                             if !decls.is_empty() {
                                 self.order += 1;
@@ -750,63 +756,55 @@ fn parse_scope_prelude(
     Some((roots, limit))
 }
 
-fn media_matches(prelude: &str) -> bool {
-    // Subset: all/screen match, print/speech do not, width features are
-    // evaluated against a 1280px default viewport.
+fn media_matches(prelude: &str, viewport: Viewport) -> bool {
     for query in split_top_level(prelude, ',') {
         let query = query.trim().to_ascii_lowercase();
-        if query.is_empty() {
-            continue;
-        }
+        if query.is_empty() { continue; }
         let negated = query.starts_with("not ");
-        let body = query
-            .strip_prefix("not ")
-            .or_else(|| query.strip_prefix("only "))
-            .unwrap_or(&query);
-        let mut matches = true;
-        for part in body.split(" and ") {
-            let part = part.trim();
+        let body = query.strip_prefix("not ").or_else(|| query.strip_prefix("only ")).unwrap_or(&query);
+        let matches=body.split(" and ").all(|part| {
+            let part=part.trim();
             match part {
-                "all" | "screen" => {}
-                "print" | "speech" => matches = false,
-                _ => {
-                    if let Some(feature) = part.strip_prefix('(').and_then(|p| p.strip_suffix(')')) {
-                        if let Some((name, value)) = feature.split_once(':') {
-                            let px = parse_px(value.trim());
-                            matches &= match name.trim() {
-                                "min-width" => px.map(|v| 1280.0 >= v).unwrap_or(false),
-                                "max-width" => px.map(|v| 1280.0 <= v).unwrap_or(false),
-                                "width" => px.map(|v| (1280.0 - v).abs() < 0.5).unwrap_or(false),
-                                "orientation" => value.trim() == "landscape",
-                                _ => false,
-                            };
-                        } else {
-                            matches = false;
-                        }
-                    } else if !part.is_empty() {
-                        matches = false;
-                    }
-                }
+                "all"|"screen"=>true,
+                "print"|"speech"=>false,
+                _=>part.strip_prefix('(').and_then(|p|p.strip_suffix(')')).map(|feature|media_feature(feature.trim(),viewport)).unwrap_or(false),
             }
-        }
-        if matches != negated {
-            return true;
-        }
+        });
+        if matches != negated { return true; }
     }
     false
 }
 
-fn parse_px(value: &str) -> Option<f64> {
-    let number: String = value
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
-        .collect();
-    let base: f64 = number.parse().ok()?;
-    if value.ends_with("em") || value.ends_with("rem") {
-        Some(base * 16.0)
-    } else {
-        Some(base)
+fn media_feature(feature:&str,viewport:Viewport)->bool {
+    if let Some((name,value))=feature.split_once(':') {
+        let value=value.trim();let name=name.trim();
+        if name=="orientation" {return match value {"landscape"=>viewport.width>viewport.height,"portrait"=>viewport.height>=viewport.width,_=>false};}
+        let Some(length)=parse_px(value) else{return false};
+        return match name {"min-width"=>viewport.width>=length,"max-width"=>viewport.width<=length,"width"=>viewport.width==length,"min-height"=>viewport.height>=length,"max-height"=>viewport.height<=length,"height"=>viewport.height==length,_=>false};
     }
+    // Media Queries Level 4 width/height comparisons: both orientations,
+    // optionally a bounded monotonic chain, using actual viewport lengths.
+    let mut parts=Vec::new();let mut ops=Vec::new();let mut start=0;
+    let bytes=feature.as_bytes();let mut i=0;
+    while i<bytes.len(){
+        if matches!(bytes[i],b'<'|b'>'|b'=') {
+            parts.push(feature[start..i].trim());let begin=i;i+=1;
+            if bytes[begin]!=b'='&&i<bytes.len()&&bytes[i]==b'=' {i+=1;}
+            ops.push(&feature[begin..i]);start=i;
+        }else{i+=1;}
+    }
+    parts.push(feature[start..].trim());
+    if ops.is_empty()||ops.len()>2||parts.iter().filter(|p|matches!(**p,"width"|"height")).count()!=1{return false;}
+    if ops.len()==2&&(!matches!(parts[1],"width"|"height")||ops[0].as_bytes()[0]!=ops[1].as_bytes()[0]||ops[0]=="="){return false;}
+    let values:Option<Vec<f64>>=parts.iter().map(|part|match *part{"width"=>Some(viewport.width),"height"=>Some(viewport.height),length=>parse_px(length)}).collect();
+    let Some(values)=values else{return false};
+    ops.iter().enumerate().all(|(i,op)|match *op {"<"=>values[i]<values[i+1],"<="=>values[i]<=values[i+1],">"=>values[i]>values[i+1],">="=>values[i]>=values[i+1],"="=>values[i]==values[i+1],_=>false})
+}
+
+fn parse_px(value: &str) -> Option<f64> {
+    let (number,multiple)=if let Some(v)=value.strip_suffix("rem"){(v,16.0)}else if let Some(v)=value.strip_suffix("em"){(v,16.0)}else if let Some(v)=value.strip_suffix("px"){(v,1.0)}else{(value,1.0)};
+    let number:f64=number.parse().ok()?;
+    if number.is_finite()&&number>=0.0&&(value.ends_with("px")||value.ends_with("em")||number==0.0){Some(number*multiple)}else{None}
 }
 
 fn strip_comments(input: &str) -> String {
@@ -2200,20 +2198,20 @@ pub(crate) fn compute_document_styles_scoped_shared(
         // A private WASM layout instance can reuse parsed sheets during
         // a single engine lifecycle. The key includes order, exact CSS,
         // and shadow scope IDs (which can change when the arena changes).
-        // CSS conditions here are independent of viewport; any future
-        // viewport-dependent parsing must extend this key. No computed
+        // Media predicates depend on the viewport, so it also forms part
+        // of the private parsed cache key. No computed
         // styles, DOM, or geometry are cached.
         return PARSED_SHEETS.with(|cell| {
             let mut cache = cell.borrow_mut();
             if let Some(parsed) = cache.as_ref() {
-                if parsed.sheets == sheets {
+                if parsed.sheets == sheets && parsed.viewport == viewport {
                     return compute_parsed_styles(doc, parsed, true, viewport);
                 }
             }
             // Drop old entry before parsing so repeated replacements
             // don't retain a sequence of large parsed sheets.
             *cache = None;
-            let parsed = ParsedStyles::new(sheets);
+            let parsed = ParsedStyles::new(sheets,viewport);
             let result = compute_parsed_styles(doc, &parsed, true, viewport);
             if parsed.sheets.len() <= 256 &&
                 parsed.sheets.iter().fold(0usize, |len, (_, css)| len.saturating_add(css.len())) <= 2 * 1024 * 1024 &&
@@ -2225,22 +2223,24 @@ pub(crate) fn compute_document_styles_scoped_shared(
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
-    compute_parsed_styles(doc, &ParsedStyles::new(sheets), true, viewport)
+    compute_parsed_styles(doc, &ParsedStyles::new(sheets,viewport), true, viewport)
 }
 
 struct ParsedStyles {
     #[cfg(target_arch = "wasm32")]
     sheets: Vec<(Option<NodeId>, String)>,
+    #[cfg(target_arch = "wasm32")]
+    viewport: Viewport,
     rules: Vec<Rule>,
     registered: BTreeMap<String, PropertyRegistration>,
 }
 
 impl ParsedStyles {
-    fn new(sheets: Vec<(Option<NodeId>, String)>) -> Self {
+    fn new(sheets: Vec<(Option<NodeId>, String)>,viewport:Viewport) -> Self {
         let mut rules = Vec::new();
         let mut layers = Vec::new();
         for (scope, css) in &sheets {
-            let mut parsed = parse_stylesheet_layered(css, rules.len(), &mut layers);
+            let mut parsed = parse_stylesheet_layered_viewport(css, rules.len(), &mut layers,viewport);
             for rule in parsed.iter_mut() {
                 rule.scope = *scope;
             }
@@ -2250,6 +2250,8 @@ impl ParsedStyles {
         Self {
             #[cfg(target_arch = "wasm32")]
             sheets,
+            #[cfg(target_arch = "wasm32")]
+            viewport,
             rules,
             registered,
         }
@@ -2268,7 +2270,7 @@ fn compute_styles_scoped_impl(
     indexed: bool,
     viewport: Viewport,
 ) -> ComputedStyleMap {
-    compute_parsed_styles(doc, &ParsedStyles::new(sheets), indexed, viewport).expanded()
+    compute_parsed_styles(doc, &ParsedStyles::new(sheets,viewport), indexed, viewport).expanded()
 }
 
 fn compute_parsed_styles(
@@ -2865,6 +2867,25 @@ mod tests {
         assert_eq!(style["margin-top"], "1px");
         assert_eq!(style["margin-left"], "2px");
         assert_eq!(style["color"], "rgb(0, 0, 0)");
+    }
+    #[test]
+    fn viewport_media_ranges_and_legacy_conditions() {
+        let desktop=Viewport{width:1280.0,height:800.0};
+        let phone=Viewport{width:375.0,height:812.0};
+        assert!(media_matches("(width>=40rem)",desktop));
+        assert!(!media_matches("(width>=40rem)",phone));
+        assert!(media_matches("not all and (width>=40rem)",phone));
+        assert!(media_matches("(40rem <= width < 90rem) and (height>=700px)",desktop));
+        assert!(media_matches("(90rem > width >= 40rem)",desktop));
+        assert!(!media_matches("(40rem <= width > 90rem)",desktop));
+        assert!(media_matches("(orientation: portrait) and (max-width: 400px)",phone));
+        assert!(!media_matches("(min-width: 700garbage)",desktop));
+        let doc=parse_document("<div id='nav' class='hidden sm:flex'></div>");
+        let id=doc.descendants(doc.root()).into_iter().find(|id|doc.attribute(*id,"id")==Some("nav")).unwrap();
+        let sheets=vec![(None,".hidden{display:none}.sm\\:flex{@media (width>=40rem){display:flex}}".to_string())];
+        let wide=compute_document_styles_scoped_with_viewport(&doc,sheets.clone(),desktop);
+        let narrow=compute_document_styles_scoped_with_viewport(&doc,sheets,phone);
+        assert_eq!(wide[&id]["display"],"flex");assert_eq!(narrow[&id]["display"],"none");
     }
     #[test]
     fn expanded_core_properties() {

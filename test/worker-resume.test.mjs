@@ -426,3 +426,20 @@ test('worker exception during producer-pressure relief is a later owned error ev
   assert.deepEqual(e.eval('__stasisTakeUnhandledRejections().rejections'),[]);
  }finally{e.dispose()}
 });
+
+test('bounded browser base64 codec works in page and isolated worker across cold restore',async()=>{
+ const e=await tab({pool:false,clock:()=>0});
+ try{
+  const expression=`(()=>{const malformed=x=>{try{x();return false}catch(e){return e.name}};
+     return [atob(' c2VyaWFs\\naXplcg== '),btoa(String.fromCharCode(0,255,128)),atob('YQ'),atob(''),
+       malformed(()=>atob('a')),malformed(()=>atob('YQ=')),malformed(()=>atob('YQ=!')),malformed(()=>btoa('é€'))]})()`;
+  const expected=['serializer','AP+A','a','','InvalidCharacterError','InvalidCharacterError','InvalidCharacterError','InvalidCharacterError'];
+  assert.deepEqual(e.eval(expression),expected);
+  register(e,{'base64.js':`const decode=atob;onmessage=e=>postMessage([decode===atob,${expression}]);`});
+  e.eval("globalThis.events=[];globalThis.w=new Worker('base64.js');w.onmessage=e=>events.push(e.data);w.postMessage(1)");
+  tick(e,3);assert.deepEqual(diagnostics(e),[[true,expected]]);
+  // A queued message exercises the same realm-local decoder after cold restore.
+  e.eval('w.postMessage(2)');const snapshot=e.snapshotFull();const r=await restoreEngine(snapshot,{pool:false,clock:()=>0});
+  try{tick(r,3);assert.deepEqual(diagnostics(r),[[true,expected],[true,expected]]);}finally{r.dispose();}
+ }finally{e.dispose();}
+});

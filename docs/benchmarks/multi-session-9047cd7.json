@@ -1,0 +1,156 @@
+{
+  "sessions": 12,
+  "concurrency": 3,
+  "bundleBytes": 67631,
+  "baseBytes": 1364836,
+  "baseMs": 1023.8662110000001,
+  "warmupMs": 138.00532799999996,
+  "freezeWallMs": 18035.105370999998,
+  "warmRestoreWallMs": 1326.417140999998,
+  "snapshotsByKind": {
+    "pagediff": 12
+  },
+  "guestLinearMemoryBytes": [
+    16777216
+  ],
+  "totalDiffBytes": 9567232,
+  "totalFullBytes": 17587393,
+  "samples": {
+    "forkMs": {
+      "n": 12,
+      "min": 48.9,
+      "median": 86.16,
+      "p95": 257.92,
+      "max": 257.92
+    },
+    "bootMs": {
+      "n": 12,
+      "min": 36.93,
+      "median": 100.65,
+      "p95": 512.65,
+      "max": 512.65
+    },
+    "diffFreezeMs": {
+      "n": 12,
+      "min": 59.82,
+      "median": 301.56,
+      "p95": 2020.52,
+      "max": 2020.52
+    },
+    "fullFreezeMs": {
+      "n": 12,
+      "min": 280.87,
+      "median": 429.88,
+      "p95": 1837.89,
+      "max": 1837.89
+    },
+    "diffBytes": {
+      "n": 12,
+      "min": 796556,
+      "median": 797197,
+      "p95": 797853,
+      "max": 797853
+    },
+    "fullBytes": {
+      "n": 12,
+      "min": 1463543,
+      "median": 1465478,
+      "p95": 1467609,
+      "max": 1467609
+    },
+    "warmRestoreMs": {
+      "n": 12,
+      "min": 45.07,
+      "median": 145.19,
+      "p95": 335.21,
+      "max": 335.21
+    },
+    "warmActionMs": {
+      "n": 12,
+      "min": 12.93,
+      "median": 19.51,
+      "p95": 50.35,
+      "max": 50.35
+    },
+    "coldRestoreMs": {
+      "n": 12,
+      "min": 207.15,
+      "median": 548.59,
+      "p95": 1991.81,
+      "max": 1991.81
+    },
+    "coldActionMs": {
+      "n": 12,
+      "min": 84.04,
+      "median": 219.51,
+      "p95": 679.72,
+      "max": 679.72
+    },
+    "coldEndToEndMs": {
+      "n": 12,
+      "min": 842.88,
+      "median": 1462.66,
+      "p95": 2891.43,
+      "max": 2891.43
+    },
+    "coldRssBytes": {
+      "n": 12,
+      "min": 119791616,
+      "median": 146804736,
+      "p95": 148946944,
+      "max": 148946944
+    }
+  },
+  "poolStats": {
+    "size": 3,
+    "idle": 3,
+    "checkedOut": 0,
+    "totalInstances": 3,
+    "memoryBytesPerInstance": 16777216,
+    "estimatedMemoryBytes": 50331648,
+    "maxMemoryBytes": null,
+    "hits": 24,
+    "misses": 0,
+    "fallbacks": 0,
+    "checkouts": 24,
+    "checkins": 24,
+    "created": 3,
+    "evicted": 21,
+    "disposedInstances": 0,
+    "restores": 24,
+    "pooledRestores": 24,
+    "checkoutMs": {
+      "median": 10.32,
+      "p95": 21.39,
+      "last": 9.47
+    },
+    "restoreMs": {
+      "median": 74.49,
+      "p95": 190.47,
+      "last": 17.86
+    },
+    "buckets": [
+      {
+        "key": "408771e84ff931a5efebb6462cd802a298de18fc8b880f81aa0741495f71b599:ed52750911cd3bc5a11e9a3906896414974745d839bec7c7304cbf5b519480ba:16777216:2147483648",
+        "idle": 3
+      }
+    ]
+  },
+  "rssBytes": {
+    "beforePool": 41824256,
+    "warmPool": 147058688,
+    "afterFreeze": 253960192,
+    "afterWarmRestore": 261726208,
+    "peakObserved": 294576128,
+    "processMaxRssKiB": 288652
+  },
+  "chromium": {
+    "version": null,
+    "available": false,
+    "reason": "/usr/bin/chromium: 153: exec: /usr/lib/chromium/chromium: not found"
+  },
+  "checks": "all fresh tenants blank; own host/storage/DOM identity; pending scoped lease only; wrong tenant response blocked; exact reactive count/layout and completion after warm and cross-process cold restore; duplicate completion rejected",
+  "node": "v24.24.0",
+  "platform": "linux",
+  "arch": "x64"
+}

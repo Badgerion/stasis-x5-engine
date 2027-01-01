@@ -117,3 +117,36 @@ test('Monaco-scale inherited theme variables fit the existing bounded layout wir
   assert.equal(values.color,'rgba(20, 30, 40, 0.5)');
   assert.equal(find(result.v.children,'row0').computedRef,row.computedRef,'identical row style encoded once');
 });
+
+test('exact live tree cache alternates measured nodes without stale CSS or geometry and bounds retained results',async()=>{
+ const {createNativeLayoutProvider,nativeLayout}=await import('../src/native-layout.js');
+ const cache=createNativeLayoutProvider(),viewport={width:800,height:500},extras={stylesheets:{'x.css':'#a{width:50vw} #probe{height:20px}'}};
+ const link={kind:'element',name:'link',attributes:[['rel','stylesheet'],['href','x.css']],children:[]};
+ const make=(probe=false)=>({children:[{kind:'element',name:'html',attributes:[],children:[{kind:'element',name:'head',attributes:[],children:[link]},{kind:'element',name:'body',attributes:[],children:[{kind:'element',name:'div',attributes:[['id','a']],children:probe?[{kind:'element',name:'div',attributes:[['id','probe']],children:[{kind:'text',text:'Measure'}]}]:[]}]}]}]});
+ const a=make(),b=make(true);
+ const one=cache(a,viewport,extras),two=cache(b,viewport,extras);
+ assert.equal(find(one.children,'a').geometry.width,400);
+ assert.ok(find(two.children,'probe'));
+ // Same exact layout must return fresh transfer objects and restore the
+ // original native result, even if a direct caller mutates the last output.
+ find(one.children,'a').geometry.width=999;
+ const c=cache(make(),viewport,extras);
+ assert.equal(find(c.children,'a').geometry.width,400);
+ assert.equal(find(c.children,'probe'),undefined);
+ assert.notEqual(c,one);
+ assert.deepEqual(cache(make(true),viewport,extras),nativeLayout(b,viewport,extras));
+ assert.equal(cache.cacheStats().hits,2);
+ const narrow=cache(a,{width:400,height:500},extras);
+ assert.equal(find(narrow.children,'a').geometry.width,200);
+ const changed={stylesheets:{'x.css':'#a{width:99px}'}};
+ assert.equal(find(cache(a,viewport,changed).children,'a').geometry.width,99);
+ assert.equal(cache.cacheStats().misses,4);
+ for(let i=0;i<12;i++)cache(a,{width:600+i,height:500},extras);
+ assert.ok(cache.cacheStats().entries<=8);
+ assert.ok(cache.cacheStats().bytes<=16*1024*1024);
+ const privateCache=createNativeLayoutProvider();
+ privateCache(a,viewport,extras);assert.equal(privateCache.cacheStats().hits,0);
+ assert.throws(()=>cache({children:[{kind:'bad'}]},viewport,{}),/invalid live node kind/);
+ assert.equal(cache.cacheStats().entries,0);
+ assert.deepEqual(cache(a,viewport,extras),nativeLayout(a,viewport,extras));
+});

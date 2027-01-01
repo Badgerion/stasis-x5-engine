@@ -2,7 +2,7 @@
 // runtime. All queued work is guest-owned and checkpointed. The native
 // bridge transfers data-only graph encodings, never callable/realm objects.
 (() => {
-  function makeCloneCodec() {
+  function makeCloneCodec(canvasHooks) {
     const cls=globalThis.__stasisNativeCloneClass;
     const cloneNative=globalThis.__stasisNativeClone;
     const keys=Object.keys, define=Object.defineProperty;
@@ -27,24 +27,34 @@
     function bad(message) { return new ERROR(message,'DataCloneError'); }
     function transfers(option) {
       const value=Array.isArray(option)?option:option?.transfer;
-      const buffers=[],ports=[],handles=[],result={buffers,ports,handles};
+      const buffers=[],ports=[],handles=[],canvases=[],hidden=[],result={buffers,ports,handles,canvases,hidden};
       if(value===undefined||value===null)return result;
       const seen=new Set();
       for(const item of value){
         if(seen.size>=64||seen.has(item))throw bad('Transfer list must contain distinct transferable objects');
         seen.add(item);
         if(cls(item)===bufferClass)buffers.push(item);
-        else {const handle=portHandle(item);if(!handle)throw bad('Unsupported transferable');ports.push(item);handles.push(handle);}
+        else if(canvasHooks?.is(item)){
+          const info=canvasHooks.prepare(item);let portIndex=-1;
+          if(info.port){const handle=portHandle(info.port);if(!handle)throw bad('Invalid canvas presentation capability');portIndex=ports.length;ports.push(info.port);handles.push(handle);hidden.push(portIndex);}
+          canvases.push({value:item,width:info.width,height:info.height,portIndex});
+        }else {const handle=portHandle(item);if(!handle)throw bad('Unsupported transferable');ports.push(item);handles.push(handle);}
       }
       return result;
     }
-    function encode(value,transferPorts=[]) {
+    function encode(value,transferPorts=[],transferCanvases=[],hidden=[]) {
       const refs=new Map(), nodes=[], pending=[];
       let properties=0;
       function ref(v) {
         if(v===null || typeof v==='undefined'||typeof v==='boolean'||typeof v==='number'||typeof v==='string'||typeof v==='bigint') return [0,v];
         if(typeof v!=='object' || (domNode && v instanceof domNode)) throw bad('Value cannot be structured-cloned');
         if(refs.has(v))return [1,refs.get(v)];
+        if(canvasHooks?.is(v)){
+          const info=transferCanvases.find(c=>c.value===v);
+          if(!info)throw bad('OffscreenCanvas must be transferred, not cloned');
+          if(nodes.length>=MAX_NODES)throw bad('Structured-clone graph exceeds node limit');
+          const index=nodes.length;refs.set(v,index);nodes.push(['offscreen',info.width,info.height,info.portIndex]);return [1,index];
+        }
         if(portHandle(v)){
           const portIndex=transferPorts.indexOf(v);
           if(portIndex<0)throw bad('MessagePort must be transferred, not cloned');
@@ -102,11 +112,13 @@
         else desc=['boxed',BigInt.prototype.valueOf.call(v)];
         nodes[index]=desc;
       }
-      return [root,nodes];
+      return [root,nodes,hidden];
     }
     function decode(graph,ports=[]) {
-      if(!Array.isArray(graph)||graph.length!==2||!Array.isArray(graph[1])||graph[1].length>MAX_NODES)throw bad('Invalid structured-clone graph');
-      const [root,nodes]=graph, out=new Array(nodes.length);
+      if(!Array.isArray(graph)||(graph.length!==2&&graph.length!==3)||!Array.isArray(graph[1])||graph[1].length>MAX_NODES)throw bad('Invalid structured-clone graph');
+      const [root,nodes,hidden=[]]=graph, out=new Array(nodes.length);
+      if(!Array.isArray(hidden)||hidden.some(i=>!Number.isInteger(i)||i<0||i>=ports.length)||new Set(hidden).size!==hidden.length)throw bad('Invalid hidden canvas presentation ports');
+      const used=new Set();
       function val(r) {
         if(!Array.isArray(r)||r.length!==2)throw bad('Invalid structured-clone reference');
         if(r[0]===0)return r[1];
@@ -117,7 +129,11 @@
         const n=nodes[i];
         if(!Array.isArray(n))throw bad('Invalid structured-clone node');
         switch(n[0]) {
-          case 'port':if(!Number.isInteger(n[1])||n[1]<0||n[1]>=ports.length)throw bad('Invalid transferred port index');out[i]=ports[n[1]];break;
+          case 'port':if(!Number.isInteger(n[1])||n[1]<0||n[1]>=ports.length||hidden.includes(n[1]))throw bad('Invalid transferred port index');out[i]=ports[n[1]];break;
+          case 'offscreen':{
+            if(!canvasHooks||!Number.isSafeInteger(n[1])||!Number.isSafeInteger(n[2])||!Number.isInteger(n[3])||n[3]<-1||n[3]!==-1&&(!hidden.includes(n[3])||used.has(n[3])))throw bad('Invalid OffscreenCanvas transfer');
+            if(n[3]>=0)used.add(n[3]);out[i]=canvasHooks.adopt(n[1],n[2],n[3]>=0?ports[n[3]]:null);break;
+          }
           case 'object':out[i]={};break;
           case 'array':out[i]=new Array(n[1]);break;
           case 'date':out[i]=new Date(n[1]);break;
@@ -150,22 +166,26 @@
       return val(root);
     }
     function send(native,args,value,option) {
-      const {buffers,ports,handles}=transfers(option);
-      const graph=encode(value,ports);
+      const {buffers,ports,handles,canvases,hidden}=transfers(option);
+      const graph=encode(value,ports,canvases,hidden);
+      // User getters during graph serialization may have changed or
+      // transferred a canvas. Revalidate before any native detachment.
+      for(const c of canvases){const current=canvasHooks.prepare(c.value);if(current.width!==c.width||current.height!==c.height||(c.portIndex<0?null:ports[c.portIndex])!==current.port)throw bad('Canvas changed during structured clone');}
       let result;try{result=native(...args,graph,buffers,handles);}catch(e){
         const message=String(e?.message||e);
         if(e instanceof RangeError&&message.startsWith('MessagePort '))throw new ERROR(message,'QuotaExceededError');
         throw bad(message);
       }
-      afterTransfer(ports);return result;
+      afterTransfer(ports);for(const c of canvases)canvasHooks.detach(c.value);return result;
     }
     function readPacket(packet){
       if(!packet||!Array.isArray(packet.ports)||packet.ports.length>64)throw bad('Invalid structured-clone packet');
-      const ports=Object.freeze(packet.ports.map(adoptPort));
-      return {data:decode(packet.graph,ports),ports};
+      const ports=packet.ports.map(adoptPort),data=decode(packet.graph,ports);
+      const hidden=packet.graph[2]||[];
+      return {data,ports:Object.freeze(ports.filter((_,index)=>!hidden.includes(index)))};
     }
     function clone(value,option){return readPacket(send(cloneNative,[],value,option)).data;}
-    return {encode,decode,readPacket,send,clone,bad,addRejectedBrand(reject){const previous=rejectObjects;rejectObjects=value=>previous(value)||reject(value);},installPorts(reject,lookup,adopt,transferred){rejectObjects=reject;portHandle=lookup;adoptPort=adopt;afterTransfer=transferred;}};
+    return {encode,decode,readPacket,send,clone,bad,addRejectedBrand(reject){const previous=rejectObjects;rejectObjects=value=>previous(value)||reject(value);},installPorts(reject,lookup,adopt,transferred){rejectObjects=reject;portHandle=lookup;adoptPort=adopt;afterTransfer=transferred;},configureCanvasChannels(){canvasHooks?.configureChannels();}};
   }
 
   // Native capabilities carry sole ownership of endpoints; every receiving
@@ -261,7 +281,7 @@
       for(const key of keys)Object.defineProperty(proto,key,{enumerable:true});
     Object.defineProperty(MessagePort.prototype,Symbol.toStringTag,{value:'MessagePort',configurable:true});
     Object.defineProperty(MessageChannel.prototype,Symbol.toStringTag,{value:'MessageChannel',configurable:true});
-    globalThis.MessagePort=MessagePort;globalThis.MessageChannel=MessageChannel;
+    globalThis.MessagePort=MessagePort;globalThis.MessageChannel=MessageChannel;codec.configureCanvasChannels();
     function next(){
       let port=null,minimum=Infinity;
       for(const ref of started){
@@ -294,7 +314,7 @@
 
   // This function runs in a newly created native JSContext. Its own function
   // declarations/prototypes/closures are distinct from the page's realm.
-  function workerRealmBootstrap(makeCodec,URLCtor,URLSearchParamsCtor,installNetwork,installWasm,installChannels) {
+  function workerRealmBootstrap(makeCodec,URLCtor,URLSearchParamsCtor,installNetwork,installWasm,installChannels,installBase64,installCanvas,installFonts) {
     const now=globalThis.__stasisNow, read=globalThis.__stasisWorkerRead, resolve=globalThis.__stasisWorkerResolve;
     const classicRead=globalThis.__stasisWorkerClassicRead, classicResolve=globalThis.__stasisWorkerClassicResolve;
     const classicEval=globalThis.__stasisEvalClassic, post=globalThis.__stasisWorkerPost;
@@ -303,9 +323,9 @@
     const entropy=globalThis.__stasisRandomBytes, entry=globalThis.__stasisWorkerEntryURL, isModule=globalThis.__stasisWorkerIsModule;
     class DOMException extends Error {constructor(message='',name='Error'){super(String(message));this.name=String(name);}}
     globalThis.DOMException=DOMException;
+    installBase64();
     globalThis.URL=URLCtor;globalThis.URLSearchParams=URLSearchParamsCtor;
-    const codec=makeCodec();
-    globalThis.structuredClone=codec.clone;
+    let codec;
     class Event {
       constructor(type,opts={}){this.type=String(type);this.cancelable=!!opts.cancelable;this.bubbles=false;this.defaultPrevented=false;this.target=null;this.currentTarget=null;this.timeStamp=now();this.isTrusted=false;}
       preventDefault(){if(this.cancelable)this.defaultPrevented=true;}
@@ -337,6 +357,7 @@
     Object.defineProperty(DedicatedWorkerGlobalScope.prototype,Symbol.toStringTag,{value:'DedicatedWorkerGlobalScope',configurable:true});
     globalThis.Event=Event;globalThis.MessageEvent=MessageEvent;globalThis.ErrorEvent=ErrorEvent;globalThis.EventTarget=EventTarget;
     globalThis.WorkerGlobalScope=WorkerGlobalScope;globalThis.DedicatedWorkerGlobalScope=DedicatedWorkerGlobalScope;
+    codec=makeCodec(installCanvas());globalThis.structuredClone=codec.clone;
     Object.setPrototypeOf(globalThis,DedicatedWorkerGlobalScope.prototype);
     Object.defineProperty(globalThis,Symbol.toStringTag,{value:'DedicatedWorkerGlobalScope',configurable:true});
     const target=new EventTarget(),targetState=eventState(target);
@@ -396,6 +417,7 @@
     // No other implicit I/O: socket/nested worker/port APIs refuse explicitly.
     function unsupported(){throw new DOMException('This worker I/O API is not implemented','NotSupportedError');}
     installNetwork(true,typeof globalThis.__stasisWorkerNetworkSubmit!=='function');
+    installFonts();
     installWasm();
     for(const key of ['WebSocket','EventSource','Worker','SharedWorker','BroadcastChannel'])globalThis[key]=class {constructor(){unsupported();}};
     const channels=installChannels(codec,true);
@@ -431,14 +453,14 @@
     function formatError(error){return String(error?.name||'Error')+': '+String(error?.message??error);}
   }
 
-  const codec=makeCloneCodec();
+  const codec=makeCloneCodec(globalThis.__stasisTakeCanvasTransferHooks?.());
   const source=globalThis.__stasisModuleSource;
   const create=globalThis.__stasisNativeWorkerCreate, send=globalThis.__stasisNativeWorkerSend;
   const step=globalThis.__stasisNativeWorkerStep, take=globalThis.__stasisNativeWorkerTake;
   const terminate=globalThis.__stasisNativeWorkerTerminate, exists=globalThis.__stasisNativeWorkerExists;
   const URLCtor=globalThis.URL;
   const normalizeModule=__stasisModuleURL, addressModule=__stasisModuleAddress;
-  const bootstrapCode='(()=>{'+StasisURLSearchParams.toString()+';'+StasisURL.toString()+';('+workerRealmBootstrap.toString()+')('+makeCloneCodec.toString()+',StasisURL,StasisURLSearchParams,'+__stasisInstallNetworkRealm.toString()+','+__stasisInstallNestedWasmRealm.toString()+','+installMessageChannels.toString()+');})()';
+  const bootstrapCode='(()=>{'+StasisURLSearchParams.toString()+';'+StasisURL.toString()+';('+workerRealmBootstrap.toString()+')('+makeCloneCodec.toString()+',StasisURL,StasisURLSearchParams,'+__stasisInstallNetworkRealm.toString()+','+__stasisInstallNestedWasmRealm.toString()+','+installMessageChannels.toString()+','+__stasisInstallBase64.toString()+','+StasisInstallCanvasRealm.toString()+','+__stasisInstallFontsRealm.toString()+');})()';
   function docAddress(){return String(document.baseURI||globalThis.location.href);}
   function getOrigin(url){
     const text=String(url);
@@ -703,7 +725,7 @@
       return u.origin===target&&target!=='null';
     }
     function frameRealmBootstrap(makeCodec,html,scriptAllowed,parentOrigin,installChannels,capture,frameURL,frameOrigin,viewport,installWorkers,workerSource,installNetwork,installBlob) {
-      const codec=makeCodec(), post=globalThis.__stasisWorkerPost;
+      const codec=makeCodec(globalThis.__stasisTakeCanvasTransferHooks?.()), post=globalThis.__stasisWorkerPost;
       const report=globalThis.__stasisWorkerFail, unhandled=globalThis.__stasisTakeUnhandledRejections;
       // No native resolver, broker or host functions (other than pure layout
       // and entropy) are installed in a frame. This proxy is realm-local.

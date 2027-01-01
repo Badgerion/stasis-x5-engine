@@ -132,3 +132,60 @@ fn exact_anon_binary_frame_capture_host_cors_and_body_checks() {
         }
     }
 }
+
+#[test]
+fn retained_rust_pool_separates_three_frame_worker_and_data_sessions(){
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    use std::time::Instant;
+    let calls=Arc::new(AtomicUsize::new(0));let recorded=calls.clone();
+    let resolver=frame_resolver_host_entry(&[CHILD.into()],Arc::new(move|url|{
+        recorded.fetch_add(1,Ordering::SeqCst);
+        Some(json!({"url":url,"status":200,"headers":[["content-type","text/html"]],"allowScripts":true,"html":"<p>Public</p>",
+            "workerResources":{"https://child.example/worker.js":"let n=0;onmessage=e=>postMessage([++n,e.data])"},
+            "responseResources":{"https://child.example/data.bin":{"url":"https://child.example/data.bin","status":200,"headers":[],"bodyBase64":"cHVibGlj"}}}))
+    })).unwrap();
+    let host=host_table(vec![resolver]);
+    let base=create_base_image(host.clone(),system_clock()).unwrap();
+    let pool=Pool::new(1,host,system_clock(),Some(base));pool.warmup(1).unwrap();
+    let mut checkpoints=Vec::new();
+    for marker in ["A","B","C"]{
+        let start=Instant::now();let mut e=pool.fork().unwrap();
+        assert_eq!(e.eval("[typeof marker,__stasisFrameIds()]").unwrap(),json!(["undefined",[]]));
+        e.eval(&format!("globalThis.marker='{marker}'; localStorage.setItem('marker',marker);globalThis.frame=document.createElement('iframe');frame.src='{CHILD}';document.body.append(frame);true")).unwrap();
+        for _ in 0..4{e.tick().unwrap();}
+        let id=e.eval("__stasisFrameIds()[0].id").unwrap().as_u64().unwrap() as u32;
+        e.eval_frame(id,&format!("globalThis.log=[];globalThis.bytes='';globalThis.worker=new Worker('./worker.js');worker.onmessage=e=>log.push(e.data);worker.postMessage('{marker}-first');fetch('https://child.example/data.bin').then(r=>r.text()).then(v=>bytes=v);true")).unwrap();
+        for _ in 0..4{e.tick().unwrap();}
+        assert_eq!(e.eval_frame(id,"[bytes,log]").unwrap(),json!(["public",[[1,format!("{marker}-first")]]]));
+        e.eval_frame(id,&format!("worker.postMessage('{marker}-queued');true")).unwrap();
+        // Force a same-size delta to exercise the warmed base bucket. A
+        // default full rebase intentionally falls back to a separate store.
+        let snapshot=e.snapshot_opts(false,false);
+        assert_eq!(decode_header(&snapshot).unwrap().kind,"pagediff");
+        println!("Rust tenant {marker} setup_ms={} snapshot_bytes={} guest_bytes={}",start.elapsed().as_millis(),snapshot.len(),decode_header(&snapshot).unwrap().memory_size);
+        checkpoints.push((marker,id,snapshot));e.dispose();
+    }
+    for (marker,id,snapshot) in checkpoints.iter().rev(){
+        let start=Instant::now();let mut e=pool.restore(&[snapshot.as_slice()]).unwrap();
+        for _ in 0..4{e.tick().unwrap();}
+        assert_eq!(e.eval("[marker,localStorage.getItem('marker')]").unwrap(),json!([marker,marker]));
+        e.eval_frame(*id,&format!("worker.postMessage('{marker}-last');true")).unwrap();
+        for _ in 0..4{e.tick().unwrap();}
+        assert_eq!(e.eval_frame(*id,"[bytes,log]").unwrap(),json!(["public",[[1,format!("{marker}-first")],[2,format!("{marker}-queued")],[3,format!("{marker}-last")]]]));
+        println!("Rust tenant {marker} restore_and_continue_ms={}",start.elapsed().as_millis());e.dispose();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst),3);
+    let stats=pool.stats();assert_eq!(stats.retained,1);assert_eq!(stats.idle,1);assert_eq!(stats.fallbacks,0);assert!(stats.hits>=6);
+}
+
+#[test]
+fn captured_document_and_worker_source_aggregate_admission(){
+    for capture in [json!({"html":"\0".repeat(100_000)}),json!({"html":"x".repeat(512*1024+1)}),
+        json!({"workerResources":{"https://child.example/1.js":"x".repeat(6*1024*1024),"https://child.example/2.js":"x".repeat(6*1024*1024),"https://child.example/3.js":"x".repeat(6*1024*1024)}})]{
+        let resolver=frame_resolver_host_entry(&[CHILD.into()],Arc::new(move |url|{
+            let mut result=json!({"url":url,"status":200,"headers":[["content-type","text/html"]],"html":"<p>ok</p>"});
+            result.as_object_mut().unwrap().extend(capture.as_object().unwrap().clone());Some(result)
+        })).unwrap();
+        assert!((resolver.1)(&[json!(CHILD)]).is_err());
+    }
+}

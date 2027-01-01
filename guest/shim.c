@@ -26,6 +26,8 @@ static int call_seq;
 #define STASIS_JOB_LIMIT 25000
 static unsigned interrupt_polls;
 static unsigned job_allowance;
+/* One generation per bounded outer host eval, not per Promise job. */
+static uint32_t outer_checkpoint;
 static unsigned classic_depth;
 static int jobs_active;
 static unsigned top_level_pressure_allowance;
@@ -199,6 +201,11 @@ fail:
 
 static JSValue now_fn(JSContext *c, JSValueConst t, int argc, JSValueConst *argv) {
   return JS_NewFloat64(c, stasis_now());
+}
+
+static JSValue checkpoint_fn(JSContext *c, JSValueConst t, int argc, JSValueConst *argv) {
+  (void)t; (void)argc; (void)argv;
+  return JS_NewUint32(c, outer_checkpoint);
 }
 
 /* A classic external script needs its actual URL as the source filename.
@@ -400,6 +407,8 @@ int stasis_init(void) {
   JS_SetHostPromiseRejectionTracker(rt, rejection_tracker, NULL);
   JSValue global = JS_GetGlobalObject(ctx);
   JS_SetPropertyStr(ctx, global, "__stasisNow", JS_NewCFunction(ctx, now_fn, "__stasisNow", 0));
+  JS_DefinePropertyValueStr(ctx, global, "__stasisNativeCheckpoint",
+      JS_NewCFunction(ctx, checkpoint_fn, "__stasisNativeCheckpoint", 0), 0);
   JS_DefinePropertyValueStr(ctx, global, "__stasisEvalClassic",
       JS_NewCFunction(ctx, eval_classic, "__stasisEvalClassic", 2), 0);
   JS_DefinePropertyValueStr(ctx, global, "__stasisTakeUnhandledRejections",
@@ -565,6 +574,7 @@ static int eval_context(JSContext *c, const char *code, int len) {
   JS_UpdateStackTop(rt);
   interrupt_polls = STASIS_INTERRUPT_POLLS;
   job_allowance = STASIS_JOB_LIMIT;
+  outer_checkpoint++;
   nested_reset_budget();
   JSValue v = JS_Eval(c, code, len, "<eval>", JS_EVAL_TYPE_GLOBAL);
   if (JS_IsException(v)) {

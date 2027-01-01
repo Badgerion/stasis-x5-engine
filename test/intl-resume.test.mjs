@@ -75,3 +75,45 @@ test('Intl formatter closures, locale state and segmentation resume in another p
     const r=JSON.parse(child.stdout);assert.notEqual(r.pid,process.pid);assert.deepEqual(r.state,['£1,234.56','few','👨‍👩‍👧‍👦',true]);
   }finally{e.dispose();rmSync(dir,{force:true,recursive:true})}
 });
+
+test('engine-owned locale source installs isolated worker Intl and resumes formatter closures plus new workers in another process',async()=>{
+ const e=await createEngine({pool:false,clock:()=>0}),dir=mkdtempSync(join(tmpdir(),'stasis-worker-intl-')),file=join(dir,'heap.bin');
+ try{
+  const base='https://intl-worker.example/';
+  e.runScripts([],base);
+  e.registerModules({[base+'formatter.js']:`
+    const format=new Intl.NumberFormat('en-GB',{style:'currency',currency:'GBP'}).format;
+    const date=new Intl.DateTimeFormat('en-US',{dateStyle:'medium',timeZone:'UTC'});
+    const segmenter=new Intl.Segmenter('en-US');
+    let count=0;
+    postMessage(['ready',typeof __stasisNativeInstallIntlSource,typeof mainSecret,typeof document]);
+    onmessage=({data:n})=>{count++;postMessage([count,format(n),date.format(Date.UTC(2003,1,3)),
+      (1234.5).toLocaleString('en-US'),new Date(Date.UTC(2003,1,3)).toLocaleDateString('en-GB',{timeZone:'UTC'}),
+      [...segmenter.segment('A👨‍👩‍👧‍👦B')].map(x=>x.segment),
+      typeof Intl.Collator])};
+  `},base);
+  e.eval(`globalThis.mainSecret='parent';globalThis.events=[];globalThis.w=new Worker('formatter.js',{type:'module'});
+    w.onmessage=e=>events.push(e.data);w.postMessage(1234.56)`);
+  for(let i=0;i<5;i++)e.tick();
+  const first=e.eval('events');
+  const expected=['Feb 3, 2003','1,234.5','03/02/2003',['A','👨‍👩‍👧‍👦','B'],'undefined'];
+  assert.deepEqual(first,[['ready','undefined','undefined','undefined'],[1,'£1,234.56',...expected]]);
+  assert.equal(e.eval('typeof __stasisNativeInstallIntlSource'), 'undefined');
+  e.eval("w.postMessage(42)");
+  writeFileSync(file,e.snapshotFull());
+  const module=new URL('../src/index.js',import.meta.url).href;
+  const child=spawnSync(process.execPath,['--input-type=module','-e',`
+    import fs from 'node:fs';import assert from 'node:assert/strict';import{restoreEngine}from${JSON.stringify(module)};
+    const e=await restoreEngine(fs.readFileSync(process.argv[1]),{pool:false,clock:()=>0});
+    const expected=${JSON.stringify(expected)},first=${JSON.stringify(first)};
+    assert.deepEqual(e.eval('events'),first);
+    for(let i=0;i<5;i++)e.tick();
+    assert.deepEqual(e.eval('events'),[...first,[2,'£42.00',...expected]]);
+    e.eval("globalThis.w2=new Worker('formatter.js',{type:'module'});w2.onmessage=e=>events.push(e.data);w2.postMessage(7)");
+    for(let i=0;i<5;i++)e.tick();
+    assert.deepEqual(e.eval('events.slice(-2)'),[['ready','undefined','undefined','undefined'],[1,'£7.00',...expected]]);
+    assert.equal(e.eval('typeof __stasisNativeInstallIntlSource'),'undefined');e.dispose();
+  `,file],{encoding:'utf8',timeout:60000});
+  assert.equal(child.status,0,child.stderr||child.stdout);
+ }finally{e.dispose();rmSync(dir,{force:true,recursive:true})}
+});

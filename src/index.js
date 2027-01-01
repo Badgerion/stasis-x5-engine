@@ -19,3 +19,7 @@ export { nativeLayout } from './native-layout.js';
 export { frameResolverHostEntry, inlineFrameCaptureHostEntry } from "./frame.js";
 
 export { decodeCapturedPng, createCapturedPngStore } from './raster.js';
+
+// Optional process-supervised Node sessions, with active admission and hard
+// host operation deadlines. The existing synchronous API remains available.
+export {createHostSessionManager,StasisHostSessionManager} from './host-session.js';

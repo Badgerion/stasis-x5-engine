@@ -1,3 +1,4 @@
+import {cooperativeClock} from './cooperative-clock.mjs';
 // Real deployed playground, including its own Wasm-bindgen parser and
 // compiler/bundler. Never posts a fabricated compiled bundle to the frame.
 import assert from 'node:assert/strict';
@@ -12,10 +13,12 @@ const origins=['https://data.jsdelivr.com','https://registry.npmjs.org','https:/
 const policy=new NetworkPolicy(url.href,'realworld-svelte').allowWorkerNetwork();for(const o of origins)policy.allowCorsOrigin(o);
 const sources=new Map(m.entries.filter(x=>x.src&&x.code).map(x=>[x.src,x.code]));
 const host=moduleResolverHostEntry(u=>{if(new URL(u).origin!==orig)return null;if(sources.has(u))return sources.get(u);let f=path.join(dir,createHash('sha256').update(u).digest('hex'));if(fs.existsSync(f))return fs.readFileSync(f,'utf8');return null;});
+const priorMeta=JSON.parse(fs.readFileSync(path.join(dir,phase==='freeze'?'freeze.json':'compiled-preview-meta.json'),'utf8'));
+const turnClock=cooperativeClock(priorMeta.cooperativeClock,{restoring:true});
 const start=performance.now(),snapshot=path.join(dir,phase==='freeze'?'snapshot.bin':'compiled-preview.bin');
 const helper=process.env.STASIS_REALWORLD_NATIVE_LAYOUT_HELPER;
 const layoutProvider=helper?((tree,viewport,extras)=>{const q=spawnSync(helper,[],{input:JSON.stringify([tree,viewport,extras]),maxBuffer:64*1024*1024,timeout:20000});if(q.status!==0)throw new Error('native layout helper failed: '+String(q.stderr));const d=JSON.parse(q.stdout);if(d.e)throw new Error(d.e);return d.v;}):undefined;
-const e=await restoreEngine(fs.readFileSync(snapshot),{host,pool:false,layoutProvider});const restoreMs=Math.round(performance.now()-start),network=[],checkpointErrors=[];
+const e=await restoreEngine(fs.readFileSync(snapshot),{host,clock:turnClock.clock,pool:false,layoutProvider});const restoreMs=Math.round(performance.now()-start),network=[],checkpointErrors=[];
 function allowed(raw){try{const u=new URL(raw);if(u.protocol!=='https:'||u.username||u.password)return false;
  if(u.origin===orig)return u.pathname!=='/content.json';
  return(u.origin===origins[0]&&u.pathname.startsWith('/v1/packages/npm/')&&u.pathname.endsWith('/resolved'))||
@@ -23,7 +26,7 @@ function allowed(raw){try{const u=new URL(raw);if(u.protocol!=='https:'||u.usern
  (u.origin===origins[2]&&u.pathname.startsWith('/svelte/'));
 }catch{return false;}}
 async function pump(){
- Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,15);
+ if(turnClock.clock)turnClock.turn();else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,15);
  try{e.tick();}catch(err){checkpointErrors.push(String(err));if(!/microtask checkpoint limit exceeded/.test(String(err)))throw err;}
  const batch=e.drainNetwork(policy);
  for(const r of batch.requests){
@@ -72,13 +75,13 @@ try{
   const f=initial.state.frame.id;e.evalFrame(f,"globalThis.__proofButton=document.querySelector('button');true");
   click(initial.state);const after=await waitFor('real preview click',s=>s.heading==='Hello world!'&&/clicks:\s*1/i.test(s.button||''),10);
   const bytes=e.snapshotFull();fs.writeFileSync(path.join(dir,'compiled-preview.bin'),bytes);
-  const meta={phase,pid:process.pid,initial,after,bytes:bytes.length,restoreMs,network,checkpointErrors};fs.writeFileSync(path.join(dir,'compiled-preview-meta.json'),JSON.stringify(meta));console.log(JSON.stringify(meta));
+  const meta={phase,pid:process.pid,initial,after,bytes:bytes.length,restoreMs,network,checkpointErrors,cooperativeClock:turnClock.state()};fs.writeFileSync(path.join(dir,'compiled-preview-meta.json'),JSON.stringify(meta));console.log(JSON.stringify(meta));
  }else{
   const previous=JSON.parse(fs.readFileSync(path.join(dir,'compiled-preview-meta.json'),'utf8'));assert.notEqual(previous.pid,process.pid);
   const restored=frameState();assert.deepEqual(restored,previous.after.state);assert.equal(e.evalFrame(restored.frame.id,"__proofButton===document.querySelector('button')"),true);
   click(restored);const next=await waitFor('new click after cold restore',s=>s.heading==='Hello world!'&&/clicks:\s*2/i.test(s.button||''),12);
   await sourceEdit('world','restored');const changed=await waitFor('real editor-triggered recompilation',s=>s.heading==='Hello restored!'&&s.input==='restored',120);
   click(changed.state);const after=await waitFor('new compiled component click',s=>s.heading==='Hello restored!'&&/clicks:\s*1/i.test(s.button||''),12);
-  console.log(JSON.stringify({phase,pid:process.pid,restoreMs,restored,next,changed,after,network,checkpointErrors,result:'DEPLOYED_COMPILED_PREVIEW_PASS'}));
+  console.log(JSON.stringify({phase,pid:process.pid,restoreMs,restored,next,changed,after,network,checkpointErrors,cooperativeClock:turnClock.state(),result:'DEPLOYED_COMPILED_PREVIEW_PASS'}));
  }
 }finally{e.dispose();}

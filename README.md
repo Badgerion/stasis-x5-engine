@@ -226,6 +226,18 @@ Host functions cross the boundary with primitive arguments and returns
 (string, number, boolean, null, undefined). Object returns cross as JSON.
 Guest errors throw with the guest error name and message.
 
+### Optional process-supervised Node host
+
+`createHostSessionManager({ maxActiveSessions, deadlineMs, startupDeadlineMs })`
+runs each admitted session in a dedicated Node child process. Its async
+operations use external wall-clock supervision; a timed-out process is
+terminated and never reused, and a prior snapshot can be restored in a
+fresh child. Unlike a retained instance pool, admission covers starting,
+running and terminating sessions. This is not an OS sandbox or an RSS
+limit; the direct synchronous API is unchanged. See
+[process-supervised Node sessions](docs/host-sessions.md) for callback
+configuration, resource bounds, and deployment limitations.
+
 ## Guest DOM v1
 
 Everything below lives inside snapshotable memory and survives freeze and

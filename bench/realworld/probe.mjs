@@ -1,3 +1,4 @@
+import {cooperativeClock} from './cooperative-clock.mjs';
 import {expanded,action as expandedAction,state as expandedState} from './expanded-actions.mjs';
 import fs from 'node:fs';import path from 'node:path';import {spawnSync} from 'node:child_process';import {createHash} from 'node:crypto';
 import {createEngine,restoreEngine,moduleResolverHostEntry,NetworkPolicy} from '../../src/index.js';
@@ -6,11 +7,16 @@ const traceNativeLayout=createNativeLayoutProvider();
 const nativeHelper=process.env.STASIS_REALWORLD_NATIVE_LAYOUT_HELPER;
 function nativeReference(tree,viewport,extras){const q=spawnSync(nativeHelper,[],{input:JSON.stringify([tree,viewport,extras]),maxBuffer:64*1024*1024,timeout:20000});if(q.status!==0)throw new Error('native layout reference failed: '+String(q.stderr));const d=JSON.parse(q.stdout);if(d.e)throw new Error(d.e);return d.v;}
 const [name,phase='freeze']=process.argv.slice(2),dir=path.resolve('realworld-results',name),m=JSON.parse(fs.readFileSync(path.join(dir,'input.json'),'utf8')),url=new URL(m.url),docurl=url.href.split('#')[0];
-const out={name,phase,url:m.url,pid:process.pid,scriptAssets:m.entries.filter(e=>e.src).length,omittedThirdParty:m.omittedCrossOrigin,modules:[],network:[],steps:[]};
+const priorFile=path.join(dir,'freeze.json');
+const turnClock=cooperativeClock(phase==='restore'&&fs.existsSync(priorFile)?JSON.parse(fs.readFileSync(priorFile,'utf8')).cooperativeClock:null,{restoring:phase==='restore'});
+const mermaidEditorScope=name==='mermaid'&&process.argv.includes('--editor-scope');
+const mermaidFirstCheckpoint=name==='mermaid'&&process.argv.includes('--first-editor-checkpoint');
+const out={name,phase,mermaidEditorScope,mermaidFirstCheckpoint,url:m.url,pid:process.pid,scriptAssets:m.entries.filter(e=>e.src).length,omittedThirdParty:m.omittedCrossOrigin,modules:[],network:[],steps:[]};
 const policy=new NetworkPolicy(docurl,'realworld-'+name);
 const nestedWasmMemoryBytes=name==='sqljs'?32*1024*1024:undefined;
 if(['svelte','desmos','sqljs','sqlite'].includes(name))policy.allowWorkerNetwork?.();
 const compileSvelte=name==='svelte'&&process.env.STASIS_SVELTE_COMPILE==='1';
+const earlySvelte=compileSvelte&&process.env.STASIS_SVELTE_EARLY_CHECKPOINT==='1';
 const compilerOrigins=['https://data.jsdelivr.com','https://registry.npmjs.org','https://pkg.svelte.dev'];
 if(compileSvelte)for(const origin of compilerOrigins)policy.allowCorsOrigin(origin);
 
@@ -42,9 +48,11 @@ function allowedNetwork(s){
  }catch{return false;}
 }
 const srcs=new Map(m.entries.filter(x=>x.src&&x.code).map(x=>[x.src,x.code]));
-const host=moduleResolverHostEntry(u=>{if(!allowed(u)||out.modules.length>=(name==='mermaid'?256:120)){out.modules.push({url:u,status:'blocked'});return null}if(srcs.has(u))return srcs.get(u);let f=path.join(dir,createHash('sha256').update(u).digest('hex')),b=fs.existsSync(f)?fs.readFileSync(f):null;if(!b&&phase==='freeze'){let p=spawnSync('curl',['--proto','=https','--max-time','10','--max-filesize','8388608','-fsS',u],{maxBuffer:8400000,timeout:13000});if(p.status===0&&p.stdout.length){b=p.stdout;fs.writeFileSync(f,b)}}out.modules.push({url:u,status:b?'ok':'unavailable',bytes:b?.length??0});if(!b)return null;let s=b.toString();srcs.set(u,s);return s});
+let captureBytes=0;
+const host=moduleResolverHostEntry(u=>{if(process.env.STASIS_REALWORLD_TRACE==='1')console.error('module',u);
+if(!allowed(u)||(name==='mermaid'&&!new URL(u).pathname.startsWith('/_app/immutable/'))||out.modules.length>=(name==='mermaid'&&!mermaidEditorScope?384:120)){out.modules.push({url:u,status:'blocked'});return null}if(srcs.has(u))return srcs.get(u);let f=path.join(dir,createHash('sha256').update(u).digest('hex')),b=fs.existsSync(f)?fs.readFileSync(f):null;if(!b&&phase==='freeze'){let p=spawnSync('curl',['--proto','=https','--max-time','10','--max-filesize','8388608','-fsS',u],{maxBuffer:8400000,timeout:13000});if(p.status===0&&p.stdout.length){b=p.stdout;fs.writeFileSync(f,b)}}if(b&&name==='mermaid'&&captureBytes+b.length>64*1024*1024){out.modules.push({url:u,status:'byte-budget',bytes:b.length});return null}out.modules.push({url:u,status:b?'ok':'unavailable',bytes:b?.length??0});if(!b)return null;captureBytes+=b.length;let s=b.toString();srcs.set(u,s);return s});
 function inspect(){return e.eval("({title:document.title,nodes:document.querySelectorAll('*').length,buttons:Array.from(document.querySelectorAll('button')).slice(0,18).map(b=>({text:b.textContent.trim().slice(0,70),label:b.getAttribute('aria-label'),title:b.getAttribute('title')})),inputs:Array.from(document.querySelectorAll('input,textarea,[contenteditable=true]')).slice(0,12).map(b=>({placeholder:b.getAttribute('placeholder'),class:b.className,aria:b.getAttribute('aria-label')})),canvas:document.querySelectorAll('canvas').length,text:document.body.textContent.replace(/\\s+/g,' ').slice(0,500),scripts:globalThis.__stasisScriptResults||[],logs:globalThis.__probeLogs||[]})")}
-function pump(rounds=3){for(let i=0;i<rounds;i++){Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);step('tick',()=>e.tick());let batch=step('drain',()=>e.drainNetwork(policy));if(!batch?.requests?.length)continue;for(let r of batch.requests){let res={url:r.url,method:r.method,sequence:r.sequence};try{if(r.method!=='GET'||!allowedNetwork(r.url)||out.network.length>=(compileSvelte?96:12)){res.status='denied';e.completeNetwork(policy,r.sequence,'denied')}else{let hdr=path.join(dir,'headers.tmp');const cache=path.join(dir,'network-'+createHash('sha256').update(r.url).digest('hex'));let p,hs; if(compileSvelte&&process.env.STASIS_REALWORLD_REUSE_CACHE==='1'&&fs.existsSync(cache+'.body')&&fs.existsSync(cache+'.headers')){p={status:0,stdout:fs.readFileSync(cache+'.body')};hs=fs.readFileSync(cache+'.headers','utf8')}else{p=spawnSync('curl',['--proto','=https','--max-time','15','--max-filesize','4194304','-sS','-H','Origin: '+url.origin,'-D',hdr,r.url],{maxBuffer:4205000,timeout:18000});hs=fs.existsSync(hdr)?fs.readFileSync(hdr,'utf8'):'';if(compileSvelte&&p.status===0){fs.writeFileSync(cache+'.body',p.stdout);fs.writeFileSync(cache+'.headers',hs)}}let last=hs.trim().split(/\r?\n\r?\n/).at(-1).split(/\r?\n/),match=last.shift()?.match(/^HTTP\/\S+\s+(\d+)\s*(.*)/);if(p.status!==0||!match){res.status='transport-error';e.completeNetwork(policy,r.sequence,'transport-error')}else{let h=last.map(l=>{let j=l.indexOf(':');return j>0?[l.slice(0,j).trim(),l.slice(j+1).trim()]:null}).filter(Boolean);res.status=+match[1];res.bytes=p.stdout.length;e.completeNetwork(policy,r.sequence,{status:+match[1],statusText:match[2],headers:h,body:p.stdout,url:r.url,redirected:false})}}}catch(err){res.error=String(err).slice(0,180);try{e.completeNetwork(policy,r.sequence,'transport-error')}catch{}}out.network.push(res)}}}
+function pump(rounds=3){for(let i=0;i<rounds;i++){if(turnClock.clock)turnClock.turn();else Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);step('tick',()=>e.tick());let batch=step('drain',()=>e.drainNetwork(policy));if(!batch?.requests?.length)continue;for(let r of batch.requests){let res={url:r.url,method:r.method,sequence:r.sequence};try{if(r.method!=='GET'||!allowedNetwork(r.url)||out.network.length>=(compileSvelte?96:12)){res.status='denied';e.completeNetwork(policy,r.sequence,'denied')}else{let hdr=path.join(dir,'headers.tmp');const cache=path.join(dir,'network-'+createHash('sha256').update(r.url).digest('hex'));let p,hs; if(compileSvelte&&process.env.STASIS_REALWORLD_REUSE_CACHE==='1'&&fs.existsSync(cache+'.body')&&fs.existsSync(cache+'.headers')){p={status:0,stdout:fs.readFileSync(cache+'.body')};hs=fs.readFileSync(cache+'.headers','utf8')}else{p=spawnSync('curl',['--proto','=https','--max-time','15','--max-filesize','4194304','-sS','-H','Origin: '+url.origin,'-D',hdr,r.url],{maxBuffer:4205000,timeout:18000});hs=fs.existsSync(hdr)?fs.readFileSync(hdr,'utf8'):'';if(compileSvelte&&p.status===0){fs.writeFileSync(cache+'.body',p.stdout);fs.writeFileSync(cache+'.headers',hs)}}let last=hs.trim().split(/\r?\n\r?\n/).at(-1).split(/\r?\n/),match=last.shift()?.match(/^HTTP\/\S+\s+(\d+)\s*(.*)/);if(p.status!==0||!match){res.status='transport-error';e.completeNetwork(policy,r.sequence,'transport-error')}else{let h=last.map(l=>{let j=l.indexOf(':');return j>0?[l.slice(0,j).trim(),l.slice(j+1).trim()]:null}).filter(Boolean);res.status=+match[1];res.bytes=p.stdout.length;e.completeNetwork(policy,r.sequence,{status:+match[1],statusText:match[2],headers:h,body:p.stdout,url:r.url,redirected:false})}}}catch(err){res.error=String(err).slice(0,180);try{e.completeNetwork(policy,r.sequence,'transport-error')}catch{}}out.network.push(res)}}}
 function action(second){
  if(expanded.has(name))return expandedAction(e,name,second,pump);
  if(name==='desmos')return e.eval(`(()=>{const c=globalThis.Calc;
@@ -93,7 +101,7 @@ function appState(){
 const geom=()=>e.eval("(()=>{let r=__probeOriginal.getBoundingClientRect();return [r.x,r.y,r.width,r.height]})()");
 try{
  if(phase==='freeze'){
-  let t=performance.now();e=await createEngine({host,layoutProvider,nestedWasmMemoryBytes});out.createMs=Math.round(performance.now()-t);
+  let t=performance.now();e=await createEngine({host,clock:turnClock.clock,layoutProvider,nestedWasmMemoryBytes});out.createMs=Math.round(performance.now()-t);
   step('native HTML + CSS',()=>e.loadNativeDocument(fs.readFileSync(m.html,'utf8'),{viewport:{width:1280,height:800},stylesheets:m.styles}));
   e.configureNetwork(policy);
   if(url.hash)e.eval('location.hash='+JSON.stringify(url.hash));
@@ -108,15 +116,31 @@ try{
   if(name==='paint'){
     const startup=step('paint synchronous readiness',()=>e.eval("__stasisScriptResults?.find(s=>s.src?.endsWith('/src/app.js'))?.status || null"));
     if(startup===null||startup==='pending')pump(5);
+  }else if(earlySvelte){
+    // A bootstrap checkpoint only. The independent strict compiled gate
+    // still waits for the original compiler/preview and interactions.
+    for(let i=0;i<=40;i++){
+      const ready=e.eval("({model:document.querySelector('.cm-content')?.cmTile?.view?.state?.doc?.toString()||null,frame:__stasisFrameIds().find(f=>f.title==='Result')||null})");
+      if(ready.model?.includes("$state('world')")){out.svelteEarly={turns:i,editor:true,frame:ready.frame};break;}
+      if(i<40)pump(1);
+    }
+    if(!out.svelteEarly)throw Error('Actual Svelte source editor did not initialize');
+  }else if(mermaidEditorScope||mermaidFirstCheckpoint){
+    pump(1);
   }else pump(compileSvelte?28:name==='mermaid'?8:5);
-  out.before=step('inspect',inspect);out.action=step('page interaction',()=>action(false));if(name!=='paint')pump(3);out.after=step('post action',inspect);out.appState=step('app state',appState);
+  if(mermaidEditorScope||mermaidFirstCheckpoint){
+    out.before=step('inspect',inspect);out.action={why:mermaidEditorScope?'scoped mounted editor checkpoint':'full capture mounted editor/diagram boot checkpoint'};out.after=out.before;out.appState=step('app state',appState);
+    if(!out.appState?.editor){process.exitCode=1;throw Error('actual editor did not mount');}
+  }else{
+  out.before=step('inspect',inspect);out.action=step('page interaction',()=>action(false));if(name!=='paint'&&!earlySvelte)pump(3);out.after=step('post action',inspect);out.appState=step('app state',appState);
+  }
   if(name==='desmos')e.eval('globalThis.__probeCalculator=globalThis.Calc');
   if(name==='codemirror'||name==='sqljs')e.eval('globalThis.__probeEditor=typeof editor!==\'undefined\'?editor:null');
   e.eval("globalThis.__probeOriginal=document.querySelector('button')||document.querySelector('input')||document.body");
-  out.geom=step('geometry',geom);
-  t=performance.now();let snap=e.snapshotFull();out.freezeMs=Math.round(performance.now()-t);out.snapshotBytes=snap.length;out.heapBytes=e.memoryImage().length;fs.writeFileSync(path.join(dir,'snapshot.bin'),snap);out.sha256=createHash('sha256').update(snap).digest('hex');
+  out.geom=(mermaidEditorScope||mermaidFirstCheckpoint)?null:step('geometry',geom);
+  out.cooperativeClock=turnClock.state();t=performance.now();let snap=e.snapshotFull();out.freezeMs=Math.round(performance.now()-t);out.snapshotBytes=snap.length;out.heapBytes=e.memoryImage().length;fs.writeFileSync(path.join(dir,'snapshot.bin'),snap);out.sha256=createHash('sha256').update(snap).digest('hex');
  }else{
-  let bytes=fs.readFileSync(path.join(dir,'snapshot.bin')),t=performance.now();e=await restoreEngine(bytes,{host,layoutProvider,nestedWasmMemoryBytes});out.restoreMs=Math.round(performance.now()-t);out.snapshotBytes=bytes.length;
-  out.before=step('inspect restored (no scripts/ticks)',inspect);out.preActionState=step('restored app state',appState);out.identity=step('same object ref',()=>e.eval("__probeOriginal===(document.querySelector('button')||document.querySelector('input')||document.body)"));if(name==='desmos')out.calculatorIdentity=step('same calculator instance',()=>e.eval('!!globalThis.Calc&&globalThis.Calc===__probeCalculator'));if(name==='codemirror'||name==='sqljs')out.editorIdentity=step('same editor instance',()=>e.eval('!!globalThis.__probeEditor&&globalThis.__probeEditor===editor'));out.geom=step('geometry',geom);out.action=step('new action after restore',()=>action(true));if(name!=='paint')pump(3);out.after=step('post second action',inspect);out.appState=step('app state',appState)
+  let bytes=fs.readFileSync(path.join(dir,'snapshot.bin')),t=performance.now();e=await restoreEngine(bytes,{host,clock:turnClock.clock,layoutProvider,nestedWasmMemoryBytes});out.restoreMs=Math.round(performance.now()-t);out.snapshotBytes=bytes.length;
+  out.before=step('inspect restored (no scripts/ticks)',inspect);out.preActionState=step('restored app state',appState);out.identity=step('same object ref',()=>e.eval("__probeOriginal===(document.querySelector('button')||document.querySelector('input')||document.body)"));if(name==='desmos')out.calculatorIdentity=step('same calculator instance',()=>e.eval('!!globalThis.Calc&&globalThis.Calc===__probeCalculator'));if(name==='codemirror'||name==='sqljs')out.editorIdentity=step('same editor instance',()=>e.eval('!!globalThis.__probeEditor&&globalThis.__probeEditor===editor'));out.geom=step('geometry',geom);out.action=step('new action after restore',()=>action(true));if(name!=='paint'&&!earlySvelte)pump(3);out.after=step('post second action',inspect);out.appState=step('app state',appState)
  }
 }catch(err){out.fatal=String(err).slice(0,1200)}finally{if(e){try{out.rejections=e.eval("(()=>{let r=__stasisTakeUnhandledRejections();return {dropped:r.dropped,rejections:r.rejections.map(x=>({reason:String(x.reason).slice(0,500),stack:String(x.reason?.stack||'').slice(0,1200)}))}})()")}catch(_){}e.dispose();}fs.writeFileSync(path.join(dir,phase+'.json'),JSON.stringify(out,null,2));console.log(JSON.stringify({name,phase,pid:out.pid,fatal:out.fatal,action:out.action,freezeMs:out.freezeMs,restoreMs:out.restoreMs,snapshotBytes:out.snapshotBytes,heapBytes:out.heapBytes,before:out.before?.scripts?.map(s=>({src:s.src,status:s.status,error:s.error})),network:out.network,stepErrors:out.steps.filter(s=>s.error)}))}

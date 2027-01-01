@@ -52,6 +52,35 @@ rejection, exact source selection, deferred load, unknown capture behavior,
 and a genuine fresh-process continuation. It uses original synthetic raster
 data and cannot establish real geographic-pixel coverage.
 
+A repeatable strict actual-app gate is available:
+
+```sh
+python3 bench/realworld/prepare.py osm
+node bench/realworld/osm-raster.mjs freeze --synthetic-fixture
+node bench/realworld/osm-raster.mjs restore --synthetic-fixture
+```
+
+With original, separately generated synthetic PNG captures (explicit fixture
+mode, not geographic tiles), the actual unmodified Leaflet app loaded six
+visible tiles, natural size 256×256 and opacity 1. A 6.8 MiB snapshot restored
+the same real map/control identity and all tile DOM boxes. The host rebuilt
+exactly the same 409×548 RGBA raster from its retained sources, painting
+224,132 pixels. The real Zoom In control advanced from zoom 5 to 6 with six
+new tile URLs, all loaded and visible, and the raster changed from SHA-256
+`27679baa0b591cb836e26ba96530f1cdec992fdac0e2ebb578e8714b35a62281` to
+`b21724b1f7ec5bda2286bc5aa91ec1e89ddd15a5dd61cb7465661d131f36f381`.
+Result: `OSM_SYNTHETIC_CAPTURE_COLD_PASS`. No tile network is used in this
+fixture run.
+
+For an explicitly approved operator-supplied geographic capture, use the
+same commands without `--synthetic-fixture` and set
+`STASIS_OSM_CAPTURE_MANIFEST` to a local JSON mapping from exact tile URL to
+local PNG filename. Files must be verified genuine geographic tile responses
+by the trusted embedder; the gate cannot establish provider provenance. It
+rejects the known denial image and identical viewport sources. The optional
+`STASIS_REALWORLD_NATIVE_LAYOUT_HELPER` same-source layout helper can accelerate
+this gate.
+
 **Remaining release gate:** obtain authorized actual geographic PNG tile bytes
 from an approved provider/host capture, validate the real Leaflet image load
 lifecycle, compose the visible native geometry with attribution present,

@@ -27,16 +27,33 @@ fn checked_url(value: &str, fragments: bool) -> Result<Url, String> {
     Ok(u)
 }
 
-fn resources(value: Option<&Value>) -> Result<Map<String, Value>, String> {
+// Count encoded JSON without allocating a second capture-sized buffer.
+fn json_fits(value:&impl serde::Serialize,limit:usize)->bool{
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self,bytes:&[u8])->std::io::Result<usize>{
+            if bytes.len()>self.0 {return Err(std::io::Error::other("capture exceeds capacity"));}
+            self.0-=bytes.len();Ok(bytes.len())
+        }
+        fn flush(&mut self)->std::io::Result<()>{Ok(())}
+    }
+    serde_json::to_writer(Count(limit),value).is_ok()
+}
+fn resources(value: Option<&Value>,max:usize,worker:bool) -> Result<Map<String, Value>, String> {
     let mut result = Map::new();
     if let Some(value) = value {
         let entries = value.as_object().ok_or("invalid frame resources")?;
-        if entries.len() > 128 {
+        if entries.len() > if worker {32} else {128} {
             return Err("frame resource count exceeded".into());
         }
+        let mut raw_bytes=0usize;
         for (key, source) in entries {
             let normalized = checked_url(key, false)?.to_string();
-            if !source.is_string() || result.insert(normalized, source.clone()).is_some() {
+            let source_len=source.as_str().ok_or("invalid captured frame resource")?.len();
+            if worker && source_len>8*1024*1024{return Err("captured frame worker resource exceeds 8 MiB".into());}
+            raw_bytes=raw_bytes.saturating_add(normalized.len()).saturating_add(source_len);
+            if raw_bytes>max{return Err("captured frame resource capacity exceeded".into());}
+            if result.insert(normalized, source.clone()).is_some() {
                 return Err("invalid or duplicate captured frame resource".into());
             }
         }
@@ -62,6 +79,7 @@ fn response_resources(value:&Value,document_url:&Url)->Result<Map<String,Value>,
     let entries=value.as_object().ok_or("invalid captured frame data responses")?;
     if entries.len()>64{return Err("captured frame data response count exceeded".into());}
     let mut result=Map::new();
+    let mut raw_bytes=0usize;
     for (key,response) in entries {
         let address=checked_url(key,false)?;
         let canonical=address.as_str();
@@ -76,6 +94,7 @@ fn response_resources(value:&Value,document_url:&Url)->Result<Map<String,Value>,
         let mut allow_origin=None;
         let mut clean=Vec::new();
         let mut header_bytes=0usize;
+        let mut retained_header_bytes=0usize;
         for pair in headers{
             let pair=pair.as_array().filter(|p|p.len()==2).ok_or("invalid captured frame data headers")?;
             let name=pair[0].as_str().ok_or("invalid captured frame data header name")?;
@@ -96,15 +115,18 @@ fn response_resources(value:&Value,document_url:&Url)->Result<Map<String,Value>,
                 return Err("captured frame data must be public and credential-independent".into());
             }
             if !["set-cookie","set-cookie2","content-encoding","transfer-encoding","content-length"].contains(&key.as_str()){
+                retained_header_bytes=retained_header_bytes.saturating_add(key.len()).saturating_add(val.len());
                 clean.push(json!([key,val]));
             }
         }
         if address.origin()!=document_url.origin()&&allow_origin!=Some("*")&&allow_origin!=Some(document_url.origin().ascii_serialization().as_str()){
             return Err("captured frame data CORS origin not authorized".into());
         }
+        raw_bytes=raw_bytes.saturating_add(2*canonical.len()).saturating_add(body.len()).saturating_add(retained_header_bytes);
+        if raw_bytes>8*1024*1024{return Err("captured frame data response capacity exceeded".into());}
         result.insert(canonical.into(),json!({"url":canonical,"status":200,"headers":clean,"allowOrigin":allow_origin,"bodyBase64":body}));
     }
-    if serde_json::to_vec(&result).map_err(|_|"invalid captured frame data response")?.len()>8*1024*1024{
+    if !json_fits(&result,8*1024*1024){
         return Err("captured frame data response capacity exceeded".into());
     }
     Ok(result)
@@ -145,18 +167,19 @@ fn validate_capture(u: &Url, value: Value) -> Result<Value, String> {
     if mime.as_deref() != Some("text/html") {
         return Err("frame capture must be HTML".into());
     }
+    if html.len()>CAPTURE_LIMIT{return Err("frame capture exceeds 512 KiB".into());}
     let mut capture = json!({
         "url":u.as_str(),"origin":u.origin().ascii_serialization(),"html":html,
         "allowScripts":value.get("allowScripts").and_then(Value::as_bool)==Some(true),
-        "resources":resources(value.get("resources"))?,"stylesheets":resources(value.get("stylesheets"))?,
+        "resources":resources(value.get("resources"),CAPTURE_LIMIT,false)?,"stylesheets":resources(value.get("stylesheets"),CAPTURE_LIMIT,false)?,
     });
-    if serde_json::to_vec(&capture).map_err(|_| "invalid frame capture")?.len() > CAPTURE_LIMIT {
+    if !json_fits(&capture,CAPTURE_LIMIT) {
         return Err("frame capture exceeds 512 KiB".into());
     }
     if let Some(value)=value.get("workerResources") {
-        let workers=resources(Some(value))?;
+        let workers=resources(Some(value),16*1024*1024,true)?;
         if workers.len()>32 || workers.values().any(|v|v.as_str().unwrap_or("").len()>8*1024*1024) ||
-            serde_json::to_vec(&workers).map_err(|_|"invalid frame worker capture")?.len()>16*1024*1024 {
+            !json_fits(&workers,16*1024*1024) {
             return Err("captured frame worker resources exceed capacity".into());
         }
         capture["workerResources"]=Value::Object(workers);
@@ -164,9 +187,12 @@ fn validate_capture(u: &Url, value: Value) -> Result<Value, String> {
     if let Some(value)=value.get("responseResources"){
         capture["responseResources"]=Value::Object(response_resources(value,u)?);
     }
-    let extra=json!({"workers":capture.get("workerResources").cloned().unwrap_or_else(||json!({})),
-        "data":capture.get("responseResources").cloned().unwrap_or_else(||json!({}))});
-    if serde_json::to_vec(&extra).map_err(|_|"invalid combined frame resources")?.len()>16*1024*1024{
+    // Serialize borrowed maps, not another clone of both captures.
+    #[derive(serde::Serialize)]
+    struct Extra<'a>{workers:&'a Value,data:&'a Value}
+    let empty=json!({});
+    let extra=Extra{workers:capture.get("workerResources").unwrap_or(&empty),data:capture.get("responseResources").unwrap_or(&empty)};
+    if !json_fits(&extra,16*1024*1024){
         return Err("combined frame worker and data capture exceeds 16 MiB".into());
     }
     Ok(capture)
@@ -210,13 +236,13 @@ pub fn frame_resolver_host_entry(
 pub fn inline_frame_capture_host_entry(parent_document_url:&str,capture:Value)->Result<(String,HostFn),String>{
     let parent=checked_url(parent_document_url,false)?.to_string();
     if !capture.is_object(){return Err("invalid inline frame capture".into());}
-    let modules=resources(capture.get("resources"))?;
-    let styles=resources(capture.get("stylesheets"))?;
+    let modules=resources(capture.get("resources"),8*1024*1024,true)?;
+    let styles=resources(capture.get("stylesheets"),CAPTURE_LIMIT,false)?;
     if modules.len()>32 || modules.values().any(|v|v.as_str().unwrap_or("").len()>8*1024*1024) ||
-        serde_json::to_vec(&modules).map_err(|_|"invalid inline module capture")?.len()>8*1024*1024{
+        !json_fits(&modules,8*1024*1024){
         return Err("inline frame module capture exceeds capacity".into());
     }
-    if serde_json::to_vec(&styles).map_err(|_|"invalid inline stylesheet capture")?.len()>CAPTURE_LIMIT{
+    if !json_fits(&styles,CAPTURE_LIMIT){
         return Err("inline frame stylesheet capture exceeds capacity".into());
     }
     let result=json!({"parentUrl":parent,"allowScripts":capture.get("allowScripts").and_then(Value::as_bool)==Some(true),
