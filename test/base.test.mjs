@@ -220,3 +220,17 @@ test('snapshot container rejects oversized decoded payload, malformed page count
   const realBase=await createBaseImage({host});
   await assert.rejects(restoreEngine(Array(MAX_CHAIN_ARTIFACTS+1).fill(realBase),{host}),e=>e.code==='chain-too-deep');
 });
+
+test('full production bootstrap fits the explicit 16 MiB ceiling and preserves enrolled realm sources', async () => {
+  const maxGuestMemoryBytes=16*1024*1024;
+  const base=await createBaseImage({maxGuestMemoryBytes,clock:()=>0});
+  assert.equal(baseImageInfo(base).totalPages,4096);
+  assert.equal(baseImageInfo(base).memorySize,maxGuestMemoryBytes);
+  const tab=await restoreEngine(base,{pool:false,maxGuestMemoryBytes,clock:()=>0});
+  try {
+    assert.deepEqual(tab.eval("[typeof Intl.DateTimeFormat,typeof Worker,typeof crypto,typeof __stasisNativeInstallIntlSource]"),['function','function','object','undefined']);
+    assert.equal(tab.eval("new Intl.NumberFormat('en-US').format(1234)"),'1,234');
+    assert.equal(tab.dirtyPages().totalPages,4096);
+    assert.throws(()=>tab.eval('new ArrayBuffer(32*1024*1024)'),/out of memory/i);
+  }finally{tab.dispose()}
+});
