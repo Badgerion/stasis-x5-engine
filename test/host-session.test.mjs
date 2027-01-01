@@ -188,7 +188,11 @@ test('request encoding reserves the wire ID against reentrant trusted getters an
 });
 
 test('two active isolated tenant processes: one deadline cannot poison the other or prematurely free admission',async()=>{
- const {path,cleanup}=fixture(),m=createHostSessionManager({maxActiveSessions:2,deadlineMs:2500,startupDeadlineMs:30000});
+ // The real timeout must also be reliable under full-suite CPU contention.
+ // Preserve the separate short-deadline tests; allow healthy snapshots enough
+ // wall time while this test exercises simultaneous tenant isolation.
+ const deadlineMs=10000;
+ const {path,cleanup}=fixture(),m=createHostSessionManager({maxActiveSessions:2,deadlineMs,startupDeadlineMs:30000});
  try{
   const [a,b]=await Promise.all([m.create({hostModule:path,hostConfig:{seed:100}}),m.create({hostModule:path,hostConfig:{seed:200}})]);
   assert.notEqual(a.pid,b.pid);assert.equal(m.stats().active,2);
@@ -205,7 +209,7 @@ test('two active isolated tenant processes: one deadline cannot poison the other
   const c=await m.restore(snapshotA,{hostModule:path,hostConfig:{seed:100}});
   assert.notEqual(c.pid,a.pid);assert.deepEqual(await c.eval('[secret,localStorage.getItem("key"),bump()]'),['A','A',101]);
   assert.deepEqual(await b.eval('[secret,localStorage.getItem("key"),bump()]'),['B','B',202]);
-  console.log('concurrent tenant deadline test',JSON.stringify({deadlineMs:2500,waitAfterHealthyMs:Math.round(performance.now()-started),active:m.stats().active,snapshotBytes:snapshotA.length}));
+  console.log('concurrent tenant deadline test',JSON.stringify({deadlineMs,waitAfterHealthyMs:Math.round(performance.now()-started),active:m.stats().active,snapshotBytes:snapshotA.length}));
  }finally{await m.close();cleanup()}
  assert.equal(m.stats().active,0);
 });

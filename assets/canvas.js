@@ -327,9 +327,20 @@ class CanvasRenderingContext2D {
     const words=new Uint32Array(p.buffer),solid=clear?(this._alpha?0:0xff000000):fast?pack(style):0;
     const inv=style instanceof CanvasPattern?inverse(s.transform):null;
     const transparent=this._alpha?0:0xff000000;
+    // A user-space linear gradient whose transformed direction has no
+    // horizontal component is constant across this scanline. Preserve
+    // exact sampling and byte rounding while avoiding per-pixel allocation.
+    const gradient=style instanceof CanvasGradient&&style._type==='linear'&&style._inverse?style:null;
+    // Require literal zero terms, not cancellation from a rotated
+    // gradient, so floating-point evaluation is identical at every x.
+    const rowConstant=!!gradient&&gradient._args[2]===gradient._args[0]&&gradient._inverse[1]===0;
     const sweep=(y,a,b,erase=false)=>{
       if(!s.clip&&(erase||fast)){words.fill(erase?transparent:solid,y*w+a,y*w+b);return;}
-      for(let x=a;x<b;x++){const k=y*w+x;if(s.clip&&!s.clip[k])continue;if(erase||fast)words[k]=erase?transparent:solid;else blend(p,k*4,paintColor(style,x+.5,y+.5,inv),s.globalAlpha,s.globalCompositeOperation,!this._alpha);}
+      const rowColor=rowConstant&&!erase&&!fast?paintColor(style,a+.5,y+.5,inv):null;
+      if(rowColor&&!s.clip&&rowColor[3]===255&&s.globalAlpha===1&&['source-over','copy'].includes(s.globalCompositeOperation)){
+        words.fill(pack(new Uint8ClampedArray(rowColor)),y*w+a,y*w+b);return;
+      }
+      for(let x=a;x<b;x++){const k=y*w+x;if(s.clip&&!s.clip[k])continue;if(erase||fast)words[k]=erase?transparent:solid;else blend(p,k*4,rowColor||paintColor(style,x+.5,y+.5,inv),s.globalAlpha,s.globalCompositeOperation,!this._alpha);}
     };
     for(let y=outside?0:lo;y<(outside?h:hi);y++){
       const spans=y>=lo&&y<hi?spansAt(edges,y+.5,w,rule):[];let last=0;
@@ -397,6 +408,31 @@ class CanvasRenderingContext2D {
     const lx=Math.max(0,sx),ly=Math.max(0,sy),rx=Math.min(sw0,sx+sw),ry=Math.min(sh0,sy+sh);if(rx<=lx||ry<=ly)return;
     dx+=(lx-sx)*dw/sw;dy+=(ly-sy)*dh/sh;dw*=(rx-lx)/sw;dh*=(ry-ly)/sh;sx=lx;sy=ly;sw=rx-lx;sh=ry-ly;
     const inv=inverse(this._state.transform);if(!inv)return;const pixels=source===this.canvas?sourcePixels(source).slice():sourcePixels(source),smooth=this._state.imageSmoothingEnabled;
+    // At equal integral source/destination sizes and identity transform
+    // each destination center samples precisely the corresponding texel,
+    // irrespective of interpolation mode. Keep the same blend equations.
+    const s=this._state;
+    if(!s.clip&&s.globalAlpha===1&&s.globalCompositeOperation==='source-over'&&s.transform.every((v,i)=>v===I[i])&&sw===dw&&sh===dh&&[sx,sy,sw,sh,dx,dy].every(Number.isSafeInteger)){
+      const target=this.canvas._pixels(),tw=this.canvas.width,th=this.canvas.height;
+      const left=Math.max(0,dx),right=Math.min(tw,dx+dw),top=Math.max(0,dy),bottom=Math.min(th,dy+dh);
+      const targetWords=new Uint32Array(target.buffer,target.byteOffset,target.byteLength/4);
+      const srcWords=pixels.byteOffset%4===0?new Uint32Array(pixels.buffer,pixels.byteOffset,pixels.byteLength/4):null;
+      for(let y=top;y<bottom;y++){
+        let from=((sy+y-dy)*sw0+sx+left-dx)*4,to=(y*tw+left)*4;
+        for(let x=left;x<right;x++,from+=4,to+=4){
+          const saByte=pixels[from+3],daByte=target[to+3];
+          if(!saByte){if(!this._alpha){if(!daByte)targetWords[to/4]=0xff000000;else if(daByte!==255){const da=daByte/255;for(let j=0;j<3;j++)target[to+j]=target[to+j]*da;target[to+3]=255;}}else if(!daByte)targetWords[to/4]=0;continue;}
+          if(saByte===255||this._alpha&&!daByte){
+            if(srcWords)targetWords[to/4]=srcWords[from/4];else{target[to]=pixels[from];target[to+1]=pixels[from+1];target[to+2]=pixels[from+2];target[to+3]=saByte;}
+            continue;
+          }
+          const sa=saByte/255,da=daByte/255,g=1-sa,a=Math.min(1,sa+da*g);
+          if(!this._alpha){for(let j=0;j<3;j++)target[to+j]=Math.min(255,pixels[from+j]*sa+target[to+j]*da*g);target[to+3]=255;}
+          else{for(let j=0;j<3;j++)target[to+j]=Math.min(255,(pixels[from+j]*sa+target[to+j]*da*g)/a);target[to+3]=a*255;}
+        }
+      }
+      publishCanvas(this.canvas);return;
+    }
     const style={_sample(x,y){
       [x,y]=point(inv,x,y);const u=sx+(x-dx)*sw/dw,v=sy+(y-dy)*sh/dh;
       if(!smooth){const k=(clamp(Math.floor(v),0,sh0-1)*sw0+clamp(Math.floor(u),0,sw0-1))*4;return Array.from(pixels.subarray(k,k+4));}

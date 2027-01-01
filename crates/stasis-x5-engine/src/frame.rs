@@ -6,6 +6,7 @@ use std::{collections::HashSet, sync::Arc};
 use url::Url;
 
 const CAPTURE_LIMIT: usize = 512 * 1024;
+const DATA_ITEM_LIMIT:usize=4*1024*1024;
 pub type SharedFrameResolver = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 
 fn checked_url(value: &str, fragments: bool) -> Result<Url, String> {
@@ -78,6 +79,14 @@ fn canonical_base64_size(text:&str)->Option<usize>{
 fn response_resources(value:&Value,document_url:&Url)->Result<Map<String,Value>,String>{
     let entries=value.as_object().ok_or("invalid captured frame data responses")?;
     if entries.len()>64{return Err("captured frame data response count exceeded".into());}
+    // Preflight aggregate encoded bodies before constructing output copies.
+    let mut body_bytes=0usize;
+    for response in entries.values(){
+        let body=response.get("bodyBase64").and_then(Value::as_str).ok_or("missing captured frame data body")?;
+        if body.len()>((DATA_ITEM_LIMIT+2)/3)*4{return Err("invalid, oversized captured frame data response".into());}
+        body_bytes=body_bytes.checked_add(body.len()).ok_or("captured frame data response capacity exceeded")?;
+        if body_bytes>8*1024*1024{return Err("captured frame data response capacity exceeded".into());}
+    }
     let mut result=Map::new();
     let mut raw_bytes=0usize;
     for (key,response) in entries {
@@ -88,7 +97,7 @@ fn response_resources(value:&Value,document_url:&Url)->Result<Map<String,Value>,
         let headers=response.get("headers").and_then(Value::as_array).ok_or("missing captured frame data headers")?;
         if result.contains_key(canonical)||checked_url(response_url,false)?!=address||
             response.get("status").and_then(Value::as_u64)!=Some(200)||headers.len()>64||
-            body.len()>((1024*1024+2)/3)*4||canonical_base64_size(body).filter(|n|*n<=1024*1024).is_none(){
+            body.len()>((DATA_ITEM_LIMIT+2)/3)*4||canonical_base64_size(body).filter(|n|*n<=DATA_ITEM_LIMIT).is_none(){
             return Err("invalid, oversized or redirected captured frame data response".into());
         }
         let mut allow_origin=None;

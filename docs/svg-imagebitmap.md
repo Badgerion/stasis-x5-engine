@@ -90,3 +90,78 @@ the original pixels and drew the same image at a second position
 with the same actual worker context. This is a strict original
 resource and graphics transfer checkpoint; the test worker is not
 the deployed Pixi renderer and no visible 2048 gameplay is claimed.
+
+## SVG resource hot-path performance checkpoint
+
+The ordered diagnostic now completes **all 18 original captured
+resources** without skipping any filter stage. The performance patch
+uses three mathematically equivalent hot paths: constant scanline
+sampling only when literal zero terms prove a vertical linear gradient
+has no x dependence (with the same Uint8ClampedArray rounding);
+integral 1:1 identity-coordinate source-over copying with the same
+alpha equations; and sparse constant-RGB alpha matrices, exact
+normal/source-over blending and alpha-only composites in the existing
+SVG filter pipeline. Other inputs retain the general raster paths.
+This does not change the bounded Gaussian approximation, path coverage,
+or other stated graphics limitations.
+
+A staged baseline profile of original resource 0 (576×576) under
+concurrent load measured SVG decode 38,489 ms, of which gradient shape
+rasterization was 13,268 ms, followed by actual bitmap copy 11 ms,
+independent Canvas2D drawImage 17,810 ms, and hash scan 391 ms.
+The optimized paired run measured decode 10,439 ms, copy 1.6 ms,
+drawImage 111 ms, and hash scan 602 ms. The output hash 4212278629,
+302,776 painted pixels, 61,128 translucent pixels and center RGBA
+[155,136,120,255] were unchanged. Resource 4's drawImage measurement
+was 390 ms before and 6.5 ms after, with unchanged output. These are
+observed functional timings under variable system load, not controlled
+latency targets.
+
+The first full ordered pass completed all 18 in 58.62 seconds of
+measured resource work. An exact final-source second pass completed
+all 18 in 21.78 seconds (large resources 0 and 2 in 7.20 and 5.29
+seconds). Each of the 18 second-pass result objects was identical to
+the first-pass result, including source hashes, actual RGBA hashes,
+painted/translucent counts and center RGBA. All six previously
+recorded pre-optimization resource result objects were also identical.
+
+| Original resource index | RGBA hash | Painted pixels |
+| --- | ---: | ---: |
+| 0 | 4212278629 | 302776 |
+| 1 | 1977531145 | 11580 |
+| 2 | 2371723389 | 302776 |
+| 3 | 59051657 | 11580 |
+| 4 | 2698644309 | 14124 |
+| 5 | 1741920613 | 14124 |
+| 6 | 102810469 | 14124 |
+| 7 | 3366950461 | 14124 |
+| 8 | 643536393 | 14124 |
+| 9 | 2986722965 | 14124 |
+| 10 | 2787433153 | 17056 |
+| 11 | 1116380285 | 17128 |
+| 12 | 298551808 | 17248 |
+| 13 | 2856469721 | 17248 |
+| 14 | 65972701 | 19396 |
+| 15 | 3672834073 | 16752 |
+| 16 | 1360887237 | 58419 |
+| 17 | 572995237 | 20404 |
+
+Final-source actual resource 4 native queued transfer and two separate
+cold processes also passed again (1,327,874-byte queued snapshot,
+same 2698644309 hash/14,124 painted pixels before and after the second
+actual worker draw). Differential Canvas tests compare integral copy
+against the general clipped raster for arbitrary RGBA, transparent
+destinations, opaque targets, source crops, negative positions,
+smoothing switches and overlapping self-copy. All targeted Canvas,
+ImageBitmap and fast-path regression tests passed (9/9).
+
+```sh
+node bench/realworld/pixi-svg-profile.mjs 0 4
+node bench/realworld/pixi-svg-bitmap-diagnostic.mjs
+node bench/realworld/pixi-svg-bitmap-transfer.mjs 4
+node --test test/canvas-raster-fast.test.mjs test/image-bitmap-resume.test.mjs test/canvas-resume.test.mjs
+```
+
+This closes the **captured 18-resource bounded SVG decoding** gate,
+not general SVG fidelity or actual Pixi visible gameplay. Font and
+WebGL2 rendering remain distinct capabilities.

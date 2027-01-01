@@ -389,6 +389,7 @@ static JSModuleDef *module_loader(JSContext *c, const char *name, void *opaque, 
 }
 
 #include "nested.inc"
+#include "fonts.inc"
 #include "workers.inc"
 
 __attribute__((export_name("stasis_init")))
@@ -414,6 +415,7 @@ int stasis_init(void) {
   JS_DefinePropertyValueStr(ctx, global, "__stasisTakeUnhandledRejections",
       JS_NewCFunction(ctx, drain_rejections, "__stasisTakeUnhandledRejections", 0), 0);
   install_worker_main_api(ctx, global);
+  install_font_api(ctx,global);
   install_nested_api(ctx,global);
   JS_FreeValue(ctx, global);
   return ctx ? 0 : -1;

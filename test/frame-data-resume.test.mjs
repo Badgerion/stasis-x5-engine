@@ -25,10 +25,13 @@ test('frame host capture validates exact URLs, anonymous public CORS, canonical 
  assert.throws(()=>make(cors,data(cors,'*',undefined,{url:same}))(doc));
  assert.throws(()=>make(cors,data(cors,'*',undefined,{status:302}))(doc));
  assert.throws(()=>make(cors,data(cors,'*',undefined,{bodyBase64:'YR=='}))(doc),/invalid/);
- assert.throws(()=>make(cors,data(cors,'*',Buffer.alloc(1024*1024+1)))(doc),/invalid|exceeds/);
+ assert.throws(()=>make(cors,data(cors,'*',Buffer.alloc(4*1024*1024+1)))(doc),/invalid|exceeds/);
  assert.throws(()=>make(cors,data(cors,'*',undefined,{headers:[['access-control-allow-origin','*'],['vary','Cookie']]}))(doc),/public/);
  assert.throws(()=>make(cors,data(cors,'*',undefined,{headers:[['access-control-allow-origin','*'],['access-control-allow-origin','*']]}))(doc),/duplicate/);
  assert.throws(()=>make('https://u:p@cdn.example/private',data(cors,'*'))(doc),/credentials/);
+ assert.ok(make(cors,data(cors,'*',Buffer.alloc(2440000)))(doc).responseResources[cors].bodyBase64.length>1024*1024);
+ const huge=Buffer.alloc(4*1024*1024);
+ assert.throws(()=>frameResolverHostEntry([doc],url=>({url,status:200,headers:[['content-type','text/html']],html:'<p>x</p>',responseResources:{[cors]:data(cors,'*',huge),[onlyTuple]:data(onlyTuple,'*',huge)}})).__stasisResolveFrameDocument(doc),/capacity exceeded/);
  const out=make(cors,data(cors,'*'))(doc).responseResources[cors];
  assert.ok(!out.headers.some(([k])=>k==='set-cookie'));
 });
@@ -127,4 +130,24 @@ test('frame capture admission rejects aggregate sources and exact escaped JSON s
  assert.throws(()=>frame({workerResources:{[same+'?1']:script,[same+'?2']:script,[same+'?3']:script}}),/16 MiB/);
  const body=Buffer.alloc(1024*1024);
  assert.throws(()=>frame({responseResources:Object.fromEntries(Array.from({length:7},(_,i)=>[same+'?'+i,data(same+'?'+i,null,body)]))}),/capacity/);
+});
+
+test('2.44 MB bounded public captured module body survives a frame restore without expanding egress',async()=>{
+ const url='https://cdn.example/large-public.bin',bytes=Buffer.alloc(2440000,0x5a);bytes[0]=1;bytes[bytes.length-1]=255;
+ const host=frameResolverHostEntry([doc],u=>({url:u,status:200,headers:[['content-type','text/html']],html:'<p>Frame</p>',allowScripts:true,responseResources:{[url]:data(url,'*',bytes)}}));
+ const e=await createEngine({pool:false,host});
+ let r;
+ try{
+  e.runScripts([],parent);e.eval('globalThis.f=document.createElement("iframe");f.src='+JSON.stringify(doc)+';document.body.append(f)');tick(e);
+  const id=e.eval('__stasisFrameIds()[0].id');
+  e.evalFrame(id,`globalThis.values=[];globalThis.read=async()=>{const result=await fetch(${JSON.stringify(url)});const b=new Uint8Array(await result.arrayBuffer());values.push([b.length,b[0],b[b.length-1],result.type]);};read();true`);tick(e);
+  assert.deepEqual(e.evalFrame(id,'values'),[[2440000,1,255,'cors']]);
+  e.evalFrame(id,"addEventListener('message',()=>read())");
+  e.eval("f.contentWindow.postMessage('read','*')");
+  const snap=e.snapshotFull();e.dispose();
+  r=await restoreEngine(snap,{pool:false,host:frameResolverHostEntry([],()=>null)});tick(r);
+  assert.deepEqual(r.evalFrame(id,'values'),[[2440000,1,255,'cors'],[2440000,1,255,'cors']]);
+  r.evalFrame(id,`fetch(${JSON.stringify(url)},{credentials:'include'}).catch(e=>values.push(e.name));true`);tick(r);
+  assert.equal(r.evalFrame(id,'values.at(-1)'),'SecurityError');
+ }finally{if(r)r.dispose();e.dispose();}
 });

@@ -202,3 +202,10 @@ export declare class StasisHostSessionManager {
   close(): Promise<void>;
 }
 export declare function createHostSessionManager(options?: HostSessionManagerOptions): StasisHostSessionManager;
+
+export interface NormalizedFontCapture {
+  source:Uint8Array; normalized:Uint8Array;
+  manifest:{schema:'stasis-normalized-woff2-v1';url:string;sourceSha256:string;normalizedSha256:string;sourceBytes:number;normalizedBytes:number;weight:number};
+}
+export declare function verifyNormalizedFontCapture(capture:NormalizedFontCapture):{url:string;weight:number;sourceSha256:string;normalizedSha256:string;normalized:Uint8Array};
+export declare function installNormalizedFontCapture(engine:StasisEngine,capture:NormalizedFontCapture,options:{family:string;handle?:string}):{url:string;weight:number;sourceSha256:string;normalizedSha256:string;handle:string};

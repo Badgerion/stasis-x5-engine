@@ -24,7 +24,7 @@ API is an explicit follow-up, not a silent pass.
 - [x] Dedicated workers owned by isolated external frames: native ownership,
   bounded queues/transfer, termination, source authorization, cold restore;
   actual Sandpack compile, rendered preview and subsequent edit.
-- [ ] React docs: genuine selective hydration of nested Suspense, original
+- [x] React docs: genuine selective hydration of nested Suspense, original
   iframe initialization and real interactive gallery/Sandpack preview.
 - [x] Dillinger: bounded native layout transport, actual Monaco keyboard
   editing, Markdown preview update, cold restore and additional edit.
@@ -53,8 +53,10 @@ API is an explicit follow-up, not a silent pass.
 PR #21 verified the original deployed Sandpack compile and HMR, actual JSON
 Editor Astro controls, HN search, JS Paint Line and Excalidraw pixels, and the
 full deployed Svelte compiler across cold process restore. React selective
-hydration and original iframe initialization passed; full doc-gallery compile
-is still not proven. JS Paint's default Pencil requires separately scoped
+hydration and original iframe initialization passed; later original Next parent
+initiated its real Sandpack gallery compilation and the same live button advanced
+1→2→3 across a fresh process. Recovered bounded initial checkpoint errors are
+recorded; the cold phase had no new capture or checkpoint error. JS Paint's default Pencil requires separately scoped
 experimental WebGL support.
 
 PR #23 exact runtime: 216 JavaScript and 134 Rust tests pass. Genuine cold

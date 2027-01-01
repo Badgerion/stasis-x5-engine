@@ -1,7 +1,7 @@
 // Explicit embedder navigation capture. No transport is supplied by Stasis.
 // All documents/resources returned by this callback must be public,
 // anonymously captured, and approved for embedding by the embedder.
-const LIMIT=512*1024, WORKER_LIMIT=16*1024*1024, WORKER_ITEM=8*1024*1024, DATA_LIMIT=8*1024*1024, DATA_ITEM=1024*1024;
+const LIMIT=512*1024, WORKER_LIMIT=16*1024*1024, WORKER_ITEM=8*1024*1024, DATA_LIMIT=8*1024*1024, DATA_ITEM=4*1024*1024;
 function url(value,fragments=false) {
   if(typeof value!=='string'||!value||Buffer.byteLength(value)>8192||/[\s\x00-\x1f\x7f\\]/.test(value))throw new TypeError('invalid frame URL');
   const u=new URL(value);
@@ -38,6 +38,17 @@ function responseResources(value,documentUrl) {
   if(!value||typeof value!=='object'||Array.isArray(value))throw new TypeError('invalid captured frame data responses');
   const entries=Object.entries(value);
   if(entries.length>64)throw new RangeError('captured frame data response count exceeded');
+  // Reject an over-budget body set before decoding even the first body or
+  // copying response records. Final encoded metadata still uses the exact
+  // existing 8 MiB serialized-data / 16 MiB combined capture ceilings.
+  let bodyChars=0;
+  for(const [,response] of entries){
+    const body=response?.bodyBase64;
+    if(typeof body!=='string'||body.length>Math.ceil(DATA_ITEM/3)*4)
+      throw new RangeError('captured frame data body invalid or exceeds 4 MiB');
+    bodyChars+=body.length;
+    if(bodyChars>DATA_LIMIT)throw new RangeError('captured frame data response capacity exceeded');
+  }
   const result=Object.create(null);
   let rawBytes=0;
   for(const [key,response] of entries){
@@ -46,7 +57,7 @@ function responseResources(value,documentUrl) {
        !Array.isArray(response.headers)||response.headers.length>64||typeof response.bodyBase64!=='string'||response.bodyBase64.length>Math.ceil(DATA_ITEM/3)*4)
       throw new TypeError('invalid or redirected captured frame data response');
     const bytes=Buffer.from(response.bodyBase64,'base64');
-    if(bytes.length>DATA_ITEM||bytes.toString('base64')!==response.bodyBase64)throw new TypeError('captured frame data body invalid or exceeds 1 MiB');
+    if(bytes.length>DATA_ITEM||bytes.toString('base64')!==response.bodyBase64)throw new TypeError('captured frame data body invalid or exceeds 4 MiB');
     let allowOrigin=null,headerBytes=0,retainedHeaderBytes=0;
     const headers=[];
     for(const pair of response.headers){

@@ -314,7 +314,7 @@ not inherit the frame's data map. The default same-origin credential
 mode is served from anonymous bytes only, with no ambient cookies or
 authentication; cross-origin headers are conservatively CORS safelisted.
 
-Bounds: 64 data captures, 1 MiB decoded body per response, 8 MiB
+Bounds: 64 data captures, 4 MiB decoded body per response, 8 MiB
 serialized data map, 16 MiB combined worker/data map per frame and
 32 MiB native active-guest aggregate. A frame's 128 read attempts
 and 32 MiB cumulative encoded-body delivery budget survive restoration.
