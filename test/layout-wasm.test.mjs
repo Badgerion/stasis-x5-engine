@@ -64,3 +64,12 @@ test('private parsed stylesheet provider is equivalent to fresh layout across CS
   assert.throws(()=>cached({children:[{kind:'bad'}]},viewport,{}),/invalid live node kind/);
   assert.deepEqual(cached(...combinations[0]),nativeLayout(...combinations[0]));
 });
+
+test('dynamic, small and large virtual viewport units resolve to the embedder viewport',()=>{
+  const html='<style>body{margin:0}</style><div id=a style="width:50dvw;height:100dvh"></div><div id=b style="width:20svmin;height:10lvmax"></div>';
+  for(const viewport of [{width:800,height:500},{width:400,height:700}]){
+    const tree=layout([html,viewport,{}]).v;
+    assert.deepEqual([find(tree.children,'a').geometry.width,find(tree.children,'a').geometry.height],[viewport.width/2,viewport.height]);
+    assert.deepEqual([find(tree.children,'b').geometry.width,find(tree.children,'b').geometry.height],[Math.min(viewport.width,viewport.height)*.2,Math.max(viewport.width,viewport.height)*.1]);
+  }
+});

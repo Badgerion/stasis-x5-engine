@@ -144,85 +144,445 @@ static void worker_clear_exception(JSContext *c)
     if (JS_HasException(c)) JS_FreeValue(c, JS_GetException(c));
 }
 
+/*
+ * Transferable port capabilities. Native JS classes are unforgeable; only
+ * the unique live handle owns an endpoint. An in-flight endpoint is owned
+ * by its enclosing byte queue, not by a JS object from another context.
+ * All pointers refer solely to allocations inside the guest linear memory.
+ */
+#define PORT_COUNT_MAX 4096
+#define PORT_QUEUE_MAX 128
+#define PORT_MAIN_MESSAGES 1024
+#define PORT_MAIN_BYTES (64u * 1024 * 1024)
+#define PORT_CHILD_MESSAGES 256
+#define PORT_CHILD_BYTES (8u * 1024 * 1024)
+#define PORT_PER_BYTES (16u * 1024 * 1024)
+#define PORT_QUEUE_NESTING 64
+
+typedef struct PortEndpoint PortEndpoint;
+typedef struct PortMessage {
+    struct PortMessage *next;
+    uint8_t *wire;
+    size_t size, charge;
+    uint64_t sequence;
+    unsigned count;
+    PortEndpoint *ports[];
+} PortMessage;
+
+struct PortEndpoint {
+    PortEndpoint *next, *peer, *container; /* owning port queue, if in flight */
+    PortMessage *head, *tail;
+    size_t bytes;
+    unsigned count;
+    uint64_t identity;
+    uint32_t owner; /* 0 main, otherwise immutable native worker/frame ID. */
+    unsigned closed, pending_free;
+};
+static PortEndpoint *port_endpoints;
+static unsigned port_count, port_active;
+static uint64_t port_sequence,port_identity;
+static JSClassID port_handle_class;
+
+static void port_destroy(PortEndpoint *p);
+
+static void port_release_message(PortMessage *m)
+{
+    for (unsigned i=0;i<m->count;i++) port_destroy(m->ports[i]);
+    js_free_rt(rt,m->wire);
+    free(m);
+}
+
+static void port_close_endpoint(PortEndpoint *p)
+{
+    if(!p||p->closed)return;
+    p->closed=1;
+    if(p->peer){p->peer->peer=NULL;p->peer=NULL;}
+    PortMessage *m=p->head;
+    p->head=p->tail=NULL;p->count=0;p->bytes=0;
+    while(m){PortMessage *next=m->next;port_release_message(m);m=next;}
+}
+static void port_destroy(PortEndpoint *p)
+{
+    if(!p)return;
+    port_close_endpoint(p);
+    PortEndpoint **at=&port_endpoints;
+    while(*at && *at!=p)at=&(*at)->next;
+    if(*at){*at=p->next;port_count--;free(p);}
+}
+static void port_finalizer(JSRuntime *r,JSValue value)
+{
+    (void)r;
+    PortEndpoint *p=JS_GetOpaque(value,port_handle_class);
+    if(p && port_active)p->pending_free=1;else port_destroy(p);
+}
+static void port_finish(void)
+{
+    if(--port_active)return;
+    for(;;){PortEndpoint *p=port_endpoints;while(p&&!p->pending_free)p=p->next;if(!p)break;port_destroy(p);}
+}
+static int port_init_class(JSRuntime *r)
+{
+    JSClassDef cls={.class_name="StasisMessagePortCapability",.finalizer=port_finalizer};
+    JS_NewClassID(&port_handle_class);
+    return JS_NewClass(r,port_handle_class,&cls);
+}
+static int port_owner(JSContext *c,uint32_t *id)
+{
+    if(c==ctx){*id=0;return 0;}
+    WorkerState *w=worker_for_context(c);
+    if(!w||w->closed)return -1;
+    *id=w->id;return 0;
+}
+static PortEndpoint *port_get(JSContext *c,JSValueConst val)
+{
+    uint32_t owner;
+    PortEndpoint *p=JS_GetOpaque(val,port_handle_class);
+    if(!p||p->closed||port_owner(c,&owner)||p->owner!=owner)return NULL;
+    return p;
+}
+static void port_retire_realm(uint32_t owner)
+{
+    /* Closing one endpoint can destroy its queued child capabilities. Never
+       hold an iterator across recursive destruction. Existing JS handles
+       stay valid allocations (closed) until the QuickJS finalizer runs. */
+    for(;;){
+        PortEndpoint *p=port_endpoints;
+        while(p&&(p->owner!=owner||p->closed))p=p->next;
+        if(!p)break;
+        port_close_endpoint(p);
+    }
+}
+static PortEndpoint *port_allocate(uint32_t owner)
+{
+    if(port_count>=PORT_COUNT_MAX||port_identity>=9007199254740991ULL)return NULL;
+    PortEndpoint *p=calloc(1,sizeof(*p));
+    if(p){p->identity=++port_identity;p->owner=owner;p->next=port_endpoints;port_endpoints=p;port_count++;}
+    return p;
+}
+static JSValue port_new_handle(JSContext *c)
+{
+    return JS_NewObjectClass(c,port_handle_class);
+}
+static JSValue port_quota(JSContext *c,const char *message)
+{
+    return JS_ThrowRangeError(c,"MessagePort %s",message);
+}
+static JSValue port_pair(JSContext *c,JSValueConst t,int argc,JSValueConst *argv)
+{
+    (void)t;(void)argv;
+    uint32_t owner;
+    if(port_active||argc!=0||port_owner(c,&owner))return JS_ThrowTypeError(c,"invalid port creation");
+    if(port_count>PORT_COUNT_MAX-2)JS_RunGC(rt);
+    if(port_count>PORT_COUNT_MAX-2)return port_quota(c,"endpoint capacity exceeded");
+    JSValue a=port_new_handle(c),b=port_new_handle(c),list=JS_NewArray(c);
+    if(JS_IsException(a)||JS_IsException(b)||JS_IsException(list)){
+        JS_FreeValue(c,a);JS_FreeValue(c,b);JS_FreeValue(c,list);return JS_EXCEPTION;
+    }
+    PortEndpoint *one=port_allocate(owner),*two=port_allocate(owner);
+    if(!one||!two){port_destroy(one);port_destroy(two);JS_FreeValue(c,a);JS_FreeValue(c,b);JS_FreeValue(c,list);return JS_ThrowOutOfMemory(c);}
+    one->peer=two;two->peer=one;
+    JS_SetOpaque(a,one);JS_SetOpaque(b,two);
+    if(JS_DefinePropertyValueUint32(c,list,0,a,JS_PROP_C_W_E)<0){
+        JS_FreeValue(c,b);JS_FreeValue(c,list);return JS_EXCEPTION;
+    }
+    if(JS_DefinePropertyValueUint32(c,list,1,b,JS_PROP_C_W_E)<0){
+        JS_FreeValue(c,list);return JS_EXCEPTION;
+    }
+    return list;
+}
+static JSValue port_close(JSContext *c,JSValueConst t,int argc,JSValueConst *argv)
+{
+    (void)t;
+    if(port_active||argc!=1||JS_GetClassID(argv[0])!=port_handle_class)return JS_ThrowTypeError(c,"invalid port close");
+    PortEndpoint *p=port_get(c,argv[0]);
+    if(p){JS_SetOpaque(argv[0],NULL);port_destroy(p);}
+    return JS_UNDEFINED;
+}
+static JSValue port_peek(JSContext *c,JSValueConst t,int argc,JSValueConst *argv)
+{
+    (void)t;
+    if(argc!=1||JS_GetClassID(argv[0])!=port_handle_class)return JS_ThrowTypeError(c,"invalid port capability");
+    PortEndpoint *p=port_get(c,argv[0]);
+    if(!p)return JS_NewInt32(c,-1);
+    if(p->head)return JS_NewInt64(c,p->head->sequence);
+    return JS_NewInt32(c,p->peer?0:-1);
+}
+/* Local identity is scheduling/GC metadata only, never authorization.
+   No operation accepts an endpoint identity as a capability. */
+static JSValue port_info(JSContext *c,JSValueConst t,int argc,JSValueConst *argv)
+{
+    (void)t;
+    if(argc!=1||JS_GetClassID(argv[0])!=port_handle_class)return JS_ThrowTypeError(c,"invalid port capability");
+    PortEndpoint *p=port_get(c,argv[0]);
+    if(!p)return JS_NULL;
+    uint64_t id=p->identity,peer=p->peer&&p->peer->owner==p->owner?p->peer->identity:0;
+    JSValue pair=JS_NewArray(c);
+    if(JS_IsException(pair))return pair;
+    if(JS_DefinePropertyValueUint32(c,pair,0,JS_NewInt64(c,id),JS_PROP_C_W_E)<0||
+       JS_DefinePropertyValueUint32(c,pair,1,JS_NewInt64(c,peer),JS_PROP_C_W_E)<0){JS_FreeValue(c,pair);return JS_EXCEPTION;}
+    return pair;
+}
+/* Transfer lists use ordinary scoped JSValue references only while the
+   source context executes. No JS object crosses the boundary. */
+typedef struct {
+    unsigned count;
+    JSValue handles[WORKER_TRANSFER_MAX];
+    PortEndpoint *ports[WORKER_TRANSFER_MAX];
+} PortBatch;
+static void port_release_batch(JSContext *c,PortBatch *b)
+{
+    for(unsigned i=0;i<b->count;i++)JS_FreeValue(c,b->handles[i]);
+}
+static int port_read_batch(JSContext *c,JSValueConst list,PortBatch *b)
+{
+    if(JS_IsArray(c,list)<=0)return -1;
+    JSValue length=JS_GetPropertyStr(c,list,"length");
+    uint32_t n;
+    int bad=JS_ToUint32(c,&n,length);JS_FreeValue(c,length);
+    if(bad||n>WORKER_TRANSFER_MAX)return -1;
+    for(unsigned i=0;i<n;i++){
+        JSValue handle=JS_GetPropertyUint32(c,list,i);
+        if(JS_IsException(handle))return -1;
+        unsigned j=b->count++;
+        b->handles[j]=handle;b->ports[j]=port_get(c,handle);
+        if(!b->ports[j])return -1;
+        for(unsigned k=0;k<j;k++)if(b->ports[k]==b->ports[j])return -1;
+    }
+    return 0;
+}
+static int port_recheck_batch(JSContext *c,PortBatch *b,PortEndpoint *from,PortEndpoint *to)
+{
+    for(unsigned i=0;i<b->count;i++){
+        PortEndpoint *p=port_get(c,b->handles[i]);
+        if(!p||p!=b->ports[i]||p==from)return -1;
+        /* A transferred endpoint cannot contain its destination anywhere
+           in its in-flight queues: that would form an ownership cycle. */
+        for(PortEndpoint *parent=to;parent;parent=parent->container)if(p==parent)return -1;
+    }
+    return 0;
+}
+/* In-flight children have the same logical owner as their containing
+   endpoint; recursively move reservations with pending port messages.
+   The ownership graph is a forest: the source cannot transfer a port
+   already in flight, nor a destination into its own queue. */
+static int port_move_cost(PortEndpoint *p,uint32_t owner,size_t *count,size_t *bytes,unsigned depth)
+{
+    if(depth>PORT_QUEUE_NESTING||(owner&&p->bytes>PORT_CHILD_BYTES))return -1;
+    if(p->owner!=owner){*count+=p->count;*bytes+=p->bytes;}
+    for(PortMessage *m=p->head;m;m=m->next)
+        for(unsigned i=0;i<m->count;i++)if(port_move_cost(m->ports[i],owner,count,bytes,depth+1))return -1;
+    return 0;
+}
+static void port_move(PortEndpoint *p,uint32_t owner)
+{
+    p->owner=owner;
+    for(PortMessage *m=p->head;m;m=m->next)
+        for(unsigned i=0;i<m->count;i++)port_move(m->ports[i],owner);
+}
+static int port_room(uint32_t owner,PortBatch *b,size_t count,size_t bytes,PortEndpoint *destination)
+{
+    for(PortEndpoint *p=port_endpoints;p;p=p->next)if(p->owner==owner){count+=p->count;bytes+=p->bytes;}
+    unsigned depth=0;for(PortEndpoint *p=destination;p;p=p->container)depth++;
+    for(unsigned i=0;i<b->count;i++)if(port_move_cost(b->ports[i],owner,&count,&bytes,depth))return 0;
+    return count<=(owner?PORT_CHILD_MESSAGES:PORT_MAIN_MESSAGES)&&bytes<=(owner?PORT_CHILD_BYTES:PORT_MAIN_BYTES);
+}
+static void port_commit_batch(PortBatch *b,uint32_t owner,JSValue *handles,PortEndpoint *container)
+{
+    for(unsigned i=0;i<b->count;i++){
+        JS_SetOpaque(b->handles[i],NULL);
+        port_move(b->ports[i],owner);b->ports[i]->container=container;
+        if(handles)JS_SetOpaque(handles[i],b->ports[i]);
+    }
+}
+/* Prepare a realm-local delivery packet before ownership changes. The
+   handle slots remain empty (safe to finalize on failure) until commit. */
+static JSValue port_packet(JSContext *c,JSValue graph,unsigned count,JSValue *handles)
+{
+    JSValue packet=JS_NewObject(c),ports=JS_NewArray(c);
+    if(JS_IsException(packet)||JS_IsException(ports)){
+        JS_FreeValue(c,packet);JS_FreeValue(c,ports);JS_FreeValue(c,graph);return JS_EXCEPTION;
+    }
+    for(unsigned i=0;i<count;i++){
+        JSValue val=port_new_handle(c);
+        if(JS_IsException(val)){JS_FreeValue(c,packet);JS_FreeValue(c,ports);JS_FreeValue(c,graph);return JS_EXCEPTION;}
+        handles[i]=val;
+        if(JS_DefinePropertyValueUint32(c,ports,i,val,JS_PROP_C_W_E)<0){
+            JS_FreeValue(c,packet);JS_FreeValue(c,ports);JS_FreeValue(c,graph);return JS_EXCEPTION;
+        }
+    }
+    if(JS_DefinePropertyValueStr(c,packet,"graph",graph,JS_PROP_C_W_E)<0){
+        JS_FreeValue(c,packet);JS_FreeValue(c,ports);return JS_EXCEPTION;
+    }
+    if(JS_DefinePropertyValueStr(c,packet,"ports",ports,JS_PROP_C_W_E)<0){JS_FreeValue(c,packet);return JS_EXCEPTION;}
+    return packet;
+}
+static JSValue port_take(JSContext *c,JSValueConst t,int argc,JSValueConst *argv)
+{
+    (void)t;
+    if(port_active||argc!=1||JS_GetClassID(argv[0])!=port_handle_class)return JS_ThrowTypeError(c,"invalid port receive");
+    PortEndpoint *p=port_get(c,argv[0]);
+    if(!p||!p->head)return JS_NULL;
+    PortMessage *m=p->head;
+    JSValue graph=JS_ReadObject(c,m->wire,m->size,JS_READ_OBJ_REFERENCE);
+    if(JS_IsException(graph))return graph;
+    JSValue handles[WORKER_TRANSFER_MAX];
+    JSValue packet=port_packet(c,graph,m->count,handles);
+    if(JS_IsException(packet))return packet;
+    /* No fallible operation after ownership changes. */
+    for(unsigned i=0;i<m->count;i++){m->ports[i]->container=NULL;JS_SetOpaque(handles[i],m->ports[i]);}
+    p->head=m->next;if(!p->head)p->tail=NULL;
+    p->count--;p->bytes-=m->charge;
+    m->count=0;port_release_message(m);
+    return packet;
+}
+static JSValue port_post_impl(JSContext *c,JSValueConst t,int argc,JSValueConst *argv)
+{
+    (void)t;
+    uint32_t owner;
+    if(argc!=4||JS_GetClassID(argv[0])!=port_handle_class||port_owner(c,&owner))
+        return JS_ThrowTypeError(c,"invalid port post");
+    PortEndpoint *from=port_get(c,argv[0]),*to=from?from->peer:NULL;
+    JSValue buffers[WORKER_TRANSFER_MAX];unsigned n=0;PortBatch b={0};
+    uint8_t *wire=NULL;size_t size=0;
+    JSValue result=JS_EXCEPTION;
+    if(worker_validate_transfers(c,argv[2],buffers,&n)||port_read_batch(c,argv[3],&b)||n+b.count>WORKER_TRANSFER_MAX||
+       port_recheck_batch(c,&b,from,to)){
+        worker_clear_exception(c);result=JS_ThrowTypeError(c,"invalid or unsupported transfer list");goto done;
+    }
+    wire=JS_WriteObject(c,&size,argv[1],JS_WRITE_OBJ_REFERENCE);
+    if(!wire)goto done;
+    if(size>WORKER_MSG_MAX){result=JS_ThrowRangeError(c,"structured clone byte limit exceeded");goto done;}
+    /* Caller-supplied getters can run during validation/serialization.
+       The port_active guard blocks reentrant native port mutations, and
+       detached buffers are checked again before any commit. */
+    for(unsigned i=0;i<n;i++){
+        size_t len;if(!JS_GetArrayBuffer(c,&len,buffers[i])&&JS_HasException(c)){
+            worker_clear_exception(c);result=JS_ThrowTypeError(c,"transfer buffer detached during serialization");goto done;
+        }
+    }
+    if(port_recheck_batch(c,&b,from,to)){
+        result=JS_ThrowTypeError(c,"port transfer invalidated during serialization");goto done;
+    }
+    if(to){
+        size_t charge=size+sizeof(PortMessage)+b.count*sizeof(PortEndpoint *);
+        size_t limit=to->owner?PORT_CHILD_BYTES:PORT_PER_BYTES;
+        if(to->count>=PORT_QUEUE_MAX||charge>limit-to->bytes){result=port_quota(c,"pending queue capacity exceeded");goto done;}
+        if(!port_room(to->owner,&b,1,charge,to)){result=port_quota(c,"aggregate pending queue capacity exceeded");goto done;}
+        if(port_sequence>=9007199254740991ULL){result=port_quota(c,"sequence capacity exceeded");goto done;}
+        PortMessage *m=malloc(sizeof(*m)+b.count*sizeof(PortEndpoint *));
+        if(!m){result=JS_ThrowOutOfMemory(c);goto done;}
+        m->next=NULL;m->wire=wire;wire=NULL;m->size=size;m->charge=charge;m->sequence=++port_sequence;m->count=b.count;
+        for(unsigned i=0;i<b.count;i++)m->ports[i]=b.ports[i];
+        port_commit_batch(&b,to->owner,NULL,to);
+        if(to->tail)to->tail->next=m;else to->head=m;to->tail=m;to->count++;to->bytes+=charge;
+    }else{
+        /* Serialization and detachment still occur on disconnected sends. */
+        port_commit_batch(&b,owner,NULL,NULL);
+        for(unsigned i=0;i<b.count;i++)port_destroy(b.ports[i]);
+    }
+    worker_release_transfers(c,buffers,n,1);n=0;
+    result=JS_UNDEFINED;
+done:
+    if(wire)js_free(c,wire);
+    worker_release_transfers(c,buffers,n,0);
+    port_release_batch(c,&b);
+    return result;
+}
+static JSValue port_post(JSContext *c,JSValueConst t,int argc,JSValueConst *argv)
+{
+    if(port_active)return JS_ThrowTypeError(c,"reentrant port mutation");
+    port_active++;JSValue result=port_post_impl(c,t,argc,argv);port_finish();return result;
+}
+
 /* The graph is produced by the shared JS structured-clone codec. WriteObject
    never enables bytecode, modules or shared buffers. Decode in the actual
    destination realm before enqueuing; sender retains ownership until success.
    ArrayBuffer transfers are serialized/copied, then detached atomically. */
-static JSValue worker_copy_graph(JSContext *source, JSContext *target, JSValueConst graph,
-                                  JSValueConst transfers, WorkerQueue *queue)
+static JSValue worker_copy_graph_impl(JSContext *source, JSContext *target, JSValueConst graph,
+                                  JSValueConst transfers, JSValueConst port_list, WorkerQueue *queue)
 {
-    JSValue buffers[WORKER_TRANSFER_MAX];
-    unsigned n = 0;
-    if (queue && !worker_queue_room(queue, 0))
-        return JS_ThrowRangeError(source, "worker message queue limit exceeded");
-    if (worker_validate_transfers(source, transfers, buffers, &n) < 0) {
-        worker_release_transfers(source, buffers, n, 0);
-        worker_clear_exception(source);
-        return JS_ThrowTypeError(source, "invalid or unsupported transfer list");
+    JSValue buffers[WORKER_TRANSFER_MAX];unsigned n=0;PortBatch b={0};
+    uint32_t owner;
+    JSValue result=JS_EXCEPTION,packet=JS_UNDEFINED;
+    if(port_owner(target,&owner))return JS_ThrowTypeError(source,"invalid destination realm");
+    if(queue&&!worker_queue_room(queue,0))return JS_ThrowRangeError(source,"worker message queue limit exceeded");
+    if(worker_validate_transfers(source,transfers,buffers,&n)||port_read_batch(source,port_list,&b)||
+       n+b.count>WORKER_TRANSFER_MAX){
+        worker_clear_exception(source);result=JS_ThrowTypeError(source,"invalid or unsupported transfer list");goto done;
     }
-    size_t size = 0;
-    uint8_t *bytes = JS_WriteObject(source, &size, graph, JS_WRITE_OBJ_REFERENCE);
-    if (!bytes) {
-        worker_release_transfers(source, buffers, n, 0);
-        return JS_EXCEPTION;
+    size_t size=0;
+    uint8_t *bytes=JS_WriteObject(source,&size,graph,JS_WRITE_OBJ_REFERENCE);
+    if(!bytes)goto done;
+    if(size>WORKER_MSG_MAX||(queue&&!worker_queue_room(queue,size))){
+        js_free(source,bytes);result=JS_ThrowRangeError(source,"worker message byte limit exceeded");goto done;
     }
-    if (size > WORKER_MSG_MAX || (queue && !worker_queue_room(queue, size))) {
-        js_free(source, bytes);
-        worker_release_transfers(source, buffers, n, 0);
-        return JS_ThrowRangeError(source, "worker message byte limit exceeded");
+    JSValue value=JS_ReadObject(target,bytes,size,JS_READ_OBJ_REFERENCE);
+    js_free(source,bytes);
+    if(JS_IsException(value)){
+        worker_clear_exception(target);result=JS_ThrowTypeError(source,"structured clone decode failed");goto done;
     }
-    JSValue value = JS_ReadObject(target, bytes, size, JS_READ_OBJ_REFERENCE);
-    js_free(source, bytes);
-    if (JS_IsException(value)) {
-        worker_clear_exception(target);
-        worker_release_transfers(source, buffers, n, 0);
-        return JS_ThrowTypeError(source, "structured clone decode failed");
+    JSValue handles[WORKER_TRANSFER_MAX];
+    packet=port_packet(target,value,b.count,handles);
+    if(JS_IsException(packet)){
+        worker_clear_exception(target);result=JS_ThrowTypeError(source,"structured clone packet allocation failed");goto done;
     }
-    /* Getters invoked by serialization must not invalidate transfer buffers.
-       Recheck after reading, but before publishing the clone or detaching. */
-    for (unsigned i=0; i<n; i++) {
-        size_t len;
-        if (!JS_GetArrayBuffer(source, &len, buffers[i]) && JS_HasException(source)) {
-            worker_clear_exception(source); JS_FreeValue(target, value);
-            worker_release_transfers(source, buffers, n, 0);
-            return JS_ThrowTypeError(source, "transfer buffer was detached during serialization");
+    for(unsigned i=0;i<n;i++){
+        size_t len;if(!JS_GetArrayBuffer(source,&len,buffers[i])&&JS_HasException(source)){
+            worker_clear_exception(source);result=JS_ThrowTypeError(source,"transfer buffer was detached during serialization");goto done;
         }
     }
-    if (queue) {
-        if (!worker_queue_room(queue, size)) {
-            JS_FreeValue(target, value); worker_release_transfers(source, buffers, n, 0);
-            return JS_ThrowRangeError(source, "worker message queue limit exceeded");
-        }
-        WorkerMessage *m = malloc(sizeof(*m));
-        if (!m) {
-            JS_FreeValue(target, value); worker_release_transfers(source, buffers, n, 0);
-            return JS_ThrowOutOfMemory(source);
-        }
-        m->data = value; m->kind = 0; m->bytes = size;
-        worker_queue_append(queue, m);
-        value = JS_UNDEFINED;
+    if(port_recheck_batch(source,&b,NULL,NULL)){
+        result=JS_ThrowTypeError(source,"invalid transferred port");goto done;
     }
-    worker_release_transfers(source, buffers, n, 1);
-    return value;
+    if(!port_room(owner,&b,0,0,NULL)){
+        result=port_quota(source,"aggregate pending queue capacity exceeded");goto done;
+    }
+    WorkerMessage *m=NULL;
+    if(queue){
+        if(!worker_queue_room(queue,size)){result=JS_ThrowRangeError(source,"worker message queue limit exceeded");goto done;}
+        m=malloc(sizeof(*m));if(!m){result=JS_ThrowOutOfMemory(source);goto done;}
+        m->data=packet;m->kind=0;m->bytes=size;
+    }
+    /* The receiving handles belong to the destination context. No
+       fallible step follows the unique ownership transfer. */
+    port_commit_batch(&b,owner,handles,NULL);
+    if(queue){worker_queue_append(queue,m);result=JS_UNDEFINED;}
+    else result=packet;
+    packet=JS_UNDEFINED;
+    worker_release_transfers(source,buffers,n,1);n=0;
+done:
+    JS_FreeValue(target,packet);
+    worker_release_transfers(source,buffers,n,0);
+    port_release_batch(source,&b);
+    return result;
+}
+static JSValue worker_copy_graph(JSContext *source, JSContext *target, JSValueConst graph,
+                                  JSValueConst transfers, JSValueConst ports, WorkerQueue *queue)
+{
+    if(port_active)return JS_ThrowTypeError(source,"reentrant structured clone");
+    port_active++;
+    JSValue ret=worker_copy_graph_impl(source,target,graph,transfers,ports,queue);
+    port_finish();
+    return ret;
 }
 
 static JSValue worker_clone(JSContext *c, JSValueConst t, int argc, JSValueConst *argv)
 {
     (void)t;
-    if (argc != 2) return JS_ThrowTypeError(c, "clone requires graph and transfer list");
-    return worker_copy_graph(c, c, argv[0], argv[1], NULL);
+    if (argc != 3) return JS_ThrowTypeError(c, "clone requires graph and transfer lists");
+    return worker_copy_graph(c,c,argv[0],argv[1],argv[2],NULL);
 }
 
 static JSValue worker_main_send(JSContext *c, JSValueConst t, int argc, JSValueConst *argv)
 {
     (void)t;
     uint32_t id;
-    if (c != ctx || worker_active) return JS_ThrowTypeError(c, "reentrant worker operation");
-    if (argc != 3 || JS_ToUint32(c,&id,argv[0])) return JS_ThrowTypeError(c,"invalid worker message");
-    WorkerState *w = worker_find(id);
-    if (!w || w->closed || !w->realm) return JS_UNDEFINED;
+    if (c != ctx || worker_active || port_active) return JS_ThrowTypeError(c, "reentrant worker operation");
+    if (argc != 4 || JS_ToUint32(c,&id,argv[0])) return JS_ThrowTypeError(c,"invalid worker message");
+    WorkerState *w=worker_find(id);
+    if(!w||w->closed||!w->realm)return JS_UNDEFINED;
     worker_active++;
-    JSValue v = worker_copy_graph(c,w->realm,argv[1],argv[2],&w->inbox);
+    JSValue v=worker_copy_graph(c,w->realm,argv[1],argv[2],argv[3],&w->inbox);
     worker_active--;
     return v;
 }
@@ -230,11 +590,11 @@ static JSValue worker_main_send(JSContext *c, JSValueConst t, int argc, JSValueC
 static JSValue worker_child_send(JSContext *c, JSValueConst t, int argc, JSValueConst *argv)
 {
     (void)t;
-    WorkerState *w = worker_for_context(c);
-    if (!w || w->closed) return JS_UNDEFINED;
-    if (argc != 2) return JS_ThrowTypeError(c, "invalid worker message");
+    WorkerState *w=worker_for_context(c);
+    if(!w||w->closed)return JS_UNDEFINED;
+    if(argc!=3)return JS_ThrowTypeError(c,"invalid worker message");
     worker_active++;
-    JSValue v = worker_copy_graph(c,ctx,argv[0],argv[1],&w->outbox);
+    JSValue v=worker_copy_graph(c,ctx,argv[0],argv[1],argv[2],&w->outbox);
     worker_active--;
     return v;
 }
@@ -289,11 +649,12 @@ static void worker_discard_rejections(JSContext *c)
 
 static void worker_reap_closed(void)
 {
-    if (worker_active) return;
+    if (worker_active || port_active) return;
     for (unsigned i=0; i<WORKER_COUNT_MAX; i++) {
         WorkerState *w = &worker_slots[i];
         if (!w->closed || !w->realm) continue;
         JSContext *c = w->realm;
+        port_retire_realm(w->id);
         JS_DiscardContextJobs(c);
         worker_discard_rejections(c);
         worker_queue_clear(c,&w->inbox);
@@ -358,6 +719,7 @@ static JSValue worker_child_close(JSContext *c, JSValueConst t,int argc,JSValueC
 {
     (void)t;(void)argc;(void)argv;
     WorkerState *w=worker_for_context(c);
+    if(port_active)return JS_ThrowTypeError(c,"reentrant worker close");
     if(w) w->closed=1;
     return JS_UNDEFINED;
 }
@@ -372,7 +734,7 @@ static JSValue worker_child_error(JSContext *c, JSValueConst t,int argc,JSValueC
     if(!s) return JS_EXCEPTION;
     worker_error_message(w,s);
     JS_FreeCString(c,s);
-    if(argc>1 && JS_ToBool(c,argv[1])) w->closed=1;
+    if(argc>1 && JS_ToBool(c,argv[1])&&!port_active) w->closed=1;
     return JS_UNDEFINED;
 }
 
@@ -463,7 +825,7 @@ static JSValue worker_main_network_complete(JSContext *c,JSValueConst this_val,i
     (void)this_val;
     uint32_t id;
     int64_t seq;
-    if(c!=ctx||worker_active)return JS_ThrowTypeError(c,"reentrant worker network delivery");
+    if(c!=ctx||worker_active||port_active)return JS_ThrowTypeError(c,"reentrant worker network delivery");
     if(argc!=3||JS_ToUint32(c,&id,argv[0])||worker_network_sequence(c,argv[1],&seq)||
        !worker_network_string(c,argv[2],WORKER_NETWORK_RESULT_MAX)){
         worker_clear_exception(c);return JS_ThrowTypeError(c,"invalid worker network delivery");
@@ -492,7 +854,7 @@ static void worker_def(JSContext *c, JSValue global, const char *name, JSCFuncti
 static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSValueConst *argv,int frame)
 {
     (void)t;
-    if(c!=ctx || worker_active) return JS_ThrowTypeError(c,"reentrant worker creation");
+    if(c!=ctx || worker_active || port_active) return JS_ThrowTypeError(c,"reentrant worker creation");
     if(argc!=4 || !JS_IsString(argv[0]) || !JS_IsString(argv[1]) || !JS_IsString(argv[2]))
         return JS_ThrowTypeError(c,"invalid worker source");
     worker_reap_closed();
@@ -525,8 +887,14 @@ static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSV
     worker_def(child,g,"__stasisEvalClassic",eval_classic,2);
     worker_def(child,g,"__stasisTakeUnhandledRejections",drain_rejections,0);
     worker_def(child,g,"__stasisNativeCloneClass",worker_native_class,1);
-    worker_def(child,g,"__stasisNativeClone",worker_clone,2);
-    worker_def(child,g,"__stasisWorkerPost",worker_child_send,2);
+    worker_def(child,g,"__stasisNativeClone",worker_clone,3);
+    worker_def(child,g,"__stasisNativePortPair",port_pair,0);
+    worker_def(child,g,"__stasisNativePortClose",port_close,1);
+    worker_def(child,g,"__stasisNativePortPeek",port_peek,1);
+    worker_def(child,g,"__stasisNativePortInfo",port_info,1);
+    worker_def(child,g,"__stasisNativePortTake",port_take,1);
+    worker_def(child,g,"__stasisNativePortPost",port_post,4);
+    worker_def(child,g,"__stasisWorkerPost",worker_child_send,3);
     worker_def(child,g,"__stasisWorkerReady",worker_child_ready,0);
     worker_def(child,g,"__stasisWorkerFail",worker_child_error,2);
     if (!frame) {
@@ -575,7 +943,7 @@ static JSValue worker_main_step(JSContext *c, JSValueConst t,int argc,JSValueCon
 {
     (void)t;
     uint32_t id;
-    if(c!=ctx || worker_active) return JS_ThrowTypeError(c,"reentrant worker operation");
+    if(c!=ctx || worker_active || port_active) return JS_ThrowTypeError(c,"reentrant worker operation");
     if(argc!=1 || JS_ToUint32(c,&id,argv[0])) return JS_ThrowTypeError(c,"invalid worker id");
     WorkerState *w=worker_find(id);
     if(!w || w->closed || !w->realm) { worker_reap_closed();return JS_NewInt32(c,0); }
@@ -624,7 +992,7 @@ static JSValue worker_main_take(JSContext *c, JSValueConst t,int argc,JSValueCon
 {
     (void)t;
     uint32_t id;
-    if(c!=ctx || worker_active) return JS_ThrowTypeError(c,"reentrant worker operation");
+    if(c!=ctx || worker_active || port_active) return JS_ThrowTypeError(c,"reentrant worker operation");
     if(argc!=1 || JS_ToUint32(c,&id,argv[0])) return JS_ThrowTypeError(c,"invalid worker id");
     WorkerState *w=worker_find(id);
     if(!w) return JS_NULL;
@@ -643,7 +1011,7 @@ static JSValue worker_main_terminate(JSContext *c, JSValueConst t,int argc,JSVal
 {
     (void)t;
     uint32_t id;
-    if(c!=ctx || worker_active) return JS_ThrowTypeError(c,"reentrant worker operation");
+    if(c!=ctx || worker_active || port_active) return JS_ThrowTypeError(c,"reentrant worker operation");
     if(argc!=1 || JS_ToUint32(c,&id,argv[0])) return JS_ThrowTypeError(c,"invalid worker id");
     WorkerState *w=worker_find(id);
     if(w) { w->closed=1;worker_queue_clear(c,&w->outbox);worker_reap_closed();worker_release_slot(w); }
@@ -664,10 +1032,16 @@ static void install_worker_main_api(JSContext *c, JSValue global)
     worker_arraybuffer_class=JS_GetClassID(sample);
     JS_FreeValue(c,sample);
     worker_def(c,global,"__stasisNativeCloneClass",worker_native_class,1);
-    worker_def(c,global,"__stasisNativeClone",worker_clone,2);
+    worker_def(c,global,"__stasisNativeClone",worker_clone,3);
+    worker_def(c,global,"__stasisNativePortPair",port_pair,0);
+    worker_def(c,global,"__stasisNativePortClose",port_close,1);
+    worker_def(c,global,"__stasisNativePortPeek",port_peek,1);
+    worker_def(c,global,"__stasisNativePortInfo",port_info,1);
+    worker_def(c,global,"__stasisNativePortTake",port_take,1);
+    worker_def(c,global,"__stasisNativePortPost",port_post,4);
     worker_def(c,global,"__stasisNativeWorkerCreate",worker_main_create,4);
     worker_def(c,global,"__stasisNativeFrameCreate",frame_main_create,4);
-    worker_def(c,global,"__stasisNativeWorkerSend",worker_main_send,3);
+    worker_def(c,global,"__stasisNativeWorkerSend",worker_main_send,4);
     worker_def(c,global,"__stasisNativeWorkerStep",worker_main_step,1);
     worker_def(c,global,"__stasisNativeWorkerTake",worker_main_take,1);
     worker_def(c,global,"__stasisNativeWorkerTerminate",worker_main_terminate,1);

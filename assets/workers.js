@@ -23,26 +23,35 @@
     const setValues=Set.prototype.values,setAdd=Set.prototype.add;
     const dateTime=Date.prototype.getTime;
     const MAX_NODES=16000,MAX_PROPERTIES=131072;
-    let rejectObjects=()=>false;
+    let rejectObjects=()=>false,portHandle=()=>null,adoptPort=()=>{throw bad("MessagePort support unavailable");},afterTransfer=()=>{};
     function bad(message) { return new ERROR(message,'DataCloneError'); }
     function transfers(option) {
       const value=Array.isArray(option)?option:option?.transfer;
-      if(value===undefined || value===null) return [];
-      const result=[];
-      for(const item of value) {
-        if(result.length>=64) throw bad('Too many transferable objects');
-        if(cls(item)!==bufferClass || result.includes(item)) throw bad('Only distinct, attached ArrayBuffers can be transferred');
-        result.push(item);
+      const buffers=[],ports=[],handles=[],result={buffers,ports,handles};
+      if(value===undefined||value===null)return result;
+      const seen=new Set();
+      for(const item of value){
+        if(seen.size>=64||seen.has(item))throw bad('Transfer list must contain distinct transferable objects');
+        seen.add(item);
+        if(cls(item)===bufferClass)buffers.push(item);
+        else {const handle=portHandle(item);if(!handle)throw bad('Unsupported transferable');ports.push(item);handles.push(handle);}
       }
       return result;
     }
-    function encode(value) {
+    function encode(value,transferPorts=[]) {
       const refs=new Map(), nodes=[], pending=[];
       let properties=0;
       function ref(v) {
         if(v===null || typeof v==='undefined'||typeof v==='boolean'||typeof v==='number'||typeof v==='string'||typeof v==='bigint') return [0,v];
-        if(typeof v!=='object' || (domNode && v instanceof domNode)||rejectObjects(v)) throw bad('Value cannot be structured-cloned');
-        if(refs.has(v)) return [1,refs.get(v)];
+        if(typeof v!=='object' || (domNode && v instanceof domNode)) throw bad('Value cannot be structured-cloned');
+        if(refs.has(v))return [1,refs.get(v)];
+        if(portHandle(v)){
+          const portIndex=transferPorts.indexOf(v);
+          if(portIndex<0)throw bad('MessagePort must be transferred, not cloned');
+          if(nodes.length>=MAX_NODES)throw bad('Structured-clone graph exceeds node limit');
+          const index=nodes.length;refs.set(v,index);nodes.push(['port',portIndex]);return [1,index];
+        }
+        if(rejectObjects(v))throw bad('Value cannot be structured-cloned');
         const classId=cls(v);
         if(classId!==objectClass && classId!==arrayClass && classId!==dateClass && classId!==regexClass &&
            classId!==mapClass && classId!==setClass && classId!==bufferClass && classId!==dataViewClass &&
@@ -95,7 +104,7 @@
       }
       return [root,nodes];
     }
-    function decode(graph) {
+    function decode(graph,ports=[]) {
       if(!Array.isArray(graph)||graph.length!==2||!Array.isArray(graph[1])||graph[1].length>MAX_NODES)throw bad('Invalid structured-clone graph');
       const [root,nodes]=graph, out=new Array(nodes.length);
       function val(r) {
@@ -108,6 +117,7 @@
         const n=nodes[i];
         if(!Array.isArray(n))throw bad('Invalid structured-clone node');
         switch(n[0]) {
+          case 'port':if(!Number.isInteger(n[1])||n[1]<0||n[1]>=ports.length)throw bad('Invalid transferred port index');out[i]=ports[n[1]];break;
           case 'object':out[i]={};break;
           case 'array':out[i]=new Array(n[1]);break;
           case 'date':out[i]=new Date(n[1]);break;
@@ -140,71 +150,63 @@
       return val(root);
     }
     function send(native,args,value,option) {
-      const list=transfers(option);
-      const graph=encode(value);
-      try{return native(...args,graph,list);}catch(e){throw bad(String(e?.message||e));}
-    }
-    function clone(value,option) {return decode(send(cloneNative,[],value,option));}
-    // Produce an isolated serialized graph now, but defer decoding until a
-    // MessagePort's asynchronous event task. The native writer independently
-    // enforces its exact 8 MiB limit. Charge a conservative JS graph estimate
-    // against pending-port quotas before transfers can detach sender buffers.
-    function copyForPort(value,option,validateQuota) {
-      const list=transfers(option),graph=encode(value),pending=[graph];let cost=0;
-      while(pending.length) {
-        const item=pending.pop();
-        if(Array.isArray(item)){cost+=32+item.length*8;for(let i=0;i<item.length;i++)pending.push(item[i]);}
-        else if(typeof item==='string')cost+=16+item.length*2;
-        else if(typeof item==='bigint')cost+=16+String(item).length*2;
-        else if(item!==null&&typeof item==='object'&&cls(item)===bufferClass)cost+=32+item.byteLength;
-        else cost+=16;
-        if(cost>32*1024*1024)throw bad('MessagePort clone exceeds pending graph limit');
+      const {buffers,ports,handles}=transfers(option);
+      const graph=encode(value,ports);
+      let result;try{result=native(...args,graph,buffers,handles);}catch(e){
+        const message=String(e?.message||e);
+        if(e instanceof RangeError&&message.startsWith('MessagePort '))throw new ERROR(message,'QuotaExceededError');
+        throw bad(message);
       }
-      validateQuota(cost);
-      let copy;
-      try{copy=cloneNative(graph,list);}catch(e){throw bad(String(e?.message||e));}
-      return {graph:copy,cost};
+      afterTransfer(ports);return result;
     }
-    return {encode,decode,send,clone,bad,copyForPort,rejectWith(fn){rejectObjects=fn;}};
+    function readPacket(packet){
+      if(!packet||!Array.isArray(packet.ports)||packet.ports.length>64)throw bad('Invalid structured-clone packet');
+      const ports=Object.freeze(packet.ports.map(adoptPort));
+      return {data:decode(packet.graph,ports),ports};
+    }
+    function clone(value,option){return readPacket(send(cloneNative,[],value,option)).data;}
+    return {encode,decode,readPacket,send,clone,bad,installPorts(reject,lookup,adopt,transferred){rejectObjects=reject;portHandle=lookup;adoptPort=adopt;afterTransfer=transferred;}};
   }
 
-  // Local, entangled message ports in one realm. The pair, pending cloned
-  // message graphs, handlers, ready task queue and scheduler preference are
-  // entirely guest-owned. No host timers, sockets or realm object exchange.
-  function installMessageChannels(codec,childRealm=false) {
-    const ports=new WeakMap(),channels=new WeakMap(),secret={};
-    const base=globalThis.EventTarget, Message=globalThis.MessageEvent, Exception=globalThis.DOMException;
-    const add=base.prototype.addEventListener, remove=base.prototype.removeEventListener, dispatch=base.prototype.dispatchEvent;
-    const MAX_PENDING_MESSAGES=childRealm?256:1024,MAX_PENDING_BYTES=(childRealm?8:64)*1024*1024;
-    const MAX_PORT_MESSAGES=128,MAX_PORT_BYTES=Math.min(16*1024*1024,MAX_PENDING_BYTES);
-    let ready=[],pendingCount=0,pendingBytes=0,seq=0,preferPort=true;
-    // Quotas charge every port, including disabled queues. Held ledgers do
-    // not reference their ports, so unreachable/unstarted queues may still
-    // be reclaimed. Until a collection callback runs their reservations
-    // remain conservative; explicit close releases them immediately.
-    function release(ledger,count,bytes){
-      ledger.count-=count;ledger.bytes-=bytes;pendingCount-=count;pendingBytes-=bytes;
+  // Native capabilities carry sole ownership of endpoints; every receiving
+  // wrapper and event is created in its own context. Pending message bytes,
+  // including in-flight ports, live in snapshotable guest-native queues.
+  function installMessageChannels(codec) {
+    const wrappers=new WeakMap(),secret={};let stateOf=()=>null,isChannel=()=>false;
+    const pair=globalThis.__stasisNativePortPair, closeNative=globalThis.__stasisNativePortClose;
+    const peek=globalThis.__stasisNativePortPeek,info=globalThis.__stasisNativePortInfo,take=globalThis.__stasisNativePortTake,post=globalThis.__stasisNativePortPost;
+    const base=globalThis.EventTarget,Message=globalThis.MessageEvent,Exception=globalThis.DOMException;
+    const add=base.prototype.addEventListener,remove=base.prototype.removeEventListener,dispatch=base.prototype.dispatchEvent;
+    // Local wrappers retain each other, but the registry itself is weak:
+    // abandoned local pairs can be reclaimed even if both are started.
+    // A started receiver whose peer is remote/in-flight remains rooted
+    // until the native endpoint disconnects, transfers or closes.
+    const started=new Set(),remoteRoots=new Set(),readyRoots=new Set(),byId=new Map();
+    const collected=new FinalizationRegistry(({id,ref})=>{
+      started.delete(ref);if(byId.get(id)===ref)byId.delete(id);
+    });
+    let preferPort=true;
+    function state(port){const s=stateOf(port);if(!s)throw new TypeError('Illegal invocation');return s;}
+    function detach(port){
+      const s=state(port),peer=s.peer;s.peer=null;
+      started.delete(s.ref);remoteRoots.delete(port);readyRoots.delete(port);
+      if(byId.get(s.id)===s.ref)byId.delete(s.id);
+      if(peer&&state(peer).peer===port){state(peer).peer=null;refresh(peer);}
     }
-    function releaseAll(ledger){release(ledger,ledger.count,ledger.bytes);}
-    const reclaimed=new FinalizationRegistry(releaseAll);
-    // A realm's structured clone never degrades privileged port/interface
-    // objects to ordinary records. Only ArrayBuffer transfer is implemented.
-    codec.rejectWith(value=>ports.has(value)||channels.has(value));
-    function state(port){const s=ports.get(port);if(!s)throw new TypeError('Illegal invocation');return s;}
-    function quota(message){throw new Exception(message,'QuotaExceededError');}
-    function reserve(s,cost){
-      const ledger=s.ledger;
-      if(ledger.count>=MAX_PORT_MESSAGES||cost>MAX_PORT_BYTES-ledger.bytes)quota('MessagePort pending queue capacity exceeded');
-      if(pendingCount>=MAX_PENDING_MESSAGES||cost>MAX_PENDING_BYTES-pendingBytes)quota('MessagePort aggregate pending queue capacity exceeded');
-      ledger.count++;ledger.bytes+=cost;pendingCount++;pendingBytes+=cost;
+    function refresh(port){
+      const s=state(port),meta=info(s.handle);
+      if(!meta){detach(port);return;}
+      const [id,peerId]=meta;
+      let peer=peerId?byId.get(peerId)?.deref():null;
+      if(peer&&!info(state(peer).handle))peer=null;
+      if(s.peer&&s.peer!==peer&&state(s.peer).peer===port)state(s.peer).peer=null;
+      s.peer=peer;
+      if(peer){state(peer).peer=port;remoteRoots.delete(peer);remoteRoots.delete(port);}
+      else if(s.started&&peek(s.handle)>=0)remoteRoots.add(port);
+      else remoteRoots.delete(port);
+      if(s.started&&peek(s.handle)>0)readyRoots.add(port);else readyRoots.delete(port);
     }
-    function enable(s){
-      if(s.started||s.closed)return;
-      s.started=true;
-      for(const task of s.pending)ready.push(task);
-      if(s.pending.length)ready.sort((a,b)=>a.seq-b.seq);
-      s.pending=[];
-    }
+    function enable(port){const s=state(port);if(!s.started){s.started=true;if(peek(s.handle)>=0){started.add(s.ref);refresh(port);}}}
     function setHandler(port,type,fn) {
       const s=state(port),previous=s.handlers[type];
       if(typeof fn!=='function'){
@@ -217,86 +219,74 @@
         add.call(port,type,entry.wrapper,false);
         s.handlers[type]=entry;
       }
-      // Setting onmessage (even null) enables its port message task source.
-      // Adding listeners, or assigning onmessageerror, does not.
-      if(type==='message')enable(s);
+      if(type==='message')enable(port);
     }
     class MessagePort extends base {
-      constructor(token){
+      #state;
+      static {stateOf=value=>value!==null&&typeof value==='object'&&#state in value?value.#state:null;}
+      constructor(token,handle){
         super();if(token!==secret)throw new TypeError('Illegal constructor');
-        const ledger={count:0,bytes:0};
-        ports.set(this,{port:this,peer:null,started:false,closed:false,pending:[],ledger,handlers:Object.create(null)});
-        reclaimed.register(this,ledger,ledger);
+        // Native validates the actual opaque class, not a user-provided ID.
+        const meta=info(handle);if(!meta)throw new TypeError('Invalid or detached port capability');
+        const id=meta[0],ref=new WeakRef(this);
+        this.#state={handle,id,ref,peer:null,started:false,handlers:Object.create(null)};
+        byId.set(id,ref);collected.register(this,{id,ref});wrappers.set(handle,ref);
+        refresh(this);
       }
       postMessage(message,option=undefined){
         if(arguments.length===0)throw new TypeError('MessagePort.postMessage requires a message');
-        const from=state(this),to=from.peer;
-        let copy,charged=0;
-        try{
-          copy=codec.copyForPort(message,option,cost=>{
-            if(!to||to.closed)return;
-            reserve(to,cost);charged=cost;
-          });
-        }catch(error){
-          if(charged&&!to.closed)release(to.ledger,1,charged);
-          throw error;
-        }
-        // Serialization is performed even when disconnected, including
-        // transfer validation/detachment, as for browser MessagePorts.
-        if(!to||to.closed)return;
-        const task={to,graph:copy.graph,cost:copy.cost,seq:++seq};
-        if(to.started)ready.push(task);else to.pending.push(task);
+        const s=state(this);codec.send(post,[s.handle],message,option);
+        if(s.peer)refresh(s.peer);
       }
-      start(){enable(state(this));}
-      close(){
-        const s=state(this);if(s.closed)return;
-        s.closed=true;
-        const other=s.peer;s.peer=null;
-        if(other&&other.peer===s)other.peer=null;
-        // Closing the destination discards its pending tasks. Closing only
-        // the sender does not revoke messages it has already sent.
-        if(s.started)ready=ready.filter(task=>task.to!==s);
-        s.pending=[];releaseAll(s.ledger);reclaimed.unregister(s.ledger);
-      }
+      start(){enable(this);}
+      close(){closeNative(state(this).handle);detach(this);}
       get onmessage(){return state(this).handlers.message?.callback||null;}
       set onmessage(fn){setHandler(this,'message',fn);}
       get onmessageerror(){return state(this).handlers.messageerror?.callback||null;}
       set onmessageerror(fn){setHandler(this,'messageerror',fn);}
     }
+    function adopt(handle){return wrappers.get(handle)?.deref()||new MessagePort(secret,handle);}
+    codec.installPorts(value=>isChannel(value),value=>stateOf(value)?.handle||null,adopt,transferred=>{for(const port of transferred)if(!info(state(port).handle))detach(port);});
     class MessageChannel {
+      #pair;
+      static {isChannel=value=>value!==null&&typeof value==='object'&&#pair in value;}
       constructor(){
-        const port1=new MessagePort(secret),port2=new MessagePort(secret),s1=state(port1),s2=state(port2);
-        s1.peer=s2;s2.peer=s1;channels.set(this,{port1,port2});
+        let handles;try{handles=pair();}catch(error){if(error instanceof RangeError)throw new Exception(error.message,'QuotaExceededError');throw error;}
+        this.#pair={port1:adopt(handles[0]),port2:adopt(handles[1])};
       }
-      get port1(){const s=channels.get(this);if(!s)throw new TypeError('Illegal invocation');return s.port1;}
-      get port2(){const s=channels.get(this);if(!s)throw new TypeError('Illegal invocation');return s.port2;}
+      get port1(){return this.#pair.port1;}
+      get port2(){return this.#pair.port2;}
     }
     for(const [proto,keys] of [[MessagePort.prototype,['onmessage','onmessageerror']],[MessageChannel.prototype,['port1','port2']]])
       for(const key of keys)Object.defineProperty(proto,key,{enumerable:true});
     Object.defineProperty(MessagePort.prototype,Symbol.toStringTag,{value:'MessagePort',configurable:true});
     Object.defineProperty(MessageChannel.prototype,Symbol.toStringTag,{value:'MessageChannel',configurable:true});
     globalThis.MessagePort=MessagePort;globalThis.MessageChannel=MessageChannel;
-    function pumpOne(){
-      const task=ready.shift();if(!task)return 0;
-      release(task.to.ledger,1,task.cost);
-      if(task.to.closed)return 1;
-      let data,type='message';
-      try{data=codec.decode(task.graph);}catch(_){type='messageerror';data=null;}
+    function next(){
+      let port=null,minimum=Infinity;
+      for(const ref of started){
+        const receiver=ref.deref();if(!receiver){started.delete(ref);continue;}
+        const sequence=peek(state(receiver).handle);
+        if(sequence<0){started.delete(ref);remoteRoots.delete(receiver);readyRoots.delete(receiver);}
+        else {refresh(receiver);if(sequence>0&&sequence<minimum){port=receiver;minimum=sequence;}}
+      }
+      return port;
+    }
+    function pumpOne(port){
+      const packet=take(state(port).handle);if(!packet)return 0;
+      let data,ports,type='message';
+      try{({data,ports}=codec.readPacket(packet));}catch(_){type='messageerror';data=null;ports=Object.freeze([]);}
       const event=new Message(type,{data,origin:'',source:null});
-      Object.defineProperty(event,'ports',{value:Object.freeze([]),enumerable:true,writable:false,configurable:false});
-      dispatch.call(task.to.port,event);
+      Object.defineProperty(event,'ports',{value:ports,enumerable:true,writable:false,configurable:false});
+      try{dispatch.call(port,event);}finally{refresh(port);}
       return 1;
     }
-    // One channel task per cooperative turn (microtasks drain before the
-    // next tick); alternate with the realm's other task sources to ensure a
-    // continuous posted-message loop cannot starve timers or native queues.
-    // Work posted by another source during this tick is not run inline.
     function run(other){
-      const pending=ready.length>0;
-      if(pending&&preferPort){preferPort=false;return pumpOne();}
+      const pending=next();
+      if(pending&&preferPort){preferPort=false;return pumpOne(pending);}
       const worked=other();
       if(worked){preferPort=true;return worked;}
-      if(pending){preferPort=false;return pumpOne();}
+      if(pending){preferPort=false;return pumpOne(pending);}
       return 0;
     }
     return {run};
@@ -322,15 +312,16 @@
       stopImmediatePropagation(){this._stopped=true;}
     }
     class MessageEvent extends Event {
-      constructor(type,opts={}){super(type,opts);this.data=Object.prototype.hasOwnProperty.call(opts,'data')?opts.data:null;this.origin=opts.origin||'';this.lastEventId='';this.source=null;this.ports=[];}
+      constructor(type,opts={}){super(type,opts);this.data=Object.prototype.hasOwnProperty.call(opts,'data')?opts.data:null;this.origin=opts.origin||'';this.lastEventId='';this.source=null;this.ports=opts.ports||Object.freeze([]);}
     }
     class ErrorEvent extends Event {
       constructor(type,opts={}){super(type,opts);this.message=String(opts.message||'');this.filename=String(opts.filename||'');this.lineno=0;this.colno=0;this.error=opts.error??null;}
     }
-    const eventTargets=new WeakMap();
-    function eventState(receiver){const state=eventTargets.get(receiver);if(!state)throw new TypeError('Illegal invocation');return state;}
+    let eventStateOf=()=>null,globalEventState=null;
+    function eventState(receiver){const state=receiver===globalThis?globalEventState:eventStateOf(receiver);if(!state)throw new TypeError('Illegal invocation');return state;}
     class EventTarget {
-      constructor(){eventTargets.set(this,{listeners:new Map(),handlers:new Map()});}
+      #state={listeners:new Map(),handlers:new Map()};
+      static {eventStateOf=receiver=>receiver!==null&&typeof receiver==='object'&&#state in receiver?receiver.#state:null;}
       addEventListener(type,fn,opts={}){const {listeners}=eventState(this);if(typeof fn!=='function'&&typeof fn?.handleEvent!=='function')return;const k=String(type),list=listeners.get(k)||[];const capture=typeof opts==='boolean'?opts:!!opts.capture;if(!list.some(e=>e.fn===fn&&e.capture===capture))list.push({fn,capture,once:!!opts?.once});listeners.set(k,list);}
       removeEventListener(type,fn,opts={}){const list=eventState(this).listeners.get(String(type));const capture=typeof opts==='boolean'?opts:!!opts.capture;if(list){const i=list.findIndex(x=>x.fn===fn&&x.capture===capture);if(i>=0)list.splice(i,1);}}
       dispatchEvent(event){return this._dispatch(event,this);}
@@ -348,7 +339,7 @@
     Object.setPrototypeOf(globalThis,DedicatedWorkerGlobalScope.prototype);
     Object.defineProperty(globalThis,Symbol.toStringTag,{value:'DedicatedWorkerGlobalScope',configurable:true});
     const target=new EventTarget(),targetState=eventState(target);
-    eventTargets.set(globalThis,targetState);
+    globalEventState=targetState;
     globalThis.addEventListener=(...args)=>target.addEventListener(...args);
     globalThis.removeEventListener=(...args)=>target.removeEventListener(...args);
     globalThis.dispatchEvent=e=>target._dispatch(e,globalThis);
@@ -414,7 +405,7 @@
       __stasisModuleSource:{value:read},
       __stasisModuleMetadataUrl:{value:url=>url},
       __stasisWorkerStartModule:{value:()=>{import(entry).then(ready,error=>report(formatError(error),true));}},
-      __stasisWorkerDeliver:{value:graph=>{if(closed)return;let value;try{value=codec.decode(graph);}catch(error){globalThis.dispatchEvent(new MessageEvent('messageerror'));return;}globalThis.dispatchEvent(new MessageEvent('message',{data:value}));}},
+      __stasisWorkerDeliver:{value:graph=>{if(closed)return;let received;try{received=codec.readPacket(graph);}catch(error){globalThis.dispatchEvent(new MessageEvent('messageerror'));return;}globalThis.dispatchEvent(new MessageEvent('message',received));}},
       __stasisWorkerTick:{value:()=>{
         if(closed)return false;
         const diagnostics=unhandled();for(const x of diagnostics.rejections) {
@@ -465,7 +456,7 @@
     __stasisWorkerSourceGateway:{value:sourceGateway}
   });
   class MessageEvent extends Event {
-    constructor(type,opts={}){super(type,opts);this.data=Object.prototype.hasOwnProperty.call(opts,'data')?opts.data:null;this.origin=opts.origin||'';this.source=null;this.ports=[];this.lastEventId='';}
+    constructor(type,opts={}){super(type,opts);this.data=Object.prototype.hasOwnProperty.call(opts,'data')?opts.data:null;this.origin=opts.origin||'';this.source=null;this.ports=opts.ports||Object.freeze([]);this.lastEventId='';}
   }
   class ErrorEvent extends Event {
     constructor(type,opts={}){super(type,opts);this.message=String(opts.message||'');this.filename=String(opts.filename||'');this.lineno=0;this.colno=0;this.error=opts.error??null;}
@@ -511,8 +502,8 @@
           fired++;
           if(item.kind===1)worker.dispatchEvent(new ErrorEvent('error',{message:item.data,filename:brands.get(worker)?.url,cancelable:true}));
           else {
-            let data,didDecode=false;try{data=codec.decode(item.data);didDecode=true;}catch(error){}
-            worker.dispatchEvent(didDecode?new MessageEvent('message',{data}):new MessageEvent('messageerror'));
+            let received;try{received=codec.readPacket(item.data);}catch(error){}
+            worker.dispatchEvent(received?new MessageEvent('message',received):new MessageEvent('messageerror'));
           }
         }
         if(!exists(id))workerList.delete(id);
@@ -579,13 +570,13 @@
         SharedWorker:{value:class{constructor(){deny();}}},WebSocket:{value:class{constructor(){deny();}}}
       });
       Object.defineProperty(document,'cookie',{get:deny,set:deny});
-      const selfDelivery=value=>globalThis.dispatchEvent(new MessageEvent('message',{data:value,origin:'null',source:globalThis}));
+      const selfDelivery=received=>globalThis.dispatchEvent(new MessageEvent('message',{...received,origin:'null',source:globalThis}));
       globalThis.postMessage=(value,target='/',transfer=undefined)=>{
-        if(target==='*'||target?.targetOrigin==='*'){const copy=codec.clone(value,typeof target==='object'?target:transfer);setTimeout(()=>selfDelivery(copy),0);}
+        if(target==='*'||target?.targetOrigin==='*'){const copy=codec.readPacket(codec.send(globalThis.__stasisNativeClone,[],value,typeof target==='object'?target:transfer));setTimeout(()=>selfDelivery(copy),0);}
       };
       globalThis.structuredClone=codec.clone;
       class MessageEvent extends Event {
-        constructor(type,options={}){super(type,options);this.data=Object.prototype.hasOwnProperty.call(options,'data')?options.data:null;this.origin=options.origin||'';this.source=options.source||null;this.ports=[];this.lastEventId='';}
+        constructor(type,options={}){super(type,options);this.data=Object.prototype.hasOwnProperty.call(options,'data')?options.data:null;this.origin=options.origin||'';this.source=options.source||null;this.ports=options.ports||Object.freeze([]);this.lastEventId='';}
       }
       globalThis.MessageEvent=MessageEvent;
       const channels=installChannels(codec,true);
@@ -600,8 +591,8 @@
         if(typeof console[name]!=='function')console[name]=()=>{};
       Object.defineProperties(globalThis,{
         __stasisWorkerDeliver:{value:graph=>{
-          let data;try{data=codec.decode(graph);}catch(_){dispatchEvent(new MessageEvent('messageerror'));return;}
-          dispatchEvent(new MessageEvent('message',{data,origin:parentOrigin,source:parentProxy}));
+          let received;try{received=codec.readPacket(graph);}catch(_){dispatchEvent(new MessageEvent('messageerror'));return;}
+          dispatchEvent(new MessageEvent('message',{...received,origin:parentOrigin,source:parentProxy}));
         }},
         __stasisWorkerTick:{value:()=>{
           for(const item of unhandled().rejections){
@@ -681,8 +672,8 @@
         if(item){fired++;
           if(item.kind===1){el.dispatchEvent(new Event('error'));console.error('iframe execution failed:',item.data);}
           else{
-            let data;try{data=codec.decode(item.data);}catch(_){continue;}
-            const ev=new MessageEvent('message',{data,origin:'null'});
+            let received;try{received=codec.readPacket(item.data);}catch(_){globalThis.dispatchEvent(new MessageEvent('messageerror'));continue;}
+            const ev=new MessageEvent('message',{...received,origin:'null'});
             ev.source=f.proxy;globalThis.dispatchEvent(ev);
           }
         }

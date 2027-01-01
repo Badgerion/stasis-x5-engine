@@ -28,21 +28,81 @@ function __stasisInstallNetworkRealm(workerRealm) {
     }
     return out;
   }
-  function decode(bytes) {
-    let result = '';
-    for (let i = 0; i < bytes.length;) {
-      const a = bytes[i++];
-      if (a < 128) { result += String.fromCharCode(a); continue; }
-      const n = a >= 0xc2 && a <= 0xdf ? 1 : a >= 0xe0 && a <= 0xef ? 2 : a >= 0xf0 && a <= 0xf4 ? 3 : 0;
-      if (!n || i + n > bytes.length) { result += '\ufffd'; continue; }
-      let cp = a & (0x7f >> n + 1), j = 0;
-      while (j < n && (bytes[i + j] & 0xc0) === 0x80) cp = (cp << 6) | (bytes[i + j++] & 63);
-      if (j !== n || cp < [0, 0x80, 0x800, 0x10000][n] || cp > 0x10ffff || cp >= 0xd800 && cp <= 0xdfff) {
-        result += '\ufffd'; i += j; continue;
-      }
-      i += n; result += String.fromCodePoint(cp);
+  function decode(bytes) { return new TextDecoder().decode(Uint8Array.from(bytes)); }
+  class TextEncoder {
+    get encoding(){return 'utf-8';}
+    encode(input=''){return Uint8Array.from(utf8(input));}
+    encodeInto(input,destination){
+      if(!(destination instanceof Uint8Array))throw new TypeError('Expected Uint8Array destination');
+      let read=0,written=0;
+      for(const char of String(input)){const bytes=utf8(char);if(written+bytes.length>destination.length)break;destination.set(bytes,written);written+=bytes.length;read+=char.length;}
+      return {read,written};
     }
-    return result.charCodeAt(0) === 0xfeff ? result.slice(1) : result;
+  }
+  // Snapshotable WHATWG UTF-8 and UTF-16 decoders. Byte-order selection
+  // matters for editors that serialize rendered text via Uint16Array.
+  // Streaming retains at most 3 bytes and a single BOM-recognition bit.
+  const decoderLabels=new Map();
+  for(const name of ['utf-8','utf8','unicode-1-1-utf-8','unicode11utf8','unicode20utf8','x-unicode20utf8'])decoderLabels.set(name,'utf-8');
+  for(const name of ['utf-16','utf-16le','csunicode','iso-10646-ucs-2','ucs-2','unicode','unicodefeff'])decoderLabels.set(name,'utf-16le');
+  for(const name of ['utf-16be','unicodefffe'])decoderLabels.set(name,'utf-16be');
+  class TextDecoder {
+    constructor(label='utf-8',options={}){
+      const encoding=decoderLabels.get(String(label).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g,'').toLowerCase());
+      if(!encoding)throw new RangeError('Unsupported text encoding');
+      this._encoding=encoding;this._fatal=!!options?.fatal;this._ignoreBOM=!!options?.ignoreBOM;this._pending=[];this._bomSeen=false;
+    }
+    get encoding(){return this._encoding;}get fatal(){return this._fatal;}get ignoreBOM(){return this._ignoreBOM;}
+    decode(input,options={}){
+      let bytes;
+      if(input===undefined)bytes=new Uint8Array(0);
+      else if(input instanceof ArrayBuffer)bytes=new Uint8Array(input);
+      else if(ArrayBuffer.isView(input))bytes=new Uint8Array(input.buffer,input.byteOffset,input.byteLength);
+      else throw new TypeError('Expected buffer source');
+      const stream=!!options?.stream;
+      if(this._pending.length){
+        const joined=new Uint8Array(this._pending.length+bytes.length);
+        joined.set(this._pending);joined.set(bytes,this._pending.length);bytes=joined;this._pending=[];
+      }
+      let out='',index=0;
+      const emit=cp=>{if(!this._bomSeen){this._bomSeen=true;if(cp===0xfeff&&!this._ignoreBOM)return;}out+=String.fromCodePoint(cp);};
+      const invalid=()=>{if(this._fatal)throw new TypeError('Invalid byte sequence for '+this._encoding);emit(0xfffd);};
+      const incomplete=start=>{if(stream){this._pending=Array.from(bytes.subarray(start));index=bytes.length;}else{invalid();index=bytes.length;}};
+      try{
+        if(this._encoding==='utf-8'){
+          while(index<bytes.length){
+            const start=index,a=bytes[index++];if(a<128){emit(a);continue;}
+            let count,cp,min=128,max=191;
+            if(a>=194&&a<=223){count=1;cp=a&31;}
+            else if(a>=224&&a<=239){count=2;cp=a&15;if(a===224)min=160;if(a===237)max=159;}
+            else if(a>=240&&a<=244){count=3;cp=a&7;if(a===240)min=144;if(a===244)max=143;}
+            else{invalid();continue;}
+            let complete=true;
+            for(let j=0;j<count;j++){
+              if(index===bytes.length){incomplete(start);complete=false;break;}
+              const b=bytes[index];if(b<min||b>max){invalid();complete=false;break;}
+              index++;cp=(cp<<6)|(b&63);min=128;max=191;
+            }
+            if(complete)emit(cp);
+          }
+        }else{
+          const little=this._encoding==='utf-16le';
+          const unit=at=>little?bytes[at]|(bytes[at+1]<<8):(bytes[at]<<8)|bytes[at+1];
+          while(index<bytes.length){
+            const start=index;if(index+1>=bytes.length){incomplete(start);break;}
+            const a=unit(index);index+=2;
+            if(a>=0xd800&&a<=0xdbff){
+              if(index+1>=bytes.length){incomplete(start);break;}
+              const b=unit(index);if(b<0xdc00||b>0xdfff){invalid();continue;}
+              index+=2;emit(0x10000+((a-0xd800)<<10)+(b-0xdc00));
+            }else if(a>=0xdc00&&a<=0xdfff)invalid();
+            else emit(a);
+          }
+        }
+      }catch(error){this._pending=[];this._bomSeen=false;throw error;}
+      if(!stream){this._pending=[];this._bomSeen=false;}
+      return out;
+    }
   }
   function urlFor(input) {
     const value = String(input).trim();
@@ -595,8 +655,7 @@ function __stasisInstallNetworkRealm(workerRealm) {
   }
 
   Object.assign(globalThis, {Headers,Request,Response,ReadableStream,DecompressionStream,AbortSignal,AbortController,XMLHttpRequest,fetch:requestFetch});
-  if (typeof globalThis.TextEncoder==='undefined') globalThis.TextEncoder=class TextEncoder { encode(s=''){return Uint8Array.from(utf8(s));} };
-  if (typeof globalThis.TextDecoder==='undefined') globalThis.TextDecoder=class TextDecoder { decode(b){return b===undefined?'':decode(Array.from(b instanceof ArrayBuffer?new Uint8Array(b):new Uint8Array(b.buffer,b.byteOffset,b.byteLength)));} };
+  Object.assign(globalThis,{TextEncoder,TextDecoder});
   // The worker realm only receives its private result delivery primitive.
   // It cannot configure/drain/complete other routes in the page broker.
   if(workerRealm) {

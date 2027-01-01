@@ -537,6 +537,16 @@ class StasisNode extends StasisEventTarget {
     this._listeners = {};
     this.ownerDocument = null;
   }
+  get nodeType() { return this._nodeType; }
+  set nodeType(value) { this._nodeType=value; }
+  get nodeName() { return this._nodeName; }
+  set nodeName(value) { this._nodeName=value; }
+  get ownerDocument() { return this._ownerDocument; }
+  set ownerDocument(value) { this._ownerDocument=value; }
+  get parentNode() { return this._parentNode; }
+  set parentNode(value) { this._parentNode=value; }
+  get childNodes() { return this._childNodes; }
+  set childNodes(value) { this._childNodes=value; }
   get baseURI() { const doc=this.nodeType===9?this:this.ownerDocument; return doc?__stasisDocumentBase(doc):location.href; }
   get nodeValue() { return null; }
   set nodeValue(value) {}
@@ -614,6 +624,7 @@ class StasisNode extends StasisEventTarget {
     if (i < 0) throw new Error('NotFoundError: node is not a child');
     const prev = child.previousSibling, next = child.nextSibling;
     const wasConnected = isConnectedNode(child);
+    __stasisIteratorRemoving(child);
     this.childNodes.splice(i, 1);
     child.parentNode = null;
     queueMutation({ type: 'childList', target: this, addedNodes: [], removedNodes: [child], previousSibling: prev, nextSibling: next, attributeName: null, oldValue: null });
@@ -657,12 +668,12 @@ class StasisNode extends StasisEventTarget {
   removeEventListener(type, fn, options) { removeListenerImpl(this, type, fn, options); }
   dispatchEvent(event) { return dispatchEventImpl(this, event); }
   get textContent() {
-    if (this.nodeType === 3 || this.nodeType === 8) return this.data;
-    return this.childNodes.map(c => c.nodeType === 8 ? '' : c.textContent).join('');
+    if ([3,4,7,8].includes(this.nodeType)) return this.data;
+    return this.childNodes.map(c => [7,8,10].includes(c.nodeType) ? '' : c.textContent).join('');
   }
   set textContent(value) {
     const removed = this.childNodes.slice();
-    for (const c of removed) { c.parentNode = null; }
+    for (const c of removed) { __stasisIteratorRemoving(c);c.parentNode = null; }
     this.childNodes = [];
     const added = [];
     if (value !== '' && value !== null && value !== undefined) {
@@ -691,33 +702,30 @@ class StasisNode extends StasisEventTarget {
   querySelectorAll(selector) { return queryAll(this, selector); }
   getElementsByTagName(tag) {
     const wanted=String(tag);
-    return descendants(this,[]).filter(el=>wanted==='*'||el.tagName===(el.namespaceURI==='http://www.w3.org/1999/xhtml'?wanted.toUpperCase():wanted));
+    return descendants(this,[]).filter(el=>wanted==='*'||el.tagName===(el.namespaceURI==='http://www.w3.org/1999/xhtml'&&!el.ownerDocument?._xml?wanted.toUpperCase():wanted));
   }
+  getElementsByTagNameNS(ns,local) { ns=ns==null||ns===''?null:String(ns);local=String(local);return descendants(this,[]).filter(el=>(ns==='*'||el.namespaceURI===ns)&&(local==='*'||el.localName===local)); }
   getElementsByClassName(names) {
     const wanted = String(names).split(/\s+/).filter(Boolean);
     return descendants(this, []).filter(el => wanted.every(n => el.classList.contains(n)));
   }
   get innerHTML() { const kids = (this.tagName === 'TEMPLATE' && this.content) ? this.content.childNodes : this.childNodes; return kids.map(serializeNode).join(''); }
   set innerHTML(html) {
-    const removed = this.childNodes.slice();
-    for (const c of removed) {
-      const was = isConnectedNode(c);
-      c.parentNode = null;
-      if (was) fireDisconnected(c);
-    }
-    this.childNodes = [];
-    const contextTag = this.nodeType === 1 ? this.tagName : null;
-    const nodes = parseHTML(String(html), this.ownerDocument || (this.nodeType === 9 ? this : null), contextTag);
-    const target = (this.tagName === 'TEMPLATE' && this.content) ? this.content : this;
-    if (target !== this) { for (const c of target.childNodes.slice()) c.parentNode = null; target.childNodes = []; }
+    const contextTag=this.nodeType===1?this.tagName:null;
+    const owner=this.ownerDocument||(this.nodeType===9?this:null);
+    const nodes=owner?._xml?__stasisXMLFragment(String(html),this,owner):parseHTML(String(html),owner,contextTag);
+    const target=(this.tagName==='TEMPLATE'&&this.content)?this.content:this;
+    const removed=target.childNodes.slice();
+    for(const c of removed){const was=isConnectedNode(c);__stasisIteratorRemoving(c);c.parentNode=null;if(was)fireDisconnected(c);}
+    target.childNodes=[];
     __stasisSuppressMutations++;
     try { for (const node of nodes) target.appendChild(node); }
     finally { __stasisSuppressMutations--; }
-    processDeclarativeShadow(target);
+    if(!target.ownerDocument?._detached) processDeclarativeShadow(target);
     queueMutation({ type: 'childList', target: this, addedNodes: nodes, removedNodes: removed, previousSibling: null, nextSibling: null, attributeName: null, oldValue: null });
   }
 }
-StasisNode.ELEMENT_NODE = 1; StasisNode.ATTRIBUTE_NODE = 2; StasisNode.TEXT_NODE = 3; StasisNode.COMMENT_NODE = 8;
+StasisNode.ELEMENT_NODE = 1; StasisNode.ATTRIBUTE_NODE = 2; StasisNode.TEXT_NODE = 3; StasisNode.CDATA_SECTION_NODE = 4; StasisNode.PROCESSING_INSTRUCTION_NODE = 7; StasisNode.COMMENT_NODE = 8;
 StasisNode.DOCUMENT_NODE = 9; StasisNode.DOCUMENT_TYPE_NODE = 10; StasisNode.DOCUMENT_FRAGMENT_NODE = 11;
 class StasisDocumentType extends StasisNode {
   constructor(name='html',publicId='',systemId='') { super(10);this.name=this.nodeName=String(name);this.publicId=String(publicId);this.systemId=String(systemId); }
@@ -818,7 +826,7 @@ function processDeclarativeShadow(root) {
 }
 function cloneNodeImpl(node, deep, targetDoc=node.ownerDocument) {
   if (node.nodeType===9) {
-    const copy=new StasisDocument(true,false);
+    const copy=node._xml?new StasisXMLDocument(node.contentType):new StasisDocument(true,false);
     copy.compatMode=node.compatMode;
     if(deep) {
       __stasisSuppressMutations++;
@@ -830,19 +838,21 @@ function cloneNodeImpl(node, deep, targetDoc=node.ownerDocument) {
   }
   let copy;
   if (node.nodeType === 3) copy = new StasisText(node.data);
+  else if (node.nodeType === 4) copy = new StasisCDATASection(node.data);
+  else if (node.nodeType === 7) copy = new StasisProcessingInstruction(node.target,node.data);
   else if (node.nodeType === 8) copy = new StasisComment(node.data);
   else if (node.nodeType === 10) copy = new StasisDocumentType(node.name,node.publicId,node.systemId);
   else if (node.nodeType === 2) copy = new StasisAttr(__stasisAttrKey,node.name,node.value,targetDoc);
   else if (node.nodeType === 11 && !node.host) copy = new StasisDocumentFragment();
   else if (node.nodeType === 1) {
-    copy = targetDoc && node.namespaceURI!=='http://www.w3.org/1999/xhtml'
-      ? targetDoc.createElementNS(node.namespaceURI, node.localName)
+    copy = targetDoc && (node.namespaceURI!=='http://www.w3.org/1999/xhtml'||node.ownerDocument?._xml)
+      ? targetDoc.createElementNS(node.namespaceURI, node._qualifiedName||node.localName)
       : createElementInternal(node.tagName.toLowerCase(), targetDoc);
     __stasisSuppressMutations++;
     try {
-      for (const name of Object.keys(node._attrs)) copy.setAttribute(name, node._attrs[name]);
+      for (const name of Object.keys(node._attrs)) { const a=node.getAttributeNode(name); if(a.namespaceURI)copy.setAttributeNS(a.namespaceURI,name,a.value);else copy.setAttribute(name,a.value); }
     } finally { __stasisSuppressMutations--; }
-    if (node.tagName==='SCRIPT') {
+    if (node.localName==='script'||node.localName==='link') {
       copy._scriptStarted=!!node._scriptStarted;
       copy._parserInserted=!!node._parserInserted;
     }
@@ -1328,8 +1338,8 @@ function initElementFields(el, tag, doc) {
   el.tagName = String(tag).toUpperCase();
   el.nodeName = el.tagName;
   el.localName = String(tag).toLowerCase();
-  if (!('namespaceURI' in el)) el.namespaceURI='http://www.w3.org/1999/xhtml';
-  if (!el._attrs) el._attrs = {};
+  if (el.namespaceURI===undefined) el.namespaceURI='http://www.w3.org/1999/xhtml';
+  if (!el._attrs) el._attrs = Object.create(null);
   if (!el._styleDecl) {
     el._styleDecl = new StasisStyleDeclaration(el);
     el.style = makeStyleProxy(el._styleDecl);
@@ -1352,6 +1362,8 @@ class StasisElement extends StasisNode {
     this._isCustom = false;
     this._connectedFired = false;
   }
+  get namespaceURI() {return this._namespaceURI;}
+  set namespaceURI(value){this._namespaceURI=value;}
   get id() { return this._attrs.id || ''; }
   set id(v) { this.setAttribute('id', v); }
   get className() { return this._attrs.class || ''; }
@@ -1381,7 +1393,7 @@ class StasisElement extends StasisNode {
     if(!Object.prototype.hasOwnProperty.call(this._attrs,name))return null;
     const nodes=this._attributeNodes||=new Map();
     let attr=nodes.get(name);
-    if(!attr){attr=new StasisAttr(__stasisAttrKey,name,this._attrs[name],this.ownerDocument);attr._ownerElement=this;nodes.set(name,attr);}
+    if(!attr){attr=new StasisAttr(__stasisAttrKey,name,this._attrs[name],this.ownerDocument);const ns=this._attributeNamespaces?.get(name);if(ns){attr.namespaceURI=ns.uri;attr.prefix=ns.prefix;attr.localName=ns.local;}attr._ownerElement=this;nodes.set(name,attr);}
     return attr;
   }
   setAttributeNode(attr) {
@@ -1403,13 +1415,31 @@ class StasisElement extends StasisNode {
     if(attr.ownerElement!==this||this.getAttributeNode(attr.name)!==attr)throw new DOMException('Attribute missing','NotFoundError');
     this.removeAttribute(attr.name);return attr;
   }
-  _attributeName(name) { return this.namespaceURI==='http://www.w3.org/1999/xhtml'?String(name).toLowerCase():String(name); }
+  _attributeName(name) { return this.namespaceURI==='http://www.w3.org/1999/xhtml'&&!this.ownerDocument?._xml?String(name).toLowerCase():String(name); }
+  getAttributeNodeNS(ns,local) {
+    ns=ns==null||ns===''?null:String(ns);local=String(local);
+    for(const name of Object.keys(this._attrs)){const a=this.getAttributeNode(name);if(a.namespaceURI===ns&&a.localName===local)return a;}
+    return null;
+  }
+  getAttributeNS(ns,local){return this.getAttributeNodeNS(ns,local)?.value??null;}
+  hasAttributeNS(ns,local){return this.getAttributeNodeNS(ns,local)!==null;}
+  setAttributeNS(ns,name,value){
+    const q=__stasisQName(ns,name),old=this.getAttributeNodeNS(q.uri,q.local);
+    if(old&&old.name!==q.name)this.removeAttribute(old.name);
+    this.setAttribute(q.name,value);
+    if(q.uri)(this._attributeNamespaces||=new Map()).set(q.name,q);
+    else this._attributeNamespaces?.delete(q.name);
+    const a=this.getAttributeNode(q.name);
+    a.namespaceURI=q.uri;a.prefix=q.prefix;a.localName=q.local;
+  }
+  removeAttributeNS(ns,local){const a=this.getAttributeNodeNS(ns,local);if(a)this.removeAttribute(a.name);}
+
   setAttribute(name, value) {
     name = this._attributeName(name);
     value = String(value);
     const old = name in this._attrs ? this._attrs[name] : null;
     this._attrs[name] = value;
-    if (name.startsWith('on') && __stasisHandlerEvents.includes(name.slice(2))) {
+    if (!this.ownerDocument?._detached && name.startsWith('on') && __stasisHandlerEvents.includes(name.slice(2))) {
       // Compile content attributes in the guest realm; never execute until dispatch.
       try { setHandlerImpl(this,name.slice(2),new Function('event',value)); }
       catch (_) { setHandlerImpl(this,name.slice(2),null); }
@@ -1447,6 +1477,7 @@ class StasisElement extends StasisNode {
     const old = this._attrs[name];
     __stasisForgetAttr(this,name,old);
     delete this._attrs[name];
+    this._attributeNamespaces?.delete(name);
     if(name.startsWith('on')&&__stasisHandlerEvents.includes(name.slice(2))) setHandlerImpl(this,name.slice(2),null);
     if (name === "style") this._styleDecl._props = {};
     if (name === 'checked' && '_checked' in this && !this._checkedDirty) this._checked = false;
@@ -2415,7 +2446,7 @@ function createElementInternal(tag, doc) {
   const ctor = doc && doc._detached ? null : __stasisCustomElements[lower];
   if (ctor) {
     el = Reflect.construct(ctor, []);
-    if (!el._attrs) { el._attrs = {}; }
+    if (!el._attrs) { el._attrs = Object.create(null); }
     if (!el.childNodes) { el.childNodes = []; el._listeners = {}; el.nodeType = 1; el.parentNode = null; }
     initElementFields(el, lower, doc || null);
     el._isCustom = true;
@@ -2599,17 +2630,19 @@ function parseHTML(html, doc, contextTag) {
 function serializeNode(node, serializableShadowRoots) {
   if (node.nodeType === 3) {
     const parentTag = node.parentNode && node.parentNode.tagName;
-    if (parentTag && RAW_TEXT_TAGS[parentTag]) return node.data;
+    if (parentTag && RAW_TEXT_TAGS[parentTag] && !node.ownerDocument?._xml) return node.data;
     return escapeText(node.data);
   }
   if (node.nodeType === 8) return '<!--' + node.data + '-->';
+  if (node.nodeType === 4) return '<![CDATA['+node.data+']]>';
+  if (node.nodeType === 7) return '<?'+node.target+' '+node.data+'?>';
   if (node.nodeType === 10) return '<!DOCTYPE ' + node.name + '>';
   if (node.nodeType === 11 || node.nodeType === 9) {
     return node.childNodes.map(n => serializeNode(n, serializableShadowRoots)).join('');
   }
-  const tag = node.localName || node.tagName.toLowerCase();
+  const tag = node._qualifiedName || node.localName || node.tagName.toLowerCase();
   const attrs = Object.keys(node._attrs).map(k => ' ' + k + '="' + escapeAttr(node._attrs[k]) + '"').join('');
-  if (VOID_TAGS[node.tagName]) return '<' + tag + attrs + '>';
+  if (!node.ownerDocument?._xml && node.namespaceURI==='http://www.w3.org/1999/xhtml' && VOID_TAGS[node.tagName]) return '<' + tag + attrs + '>';
   const kids = (node.tagName === 'TEMPLATE' && node.content) ? node.content.childNodes : node.childNodes;
   const shadow = serializableShadowRoots && node._shadowRoot
     ? '<template shadowrootmode="' + node._shadowRoot.mode + '">'
@@ -2708,11 +2741,11 @@ function getComputedStyleImpl(el) {
 // ---- TreeWalker and NodeIterator ----
 const NodeFilterImpl = {
   FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3,
-  SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128,
-  SHOW_DOCUMENT: 256, SHOW_DOCUMENT_FRAGMENT: 1024,
+  SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128,
+  SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024,
 };
 function filterAccepts(walker, node) {
-  const bit = node.nodeType === 1 ? 1 : node.nodeType === 3 ? 4 : node.nodeType === 8 ? 128 : node.nodeType === 9 ? 256 : node.nodeType === 11 ? 1024 : 0;
+  const bit=1<<(node.nodeType-1);
   if (walker.whatToShow !== 0xFFFFFFFF && !(walker.whatToShow & bit)) return NodeFilterImpl.FILTER_SKIP;
   if (!walker.filter) return NodeFilterImpl.FILTER_ACCEPT;
   const result = typeof walker.filter === 'function' ? walker.filter(node) : walker.filter.acceptNode(node);
@@ -2788,43 +2821,53 @@ class StasisTreeWalker {
     return null;
   }
 }
+// The iterator follows the pointer under live tree mutation. Keep only
+// weak registration edges on its root; the document does not retain stale
+// iterators, including repeated sanitizer invocations.
+function __stasisIteratorNext(node,root,skipChildren=false){
+  if(!skipChildren&&node.firstChild)return node.firstChild;
+  for(let n=node;n&&n!==root;n=n.parentNode)if(n.nextSibling)return n.nextSibling;
+  return null;
+}
+function __stasisIteratorPrevious(node,root){
+  if(node===root)return null;
+  if(!node.previousSibling)return node.parentNode;
+  let n=node.previousSibling;while(n.lastChild)n=n.lastChild;return n;
+}
+function __stasisIteratorRemoving(child){
+  for(let ancestor=child.parentNode;ancestor;ancestor=ancestor.parentNode){
+    for(const ref of ancestor._nodeIterators||[]){
+      const it=ref.deref();
+      if(!it){ancestor._nodeIterators.delete(ref);continue;}
+      if(!child.contains(it.referenceNode))continue;
+      if(it.pointerBeforeReferenceNode){
+        const after=__stasisIteratorNext(child,it.root,true);
+        if(after){it.referenceNode=after;continue;}
+      }
+      it.referenceNode=__stasisIteratorPrevious(child,it.root)||it.root;
+      it.pointerBeforeReferenceNode=false;
+    }
+  }
+}
 class StasisNodeIterator {
-  constructor(root, whatToShow, filter) {
-    this.root = root;
-    this.whatToShow = whatToShow === undefined ? 0xFFFFFFFF : whatToShow;
-    this.filter = filter || null;
-    this.referenceNode = root;
-    this.pointerBeforeReferenceNode = true;
+  constructor(root,whatToShow,filter){
+    this.root=root;this.whatToShow=whatToShow===undefined?0xFFFFFFFF:whatToShow;this.filter=filter||null;
+    this.referenceNode=root;this.pointerBeforeReferenceNode=true;
+    const refs=root._nodeIterators||=new Set();
+    for(const ref of refs)if(!ref.deref())refs.delete(ref);
+    refs.add(new WeakRef(this));
   }
-  nextNode() {
-    const list = preorderList(this.root);
-    let i = list.indexOf(this.referenceNode);
-    if (!this.pointerBeforeReferenceNode) i++;
-    while (i < list.length) {
-      if (filterAccepts(this, list[i]) === NodeFilterImpl.FILTER_ACCEPT) {
-        this.referenceNode = list[i];
-        this.pointerBeforeReferenceNode = false;
-        return list[i];
-      }
-      i++;
-    }
+  nextNode(){
+    let n=this.pointerBeforeReferenceNode?this.referenceNode:__stasisIteratorNext(this.referenceNode,this.root);
+    while(n){if(filterAccepts(this,n)===NodeFilterImpl.FILTER_ACCEPT){this.referenceNode=n;this.pointerBeforeReferenceNode=false;return n;}n=__stasisIteratorNext(n,this.root);}
     return null;
   }
-  previousNode() {
-    const list = preorderList(this.root);
-    let i = list.indexOf(this.referenceNode);
-    if (this.pointerBeforeReferenceNode) i--;
-    while (i >= 0) {
-      if (filterAccepts(this, list[i]) === NodeFilterImpl.FILTER_ACCEPT) {
-        this.referenceNode = list[i];
-        this.pointerBeforeReferenceNode = true;
-        return list[i];
-      }
-      i--;
-    }
+  previousNode(){
+    let n=this.pointerBeforeReferenceNode?__stasisIteratorPrevious(this.referenceNode,this.root):this.referenceNode;
+    while(n){if(filterAccepts(this,n)===NodeFilterImpl.FILTER_ACCEPT){this.referenceNode=n;this.pointerBeforeReferenceNode=true;return n;}n=__stasisIteratorPrevious(n,this.root);}
     return null;
   }
-  detach() {}
+  detach(){}
 }
 
 // CSSOM Range geometry is computed from the native text run quads and UTF-16
@@ -3116,6 +3159,18 @@ function __stasisDocumentBase(doc) {
   return fallback;
 }
 class StasisDOMImplementation {
+  createDocumentType(name,publicId,systemId) {
+    __stasisQName(null,name,true);
+    return new StasisDocumentType(name,publicId,systemId);
+  }
+  createDocument(namespace,qualifiedName,doctype=null) {
+    const ns=namespace==null||namespace===''?null:String(namespace);
+    const doc=new StasisXMLDocument(ns==='http://www.w3.org/1999/xhtml'?'application/xhtml+xml':ns==='http://www.w3.org/2000/svg'?'image/svg+xml':'application/xml');
+    const element=qualifiedName===''?null:doc.createElementNS(ns,qualifiedName);
+    if(doctype!==null){if(!(doctype instanceof StasisDocumentType))throw new TypeError('Expected DocumentType');doc.appendChild(doctype);}
+    if(element)doc.appendChild(element);
+    return doc;
+  }
   createHTMLDocument(title) {
     const doc=new StasisDocument(true);
     if(title!==undefined) doc.title=String(title);
@@ -3175,8 +3230,8 @@ class StasisDocument extends StasisNode {
     this.compatMode='CSS1Compat';
   }
   get documentElement() { return this.firstElementChild; }
-  get head() { return this.documentElement?.children.find(el=>el.tagName==='HEAD')||null; }
-  get body() { return this.documentElement?.children.find(el=>el.tagName==='BODY'||el.tagName==='FRAMESET')||null; }
+  get head() { return this.documentElement?.namespaceURI==='http://www.w3.org/1999/xhtml'?this.documentElement.children.find(el=>el.namespaceURI==='http://www.w3.org/1999/xhtml'&&el.localName==='head')||null:null; }
+  get body() { return this.documentElement?.namespaceURI==='http://www.w3.org/1999/xhtml'?this.documentElement.children.find(el=>el.namespaceURI==='http://www.w3.org/1999/xhtml'&&['body','frameset'].includes(el.localName))||null:null; }
   set body(value) {
     if (!(value instanceof StasisElement)||!['BODY','FRAMESET'].includes(value.tagName)||value.namespaceURI!=='http://www.w3.org/1999/xhtml'||!this.documentElement)
       throw new DOMException('Expected a body or frameset in an HTML document','HierarchyRequestError');
@@ -3202,20 +3257,23 @@ class StasisDocument extends StasisNode {
   set domain(v) { if (String(v).toLowerCase()!==this.domain) throw new DOMException('Changing document origin is unsupported', 'SecurityError'); }
   get referrer() { return ''; }
   get scrollingElement() { return this.compatMode==='BackCompat' ? this.body : this.documentElement; }
-  createElement(tag) { return createElementInternal(tag, this); }
-  createElementNS(ns, tag) {
-    if (String(ns)==='http://www.w3.org/2000/svg') {
-      const el = String(tag)==='svg' ? new StasisSVGSVGElement() : String(tag)==='a' ? new StasisSVGAElement() : new StasisSVGElement();
-      initElementFields(el,tag,this);
-      el.tagName=el.nodeName=el.localName=String(tag);
-      return el;
+  createElement(tag) { return this._xml?this.createElementNS(null,tag):createElementInternal(tag,this); }
+  createElementNS(ns,tag) {
+    const q=__stasisQName(ns,tag);
+    let el;
+    if(q.uri==='http://www.w3.org/2000/svg'){
+      el=q.local==='svg'?new StasisSVGSVGElement():q.local==='a'?new StasisSVGAElement():new StasisSVGElement();
+      initElementFields(el,q.local,this);
+    } else if(q.uri==='http://www.w3.org/1999/xhtml') el=createElementInternal(q.local,this);
+    else { el=new StasisElement(q.local);initElementFields(el,q.local,this);if(el.content)delete el.content; }
+    el.namespaceURI=q.uri;el.prefix=q.prefix;
+    if(this._xml||q.uri!=='http://www.w3.org/1999/xhtml'||q.prefix){
+      el.localName=q.local;el.tagName=el.nodeName=this._xml||q.uri!=='http://www.w3.org/1999/xhtml'?q.name:q.name.toUpperCase();el._qualifiedName=q.name;
     }
-    const el = createElementInternal(tag, this);
-    el.namespaceURI = ns==null?null:String(ns);
     return el;
   }
   createAttribute(name) {
-    name=String(name).toLowerCase();
+    name=this._xml?String(name):String(name).toLowerCase();
     if(!/^[A-Za-z_:][A-Za-z0-9_.:-]*$/.test(name))throw new DOMException('Invalid attribute name','InvalidCharacterError');
     return new StasisAttr(__stasisAttrKey,name,'',this);
   }
@@ -3296,6 +3354,9 @@ class StasisDocument extends StasisNode {
     this._cookieJar[name] = { value: val, expires, path };
   }
   getSelection() { return this._selection; }
+  // No ambient clipboard or legacy editing-command implementation.
+  // Feature detection accurately reports that these commands are unsupported.
+  queryCommandSupported(command){return false;}
   // Lifecycle: open clears the body and sets loading, write parses into the
   // body, close moves interactive, fires DOMContentLoaded, then on a guest
   // timer completes and fires load. Ordering with guest timers is therefore
@@ -3322,6 +3383,197 @@ class StasisDocument extends StasisNode {
     }, 0);
   }
 }
+// DOMParser uses the engine's native HTML tokenizer/tree builder, not the
+// approximate fragment parser or a host browser. Returned nodes are ordinary
+// guest objects, disconnected from the live browsing context and snapshotable.
+const __stasisHTMLNS='http://www.w3.org/1999/xhtml';
+const __stasisSVGNS='http://www.w3.org/2000/svg';
+const __stasisXMLNS='http://www.w3.org/XML/1998/namespace';
+const __stasisXMLNSDecl='http://www.w3.org/2000/xmlns/';
+const __stasisXLinkNS='http://www.w3.org/1999/xlink';
+// XML 1.0 fifth-edition NameStartChar and NameChar (astral ranges included).
+const __stasisNameStart='A-Za-z_\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD\\u{10000}-\\u{EFFFF}';
+const __stasisNCName='['+__stasisNameStart+']['+__stasisNameStart+'0-9.\\-\\u00B7\\u0300-\\u036F\\u203F-\\u2040]*';
+const __stasisQNameRE=new RegExp('^'+__stasisNCName+'(?::'+__stasisNCName+')?$','u');
+const __stasisXMLNameRE=new RegExp('^'+__stasisNCName+'(?::'+__stasisNCName+')?','u');
+function __stasisQName(uri,name,doctype=false) {
+  uri=uri==null||uri===''?null:String(uri);name=String(name);
+  if(!__stasisQNameRE.test(name))throw new DOMException('Invalid qualified name','InvalidCharacterError');
+  const pieces=name.split(':'),prefix=pieces.length===2?pieces[0]:null,local=pieces.at(-1);
+  if(!doctype&&((prefix!==null&&!uri)||(prefix==='xml'&&uri!==__stasisXMLNS)||((name==='xmlns'||prefix==='xmlns')!==(uri===__stasisXMLNSDecl))))throw new DOMException('Invalid namespace','NamespaceError');
+  return {uri,name,prefix,local};
+}
+class StasisCDATASection extends StasisText {
+  constructor(data){super(data);this.nodeType=4;this.nodeName='#cdata-section';}
+}
+class StasisProcessingInstruction extends StasisText {
+  constructor(target,data){super(data);this.nodeType=7;this.nodeName=this.target=String(target);}
+}
+class StasisXMLDocument extends StasisDocument {
+  constructor(type='application/xml'){super(true,false);this._xml=true;this._contentType=type;}
+  get contentType(){return this._contentType;}
+  get title(){return super.title;}
+  createCDATASection(data){data=String(data);if(data.includes(']]>'))throw new DOMException('Invalid CDATA','InvalidCharacterError');const n=new StasisCDATASection(data);n.ownerDocument=this;return n;}
+  createProcessingInstruction(target,data){target=String(target);data=String(data);if(!__stasisQNameRE.test(target)||data.includes('?>'))throw new DOMException('Invalid processing instruction','InvalidCharacterError');const n=new StasisProcessingInstruction(target,data);n.ownerDocument=this;return n;}
+}
+function __stasisXMLCharacters(s) {
+  for(const c of s){const n=c.codePointAt(0);if(!(n===9||n===10||n===13||n>=32&&n<=0xD7FF||n>=0xE000&&n<=0xFFFD||n>=0x10000&&n<=0x10FFFF))throw new SyntaxError('Invalid XML character');}
+  return s;
+}
+function __stasisXMLEntities(s) {
+  let offset=0,output='';
+  for(;;){
+    const i=s.indexOf('&',offset);if(i<0)return output+s.slice(offset);
+    output+=s.slice(offset,i);
+    const m=/^&(?:#([0-9]+)|#x([0-9a-fA-F]+)|(amp|lt|gt|quot|apos));/.exec(s.slice(i));
+    if(!m)throw new SyntaxError('Unknown or unterminated XML entity');
+    if(m[3])output+=({amp:'&',lt:'<',gt:'>',quot:'"',apos:"'"})[m[3]];
+    else {const n=parseInt(m[1]||m[2],m[1]?10:16);if(!Number.isFinite(n)||n>0x10FFFF)throw new SyntaxError('Invalid XML character reference');output+=__stasisXMLCharacters(String.fromCodePoint(n));}
+    offset=i+m[0].length;
+  }
+}
+function __stasisXMLBaseNamespaces(){return new Map([['',null],['xml',__stasisXMLNS],['xmlns',__stasisXMLNSDecl]]);}
+function __stasisXMLRead(source,doc,target,base,fragment=false){
+  source=__stasisXMLCharacters(String(source).replace(/\r\n?/g,'\n'));
+  if(source.length>1048576)throw new RangeError('DOMParser XML input limit exceeded');
+  let i=0,rootCount=0,nodeCount=0;
+  const stack=[];
+  const parent=()=>stack.at(-1)?.element||target;
+  const ns=()=>stack.at(-1)?.namespaces||base;
+  const fail=message=>{throw new SyntaxError(message+' at XML offset '+i);};
+  const append=node=>{if(++nodeCount>100000)throw new RangeError('DOMParser XML node limit exceeded');parent().appendChild(node);};
+  const space=()=>{const start=i;while(i<source.length&&/[ \t\n]/.test(source[i]))i++;return i>start;};
+  const name=()=>{const m=__stasisXMLNameRE.exec(source.slice(i));if(!m)fail('Expected XML name');i+=m[0].length;return m[0];};
+  const resolve=(q,ns,isAttr)=>{const prefix=q.includes(':')?q.split(':')[0]:null;if(prefix!==null&&(!ns.has(prefix)||!ns.get(prefix)))fail('Undeclared namespace prefix');return prefix===null?(isAttr?null:ns.get('')):ns.get(prefix);};
+  if(!fragment&&source.charCodeAt(0)===0xFEFF)i++;
+  if(!fragment&&source.startsWith('<?xml ',i)){
+    const end=source.indexOf('?>',i+6);if(end<0)fail('Unterminated XML declaration');
+    if(!/^<\?xml\s+version\s*=\s*(?:"1\.[01]"|'1\.[01]')(?:\s+encoding\s*=\s*(?:"[A-Za-z][A-Za-z0-9._-]*"|'[A-Za-z][A-Za-z0-9._-]*'))?(?:\s+standalone\s*=\s*(?:"(?:yes|no)"|'(?:yes|no)'))?\s*\?>$/.test(source.slice(i,end+2)))fail('Malformed XML declaration');
+    i=end+2;
+  }
+  while(i<source.length){
+    if(source[i]!=='<'){
+      const end=source.indexOf('<',i),text=source.slice(i,end<0?source.length:end);
+      if(text.includes(']]>'))fail('Invalid XML text');
+      i+=text.length;
+      if(!fragment&&!stack.length){if(/[^ \t\n]/.test(text))fail('Text outside XML root');}
+      else if(text)append(doc.createTextNode(__stasisXMLEntities(text)));
+      continue;
+    }
+    if(source.startsWith('<!--',i)){
+      const end=source.indexOf('-->',i+4);if(end<0)fail('Unterminated comment');
+      const data=source.slice(i+4,end);if(data.includes('--')||data.endsWith('-'))fail('Malformed comment');
+      append(doc.createComment(data));i=end+3;continue;
+    }
+    if(source.startsWith('<![CDATA[',i)){
+      if(!stack.length&&!fragment)fail('CDATA outside XML root');
+      const end=source.indexOf(']]>',i+9);if(end<0)fail('Unterminated CDATA');
+      append(doc.createCDATASection(source.slice(i+9,end)));i=end+3;continue;
+    }
+    if(source.startsWith('<?',i)){
+      i+=2;const target=name();if(/^xml$/i.test(target))fail('Unexpected XML declaration');
+      const sep=space(),end=source.indexOf('?>',i);
+      if(end<0||(!sep&&end!==i))fail('Malformed processing instruction');
+      append(doc.createProcessingInstruction(target,source.slice(i,end)));i=end+2;continue;
+    }
+    if(source.startsWith('<!',i))fail('DTD and external entity processing is not supported');
+    if(source.startsWith('</',i)){
+      i+=2;const q=name();space();
+      if(source[i++]!=='>')fail('Invalid XML end tag');
+      if(!stack.length||stack.at(-1).q!==q)fail('Mismatched XML end tag');
+      stack.pop();continue;
+    }
+    i++;
+    const q=name(),attributes=[],rawNames=new Set(),namespaces=new Map(ns());
+    let empty=false;
+    for(;;){
+      const sep=space();if(source.startsWith('/>',i)){i+=2;empty=true;break;}
+      if(source[i]==='>'){i++;break;}
+      if(!sep)fail('Expected whitespace before attribute');
+      const a=name();if(rawNames.has(a))fail('Duplicate attribute');rawNames.add(a);
+      space();if(source[i++]!=='=')fail('Expected attribute assignment');space();
+      const quote=source[i++];if(quote!=='"'&&quote!=="'")fail('Expected quoted attribute');
+      const end=source.indexOf(quote,i);if(end<0)fail('Unterminated attribute');
+      const raw=source.slice(i,end);if(raw.includes('<'))fail('Invalid attribute character');
+      const v=__stasisXMLEntities(raw.replace(/[\t\n]/g,' '));i=end+1;
+      if(a==='xmlns'||a.startsWith('xmlns:')){
+        const prefix=a==='xmlns'?'':a.slice(6);
+        if(prefix==='xmlns'||v===__stasisXMLNSDecl||(prefix==='xml')!==(v===__stasisXMLNS)||prefix!==''&&v==='')fail('Invalid namespace declaration');
+        namespaces.set(prefix,v||null);
+      }
+      attributes.push([a,v]);if(attributes.length>4096)throw new RangeError('DOMParser XML attribute limit exceeded');
+    }
+    if(stack.length>=256)throw new RangeError('DOMParser XML depth limit exceeded');
+    if(!fragment&&!stack.length&&++rootCount!==1)fail('Multiple XML roots');
+    const uri=resolve(q,namespaces,false),el=doc.createElementNS(uri,q),expanded=new Set();
+    if(el.localName==='script'||el.localName==='link')el._parserInserted=true;
+    for(const [a,v] of attributes){
+      const uri=a==='xmlns'||a.startsWith('xmlns:')?__stasisXMLNSDecl:resolve(a,namespaces,true);
+      const parts=__stasisQName(uri,a),key=String(uri)+'\0'+parts.local;
+      if(expanded.has(key))fail('Duplicate expanded attribute');expanded.add(key);
+      if(uri)el.setAttributeNS(uri,a,v);else el.setAttribute(a,v);
+    }
+    append(el);if(!empty)stack.push({q,element:el,namespaces});
+  }
+  if(stack.length||!fragment&&rootCount!==1)fail('Missing XML root or closing tag');
+}
+function __stasisXMLFragment(html,element,doc){
+  const ns=__stasisXMLBaseNamespaces();
+  const chain=[];for(let n=element;n&&n.nodeType===1;n=n.parentElement)chain.unshift(n);
+  for(const n of chain){
+    if(n.namespaceURI)ns.set(n.prefix||'',n.namespaceURI);
+    for(const a of n.attributes)if(a.namespaceURI===__stasisXMLNSDecl)ns.set(a.name==='xmlns'?'':a.localName,a.value||null);
+  }
+  const f=doc.createDocumentFragment();__stasisXMLRead(html,doc,f,ns,true);return f.childNodes.slice();
+}
+function __stasisBuildParsedHTML(html){
+  if(html.length>1048576)throw new RangeError('DOMParser HTML input limit exceeded');
+  if(typeof globalThis.__stasisNativeLayout!=='function')throw new DOMException('Native HTML parser unavailable','NotSupportedError');
+  const tree=globalThis.__stasisNativeLayout(html,null,{inertHTML:true});
+  if(!tree||!Array.isArray(tree.children))throw new Error('Native parser failed');
+  const doc=new StasisDocument(true,false);
+  const build=n=>{
+    if(n.kind==='text')return doc.createTextNode(n.text||'');
+    if(n.kind==='comment')return doc.createComment(n.text||'');
+    if(n.kind==='doctype')return new StasisDocumentType(n.name||'html');
+    if(n.kind==='fragment'){const f=doc.createDocumentFragment();for(const c of n.children||[])f.appendChild(build(c));return f;}
+    if(n.kind!=='element')throw new Error('Unexpected native node kind');
+    const el=n.namespace?doc.createElementNS(n.namespace,n.name):doc.createElement(n.name);
+    if(el.localName==='script'||el.localName==='link')el._parserInserted=true;
+    for(const [name,value] of n.attributes||[]){
+      const namespace=el.namespaceURI!==__stasisHTMLNS?(name.startsWith('xlink:')?__stasisXLinkNS:name.startsWith('xml:')?__stasisXMLNS:name==='xmlns'||name.startsWith('xmlns:')?__stasisXMLNSDecl:null):null;
+      if(namespace)el.setAttributeNS(namespace,name,value);else el.setAttribute(name,value);
+    }
+    for(const c of n.children||[])el.appendChild(build(c));
+    if(n.template)for(const c of n.template.children||[])(el.content||el).appendChild(build(c));
+    if(n.shadow)throw new Error('Inert parser unexpectedly attached shadow root');
+    return el;
+  };
+  __stasisSuppressMutations++;
+  try{for(const child of tree.children)doc.appendChild(build(child));}
+  finally{__stasisSuppressMutations--;}
+  doc.compatMode=tree.quirks==='quirks'?'BackCompat':'CSS1Compat';doc.activeElement=null;
+  return doc;
+}
+class StasisDOMParser {
+  parseFromString(source,type){
+    if(arguments.length<2)throw new TypeError('DOMParser requires a source and MIME type');
+    source=String(source);type=String(type);
+    if(type==='text/html')return __stasisBuildParsedHTML(source);
+    if(!['text/xml','application/xml','application/xhtml+xml','image/svg+xml'].includes(type))throw new TypeError('Unsupported DOMParser MIME type');
+    const doc=new StasisXMLDocument(type);
+    __stasisSuppressMutations++;
+    try{
+      __stasisXMLRead(source,doc,doc,__stasisXMLBaseNamespaces());return doc;
+    }catch(error){
+      if(error instanceof RangeError)throw error;
+      const failed=new StasisXMLDocument(type);
+      const message=failed.createElementNS('http://www.mozilla.org/newlayout/xml/parsererror.xml','parsererror');
+      message.textContent=String(error.message||error);failed.appendChild(message);return failed;
+    }finally{__stasisSuppressMutations--;}
+  }
+}
+
 globalThis.document = new StasisDocument();
 globalThis.window = globalThis;
 globalThis.self = globalThis;
@@ -3379,6 +3631,10 @@ globalThis.Document = StasisDocument;
 globalThis.HTMLDocument = StasisDocument;
 globalThis.DocumentType = StasisDocumentType;
 globalThis.DOMImplementation = StasisDOMImplementation;
+globalThis.DOMParser=StasisDOMParser;
+globalThis.XMLDocument=StasisXMLDocument;
+globalThis.CDATASection=StasisCDATASection;
+globalThis.ProcessingInstruction=StasisProcessingInstruction;
 globalThis.EventTarget = StasisEventTarget;
 globalThis.Event = StasisEvent;
 globalThis.UIEvent = StasisUIEvent;
@@ -3640,7 +3896,7 @@ function __stasisPrepareDynamicScript(script) {
   let filename;
   const fail=err=>{
     script._scriptError=String(err?.message||err);
-    console.error('Script failed:',script._scriptError);
+    console.error('Script failed:',script._scriptError,err?.stack||'');
     script.dispatchEvent(new StasisEvent('error'));
   };
   const loaded=()=>script.dispatchEvent(new StasisEvent('load'));

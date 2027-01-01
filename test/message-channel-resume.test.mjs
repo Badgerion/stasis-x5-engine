@@ -115,7 +115,7 @@ test('port tasks alternate with due timers and pooled restore cannot inherit ano
  }finally{e.dispose();pool.dispose()}
 });
 
-test('dedicated workers and opaque sandboxed frames own separate local channels with snapshotable tasks and no port transfer',async()=>{
+test('dedicated workers and opaque sandboxed frames own separate local channels and reject ports omitted from transfer lists',async()=>{
  let e=await guest();
  try{
   const base='https://channel.example/app';
@@ -211,5 +211,165 @@ test('frame installation preserves IndexedDB task pump while main channel and fr
    assert.ok(messages.includes('frame-ready'), 'frame task remains active');
    assert.deepEqual(messages.filter(x=>typeof x==='number'),[0,1,2,3,4,5]);
   }finally{r.dispose()}
+ }finally{e.dispose()}
+});
+
+test('same-realm transfer preserves queued graph identity, neuters old wrapper and rejects invalid entries atomically',async()=>{
+ const e=await guest();
+ try{
+  assert.deepEqual(e.eval(`globalThis.ch=new MessageChannel;globalThis.old=ch.port2;globalThis.log=[];
+    old.onmessage=e=>log.push(['old',e.data]);
+    ch.port1.postMessage('before-transfer');
+    globalThis.value={port:old};value.self=value;value.map=new Map([[old,old]]);
+    globalThis.copy=structuredClone(value,{transfer:[old]});
+    copy.port.onmessage=e=>log.push(['new',e.data,e.target===copy.port]);
+    old.postMessage('detached sender');
+    ch.port1.postMessage('after-transfer');
+    [copy.port!==old,copy.self===copy,copy.map.get(copy.port)===copy.port]`),[true,true,true]);
+  e.tick();e.tick();e.tick();assert.deepEqual(e.eval('log'),[['new','before-transfer',true],['new','after-transfer',true]]);
+  e.eval(`globalThis.b=new ArrayBuffer(8);globalThis.extra=new MessageChannel;extra.port2.close();`);
+  for(const expr of ['structuredClone({},[b,old])','structuredClone({},[b,extra.port2])','structuredClone({},[b,copy.port,copy.port])','structuredClone({},[b,{}])','ch.port1.postMessage({},[b,ch.port1])','ch.port1.postMessage({},[b,copy.port])']){
+    assert.throws(()=>e.eval(expr),/DataCloneError/);assert.equal(e.eval('b.byteLength'),8);
+  }
+  e.eval(`globalThis.transport=new MessageChannel;globalThis.peer=new MessageChannel;globalThis.delivered=null;
+    transport.port2.onmessage=e=>{delivered=e.ports[0];log.push([e.data.x===delivered,e.ports.length,Object.isFrozen(e.ports),delivered instanceof MessagePort]);delivered.onmessage=e=>log.push(e.data)};
+    peer.port2.postMessage('pending at destination');
+    transport.port1.postMessage({x:peer.port1},[peer.port1]);`);
+  e.tick();e.tick();assert.deepEqual(e.eval('log.slice(-2)'),[[true,1,true,true],'pending at destination']);
+ }finally{e.dispose()}
+});
+
+test('real native worker and opaque iframe transfer queued endpoints in both directions and preserve them across a fresh process',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'stasis-transfer-')),path=join(dir,'s.bin');
+ const e=await createEngine({clock:()=>0,pool:false});
+ try{
+  const url='https://ports.example/';
+  e.runScripts([],url);
+  e.registerModules({'https://ports.example/worker.js':`
+    let received,log=[];
+    onmessage=e=>{
+      received=e.ports[0];
+      postMessage(['worker-adopted',e.data===received,received instanceof MessagePort,Object.getPrototypeOf(received)===MessagePort.prototype,typeof document,typeof parent]);
+      received.onmessage=e=>{log.push(e.data);received.postMessage(['worker-reply',...log]);};
+      const back=new MessageChannel;back.port1.onmessage=e=>postMessage(['worker-back',e.data]);
+      postMessage({back:back.port2},[back.port2]);
+    };
+  `},url);
+  const html=`<script>let received,log=[];onmessage=e=>{
+    received=e.ports[0];parent.postMessage(['frame-adopted',e.data===received,received instanceof MessagePort,Object.getPrototypeOf(received)===MessagePort.prototype,typeof secretHost],'*');
+    received.onmessage=e=>{log.push(e.data);received.postMessage(['frame-reply',...log]);};
+    const back=new MessageChannel;back.port1.onmessage=e=>parent.postMessage(['frame-back',e.data],'*');
+    parent.postMessage({back:back.port2},'*',[back.port2]);
+  };</script>`;
+  e.eval(`globalThis.secretHost=42;globalThis.log=[];globalThis.returned={};
+    globalThis.w=new Worker('worker.js');w.onmessage=e=>{if(e.ports.length){returned.worker=e.ports[0];log.push(['worker-returned',e.data.back===returned.worker]);}else log.push(e.data);};
+    globalThis.f=document.createElement('iframe');f.setAttribute('sandbox','allow-scripts');f.srcdoc=${JSON.stringify(html)};document.body.append(f);
+    addEventListener('message',e=>{if(e.ports.length){returned.frame=e.ports[0];log.push(['frame-returned',e.data.back===returned.frame,e.origin]);}else log.push(e.data);});
+    globalThis.wc=new MessageChannel;globalThis.fc=new MessageChannel;
+    wc.port1.onmessage=e=>log.push(e.data);fc.port1.onmessage=e=>log.push(e.data);
+    wc.port1.postMessage('worker-first');fc.port1.postMessage('frame-first');`);
+  e.tick();
+  e.eval(`w.postMessage(wc.port2,[wc.port2]);f.contentWindow.postMessage(fc.port2,'*',[fc.port2]);
+    wc.port1.postMessage('worker-second');fc.port1.postMessage('frame-second');`);
+  // Checkpoint before the receiving realm constructs either wrapper.
+  writeFileSync(path,e.snapshotFull());
+  const moduleURL=new URL('../src/index.js',import.meta.url).href;
+  const script=`
+    import fs from 'node:fs';import assert from 'node:assert/strict';import {restoreEngine} from ${JSON.stringify(moduleURL)};
+    const e=await restoreEngine(fs.readFileSync(${JSON.stringify(path)}),{clock:()=>0,pool:false});
+    for(let i=0;i<18;i++)e.tick();
+    const logs=e.eval('log');
+    assert.ok(logs.some(x=>JSON.stringify(x)===JSON.stringify(['worker-adopted',true,true,true,'undefined','undefined'])),JSON.stringify(logs));
+    assert.ok(logs.some(x=>JSON.stringify(x)===JSON.stringify(['frame-adopted',true,true,true,'undefined'])),JSON.stringify(logs));
+    assert.ok(logs.some(x=>JSON.stringify(x)===JSON.stringify(['worker-reply','worker-first','worker-second'])));
+    assert.ok(logs.some(x=>JSON.stringify(x)===JSON.stringify(['frame-reply','frame-first','frame-second'])));
+    assert.ok(logs.some(x=>JSON.stringify(x)===JSON.stringify(['worker-returned',true])));
+    assert.ok(logs.some(x=>JSON.stringify(x)===JSON.stringify(['frame-returned',true,'null'])));
+    e.eval("returned.worker.postMessage('worker roundtrip');returned.frame.postMessage('frame roundtrip');wc.port2.postMessage('detached-noop');fc.port2.postMessage('detached-noop')");
+    for(let i=0;i<10;i++)e.tick();
+    assert.ok(e.eval("log.some(x=>x[0]==='worker-back'&&x[1]==='worker roundtrip')"));
+    assert.ok(e.eval("log.some(x=>x[0]==='frame-back'&&x[1]==='frame roundtrip')"));
+    e.eval("w.terminate();f.remove();wc.port1.postMessage('closed realm');fc.port1.postMessage('closed realm')");
+    for(let i=0;i<3;i++)e.tick();
+    assert.ok(!e.eval("log.some(x=>Array.isArray(x)&&x.includes('detached-noop'))"));
+    e.dispose();
+  `;
+  const proc=spawnSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8',timeout:60000});
+  assert.equal(proc.status,0,proc.stderr);
+ }finally{e.dispose();rmSync(dir,{force:true,recursive:true})}
+});
+
+test('in-flight ownership cycles and deeply nested queues are rejected before any transfer detaches',async()=>{
+ const e=await guest();
+ try {
+  e.eval(`globalThis.a=new MessageChannel;globalThis.b=new MessageChannel;globalThis.buffer=new ArrayBuffer(4);
+    a.port1.postMessage(null,[b.port1]);`);
+  // b.port1 is inside a.port2's queue. Its peer cannot transfer the whole
+  // containing endpoint into that queue, which would create a native cycle.
+  assert.throws(()=>e.eval('b.port2.postMessage(null,[buffer,a.port2])'),/DataCloneError/);
+  assert.equal(e.eval('buffer.byteLength'),4);
+  e.eval(`globalThis.chain=new MessageChannel;globalThis.peers=[chain.port1];
+    globalThis.head=chain.port2;
+    for(let i=0;i<64;i++){let c=new MessageChannel;c.port1.postMessage(null,[head]);head=c.port2;peers.push(c.port1);}`);
+  // Another layer exceeds the finite native ancestry bound.
+  e.eval('globalThis.tail=new MessageChannel');
+  assert.throws(()=>e.eval('tail.port1.postMessage(null,[buffer,head])'),/QuotaExceededError/);
+  assert.equal(e.eval('buffer.byteLength'),4);
+  e.eval('head.close();a.port2.close();tail.port2.close();for(const p of peers)p.close()');
+  assert.equal(e.eval('new MessageChannel().port1 instanceof MessagePort'),true);
+ }finally{e.dispose()}
+});
+
+test('moving pending reservations into a bounded child realm is atomic and child termination releases ownership',async()=>{
+ const e=await guest();
+ try{
+  const url='https://bounded.example/';
+  e.runScripts([],url);e.registerModules({'https://bounded.example/worker.js':'onmessage=e=>{}'},url);
+  e.eval(`globalThis.w=new Worker('worker.js');globalThis.big=new MessageChannel;globalThis.buffer=new ArrayBuffer(16);
+    for(let i=0;i<3;i++)big.port1.postMessage(new ArrayBuffer(3*1024*1024));`);
+  assert.throws(()=>e.eval('w.postMessage(null,[buffer,big.port2])'),/QuotaExceededError/);
+  assert.equal(e.eval('buffer.byteLength'),16);
+  // Source ownership and its pending data remain valid.
+  e.eval('globalThis.got=0;big.port2.onmessage=e=>got++;');e.tick();e.tick();e.tick();e.tick();e.tick();e.tick();
+  assert.equal(e.eval('got'),3);
+  e.eval(`w.postMessage(null,[buffer,big.port2]);big.port1.postMessage('before death');w.terminate();big.port1.postMessage('after death');`);
+  assert.equal(e.eval('buffer.byteLength'),0);
+  // IDs and ordinary records cannot fabricate a native endpoint handle.
+  for(const expr of ['__stasisNativePortPost(1,[[],[]],[],[])','__stasisNativePortClose({id:1})']){
+    assert.throws(()=>e.eval(expr),/invalid port/);
+  }
+ }finally{e.dispose()}
+});
+
+test('getters cannot forge or reenter native ownership operations during a transfer transaction',async()=>{
+ const e=await guest();
+ try {
+  e.eval(`globalThis.c=new MessageChannel;globalThis.aux=new MessageChannel;globalThis.buf=new ArrayBuffer(5);`);
+  // Application serialization invokes accessors before native transfer.
+  // The closed port must be rejected without detaching the unrelated buffer.
+  assert.throws(()=>e.eval('c.port1.postMessage({get x(){aux.port1.close();return 1}},[buf,aux.port1])'),/DataCloneError/);
+  assert.equal(e.eval('buf.byteLength'),5);
+  // Even callers of the low-level guest-native bridge cannot close a
+  // recipient or recursively transfer a port while native list accessors run.
+  assert.deepEqual(e.eval(`globalThis.raw=__stasisNativePortPair();globalThis.rawOther=__stasisNativePortPair();
+    let prevented=false;let list=[];Object.defineProperty(list,0,{get(){try{__stasisNativePortClose(raw[1])}catch(e){prevented=true}return rawOther[0]}});
+    __stasisNativePortPost(raw[0],[[0,'data'],[]],[],list);
+    let packet=__stasisNativePortTake(raw[1]);
+    let invalid=false;try{__stasisNativePortPost(rawOther[0],[[0,null],[]],[],[rawOther[0]])}catch(e){invalid=true}
+    [prevented,packet.graph[0][1],packet.ports.length,invalid,__stasisNativePortPeek(rawOther[0])]`),[true,'data',1,true,-1]);
+ }finally{e.dispose()}
+});
+
+test('abandoned started local pairs reclaim native capabilities while pending tasks retain their receiver',async()=>{
+ const e=await guest();
+ try{
+  e.eval(`globalThis.done=0;
+    ({run(){const ch=new MessageChannel;ch.port2.onmessage=()=>done++;ch.port1.postMessage(1);}}).run();`);
+  // Produce enough ordinary allocations to encourage QuickJS cycle GC.
+  for(let i=0;i<8;i++){
+    assert.equal(e.eval(`(()=>{for(let i=0;i<600;i++){const c=new MessageChannel;c.port1.start();c.port2.start();let garbage=[];for(let j=0;j<32;j++)garbage.push({j});}return true})()`),true);
+    e.tick();
+  }
+  assert.equal(e.eval('done'),1);
  }finally{e.dispose()}
 });

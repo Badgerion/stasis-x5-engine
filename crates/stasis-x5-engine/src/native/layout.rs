@@ -3436,10 +3436,13 @@ pub(crate) fn resolve_css_length(raw: &str, basis: Option<f64>, fs: f64, root_fs
         "em" => num * fs,
         "rem" => num * root_fs,
         "%" => num / 100.0 * basis?,
-        "vw" => num / 100.0 * viewport.width,
-        "vh" => num / 100.0 * viewport.height,
-        "vmin" => num / 100.0 * viewport.width.min(viewport.height),
-        "vmax" => num / 100.0 * viewport.width.max(viewport.height),
+        // The embedder supplies the actual virtual viewport and Stasis has
+        // no retractable browser chrome; small, large and dynamic viewport
+        // sizes therefore equal the currently configured viewport.
+        "vw" | "svw" | "lvw" | "dvw" => num / 100.0 * viewport.width,
+        "vh" | "svh" | "lvh" | "dvh" => num / 100.0 * viewport.height,
+        "vmin" | "svmin" | "lvmin" | "dvmin" => num / 100.0 * viewport.width.min(viewport.height),
+        "vmax" | "svmax" | "lvmax" | "dvmax" => num / 100.0 * viewport.width.max(viewport.height),
         "pt" => num * 96.0 / 72.0,
         "pc" => num * 16.0,
         "in" => num * 96.0,
