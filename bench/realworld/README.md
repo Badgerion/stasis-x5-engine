@@ -117,3 +117,18 @@ probe and preview phases. This invokes the exact same native Rust layout
 code in an explicitly selected synchronous host provider. It does not
 replace the default packaged layout.wasm or skip any DOM/layout calculation;
 timings using the helper are not Node default-provider timings.
+
+## Expanded application matrix
+
+```sh
+sh bench/realworld/run-expanded.sh
+STASIS_REALWORLD_REUSE_CACHE=1 sh bench/realworld/run-expanded.sh codemirror lit jquery
+```
+
+The expanded runner checks additional public applications and keeps going
+after failures. CodeMirror verifies the actual document, history and exact
+editor instance; the historical 2048 game verifies real keyboard-driven
+grid and tile state. SQL probes require actual local database queries and
+results, not just a mounted editor. Other entries report diagnostic
+readiness until their feature is proven. See the [observed baseline and
+prioritized incompatibilities](../../docs/expanded-application-verification.md).

@@ -1,3 +1,4 @@
+import {expanded,outcome as expandedOutcome} from './expanded-actions.mjs';
 import {readFileSync} from 'node:fs';
 const sites = process.argv.slice(2);
 let incomplete = false;
@@ -19,7 +20,7 @@ for (const name of sites) {
  }
  const f=read('freeze'),r=read('restore');
  const outcome={name,bytes:f?.snapshotBytes,freezeMs:f?.freezeMs,restoreMs:r?.restoreMs,freezeAction:f?.action,restoreAction:r?.action,freezeState:f?.appState,restoredState:r?.preActionState,afterRestore:r?.appState,errors:[...(f?.steps??[]),...(r?.steps??[])].filter(x=>x.error).map(x=>x.error),scriptErrors:f?.before?.scripts?.filter(x=>x.status==='error').map(x=>({src:x.src,error:x.error})),rejections:f?.rejections?.rejections?.map(x=>x.reason),fatal:f?.fatal||r?.fatal};
- let pass=false;
+ let pass=expanded.has(name)&&expandedOutcome(name,f,r);
  const differentProcess=!!(f&&r&&f.pid!==r.pid&&r.identity===true&&!outcome.fatal);
  if (differentProcess && name==='w3')pass=f.appState?.selected===1&&r.preActionState?.selected===1&&r.appState?.selected===2;
  if (differentProcess && (['todo','todo-vue','todo-svelte','vue'].includes(name))){
