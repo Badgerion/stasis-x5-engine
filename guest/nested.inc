@@ -10,8 +10,12 @@ typedef struct {uint8_t *ptr;size_t len;} SnMem;
 extern void *sn_compile(const uint8_t*,size_t);
 extern const char *sn_meta(void*);
 extern void sn_module_free(void*);
-extern void *sn_instantiate(void*,uintptr_t,uint64_t*);
+extern void *sn_instantiate(void*,uintptr_t,uint64_t*,size_t);
 extern void sn_instance_free(void*);
+extern int sn_func_ref(void*,size_t,void*);
+extern int sn_table_len(void*,size_t,void*);
+extern int sn_table_get(void*,size_t,void*,uint32_t);
+extern int sn_table_write(void*,size_t,void*,uint32_t,int32_t,int32_t);
 extern int sn_signature(void*,size_t,void*,SnSig*);
 extern int sn_call(void*,size_t,void*,const SnValue*,size_t,SnValue*,size_t,uint64_t*);
 extern int sn_memory(void*,void*,SnMem*);
@@ -21,6 +25,21 @@ extern const char *sn_error(void);
 static JSClassID nested_module_class,nested_live_class;
 static unsigned nested_modules,nested_instances,nested_compile_turn;
 static uint64_t nested_fuel;
+#define NESTED_DEFAULT_MEMORY (16u*1024u*1024u)
+#define NESTED_TOTAL_MEMORY (64u*1024u*1024u)
+/* Only the owning host can select this policy (not a JS-visible function).
+ * Selection is immutable after instantiation, and stored in the image.
+ * Reserve the full per-instance ceiling, including for unexported memory:
+ * concurrency drops rather than relaxing the original aggregate ceiling. */
+static size_t nested_memory_limit=NESTED_DEFAULT_MEMORY;
+__attribute__((export_name("stasis_set_nested_wasm_memory_limit")))
+int stasis_set_nested_wasm_memory_limit(uint32_t bytes){
+    if(nested_instances||bytes<NESTED_DEFAULT_MEMORY||bytes>NESTED_TOTAL_MEMORY||bytes%65536u)return -1;
+    nested_memory_limit=bytes;return 0;
+}
+__attribute__((export_name("stasis_nested_wasm_memory_limit")))
+uint32_t stasis_nested_wasm_memory_limit(void){return nested_memory_limit;}
+
 typedef struct {
     void *live,*caller;
     JSContext *context;
@@ -127,7 +146,7 @@ static JSValue nested_metadata(JSContext *c,JSValueConst self,int argc,JSValueCo
 static JSValue nested_instantiate(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
     (void)self;if(argc!=2)return JS_ThrowTypeError(c,"Wasm module and imports required");
     if(nested_active)return JS_ThrowTypeError(c,"Nested Wasm instantiation during a call is unsupported");
-    if(nested_instances>=4)return JS_ThrowRangeError(c,"Nested Wasm instance quota");
+    if(nested_instances>=4||nested_instances>=NESTED_TOTAL_MEMORY/nested_memory_limit)return JS_ThrowRangeError(c,"Nested Wasm instance memory reservation quota");
     void *m=JS_GetOpaque2(c,argv[0],nested_module_class);if(!m)return JS_EXCEPTION;
     if(!JS_IsArray(c,argv[1]))return JS_ThrowTypeError(c,"Wasm import array required");
     // Snapshot the import function list; arbitrary mutation of the input
@@ -140,7 +159,7 @@ static JSValue nested_instantiate(JSContext *c,JSValueConst self,int argc,JSValu
     n->context=c;n->imports=imports;n->buffer=n->error=JS_UNDEFINED;
     JSValue object=JS_NewObjectClass(c,nested_live_class);if(JS_IsException(object)){JS_FreeValue(c,imports);free(n);return object;}
     JS_SetOpaque(object,n);nested_instances++;nested_active=n;
-    n->live=sn_instantiate(m,(uintptr_t)n,&nested_fuel);nested_active=NULL;
+    n->live=sn_instantiate(m,(uintptr_t)n,&nested_fuel,nested_memory_limit);nested_active=NULL;
     if(!n->live){JSValue err=nested_failure(c,n,"LinkError");JS_FreeValue(c,object);return err;}
     if(nested_sync_out(c,n)<0){JS_FreeValue(c,object);return JS_EXCEPTION;}
     return object;
@@ -196,10 +215,36 @@ static JSValue nested_global(JSContext *c,JSValueConst self,int argc,JSValueCons
     if(nested_to_value(c,argv[2],v.tag,&v)<0)return JS_EXCEPTION;
     if(sn_global(n->live,index,n->caller,1,&v)<0)return nested_failure(c,n,"RuntimeError");return JS_UNDEFINED;
 }
+static Nested *nested_checked(JSContext *c,JSValueConst val){
+    Nested *n=JS_GetOpaque2(c,val,nested_live_class);if(!n)return NULL;
+    if(n->context!=c||!n->live||(nested_active&&nested_active!=n)){JS_ThrowTypeError(c,"Cross-instance Wasm reference");return NULL;}
+    return n;
+}
+static JSValue nested_func_ref(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
+    (void)self;if(argc!=2)return JS_ThrowTypeError(c,"Wasm function arguments required");
+    Nested *n=nested_checked(c,argv[0]);if(!n)return JS_EXCEPTION;
+    uint32_t index;if(JS_ToUint32(c,&index,argv[1])<0)return JS_EXCEPTION;
+    int r=sn_func_ref(n->live,index,n->caller);
+    return r<0?nested_failure(c,n,"RuntimeError"):JS_NewInt32(c,r);
+}
+static JSValue nested_table(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
+    (void)self;if(argc<2||argc>5)return JS_ThrowTypeError(c,"Wasm table arguments required");
+    Nested *n=nested_checked(c,argv[0]);if(!n)return JS_EXCEPTION;
+    uint32_t index;if(JS_ToUint32(c,&index,argv[1])<0)return JS_EXCEPTION;
+    int r;
+    if(argc==2){r=sn_table_len(n->live,index,n->caller);return r<0?nested_failure(c,n,"RuntimeError"):JS_NewInt32(c,r);}
+    uint32_t slot;if(JS_ToUint32(c,&slot,argv[2])<0)return JS_EXCEPTION;
+    if(argc==3){r=sn_table_get(n->live,index,n->caller,slot);if(r<0)return JS_ThrowRangeError(c,"%s",sn_error());return r==0?JS_NULL:JS_NewInt32(c,r-1);}
+    int32_t token,grow=0;if(JS_ToInt32(c,&token,argv[3])<0)return JS_EXCEPTION;
+    if(argc==5&&JS_ToInt32(c,&grow,argv[4])<0)return JS_EXCEPTION;
+    r=sn_table_write(n->live,index,n->caller,slot,token,grow);
+    return r<0?JS_ThrowRangeError(c,"%s",sn_error()):JS_NewInt32(c,r);
+}
 static void install_nested_api(JSContext *c,JSValue global){
 #define NESTED_DEF(name,fn,n) JS_DefinePropertyValueStr(c,global,name,JS_NewCFunction(c,fn,name,n),0)
     NESTED_DEF("__stasisWasmCompile",nested_compile,1);NESTED_DEF("__stasisWasmMetadata",nested_metadata,1);
     NESTED_DEF("__stasisWasmInstantiate",nested_instantiate,2);NESTED_DEF("__stasisWasmCall",nested_call,3);
+    NESTED_DEF("__stasisWasmFuncRef",nested_func_ref,2);NESTED_DEF("__stasisWasmTable",nested_table,2);
     NESTED_DEF("__stasisWasmBuffer",nested_buffer,1);NESTED_DEF("__stasisWasmGrow",nested_grow,2);NESTED_DEF("__stasisWasmGlobal",nested_global,3);
 #undef NESTED_DEF
 }

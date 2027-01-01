@@ -54,3 +54,72 @@ test('streaming instantiate accepts actual Wasm response bytes in guest and no a
   assert.equal(e.eval('denied'),'LinkError');
  }finally{e.dispose()}
 });
+
+test('trusted larger nested Wasm memory policy is bounded, reserved, and restored only with matching authorization',async()=>{
+ const limit=32*1024*1024;
+ const pages=338; // Real SQL.js initial memory size in Wasm pages.
+ // Wasm memory export with initial 338 pages, max 1024 encoded using ULEB128.
+ const raw=Uint8Array.from([0,97,115,109,1,0,0,0,5,6,1,1,0xd2,2,0x80,8,7,10,1,6,109,101,109,111,114,121,2,0]);
+ assert.equal(new WebAssembly.Instance(new WebAssembly.Module(raw)).exports.memory.buffer.byteLength,pages*65536);
+ const init='globalThis.largeModule=new WebAssembly.Module(Uint8Array.from('+JSON.stringify([...raw])+'));globalThis.large=new WebAssembly.Instance(largeModule);';
+ const def=await createEngine({pool:false});
+ try{assert.throws(()=>def.eval(init),/LinkError:.*resource limiter/i);assert.equal(def.eval('typeof stasis_set_nested_wasm_memory_limit'),'undefined')}
+ finally{def.dispose()}
+ await assert.rejects(createEngine({pool:false,nestedWasmMemoryBytes:65*1024*1024}),/page-aligned/);
+ await assert.rejects(createEngine({pool:false,nestedWasmMemoryBytes:limit+1}),/page-aligned/);
+ const e=await createEngine({pool:false,nestedWasmMemoryBytes:limit});
+ try{
+  assert.equal(e.eval(init+'large.exports.memory.buffer.byteLength'),pages*65536);
+  e.eval('new Uint8Array(large.exports.memory.buffer)[123456]=77;globalThis.second=new WebAssembly.Instance(largeModule)');
+  assert.throws(()=>e.eval('globalThis.third=new WebAssembly.Instance(largeModule)'),/instance memory reservation quota/);
+  assert.throws(()=>e.eval('large.exports.memory.grow(200)'),/RangeError/);
+  const snap=e.snapshotFull();
+  await assert.rejects(restoreEngine(snap,{pool:false}),x=>x.code==='nested-wasm-memory-policy-mismatch');
+  const r=await restoreEngine(snap,{pool:false,nestedWasmMemoryBytes:limit});
+  try{
+   assert.equal(r.eval('new Uint8Array(large.exports.memory.buffer)[123456]'),77);
+   assert.throws(()=>r.eval('new WebAssembly.Instance(largeModule)'),/instance memory reservation quota/);
+  }finally{r.dispose()}
+ }finally{e.dispose()}
+});
+
+test('exported funcref table identity, bounded mutation, and captured references survive fresh-process restoration',async()=>{
+ const bytes=fs.readFileSync(new URL('./fixtures/nested-wasm-table.wasm',import.meta.url));
+ const init='globalThis.tm=new WebAssembly.Module(Uint8Array.from('+JSON.stringify([...bytes])+'));globalThis.ti=new WebAssembly.Instance(tm);globalThis.refs=ti.exports.refs;globalThis.oldRef=refs.get(0);';
+ const e=await createEngine({pool:false}),dir=fs.mkdtempSync(path.join(os.tmpdir(),'stasis-table-'));
+ try{
+  assert.deepEqual(e.eval(init+'[refs instanceof WebAssembly.Table,refs.length,oldRef===ti.exports.plus,refs.get(0)===oldRef,refs.get(1),oldRef(8)]'),[true,2,true,true,null,9]);
+  assert.deepEqual(e.eval('refs.set(0,ti.exports.minus);[refs.get(0)===ti.exports.minus,refs.get(0)(8),oldRef(8),refs.grow(1,oldRef),refs.get(2)===oldRef]'),[true,7,9,2,true]);
+  assert.throws(()=>e.eval('refs.set(1,()=>5)'),/same-instance/);
+  e.eval('globalThis.other=new WebAssembly.Instance(tm)');
+  assert.throws(()=>e.eval('refs.set(1,other.exports.plus)'),/same-instance/);
+  assert.throws(()=>e.eval('refs.get(3)'),/RangeError/);
+  assert.throws(()=>e.eval('refs.grow(2)'),/RangeError/);
+  const snap=path.join(dir,'s.bin');fs.writeFileSync(snap,e.snapshotFull());
+  const script=`
+   import fs from 'node:fs';import assert from 'node:assert/strict';import {restoreEngine} from ${JSON.stringify(new URL('../src/index.js',import.meta.url).href)};
+   const e=await restoreEngine(fs.readFileSync(${JSON.stringify(snap)}),{pool:false});
+   assert.deepEqual(e.eval('[refs.length,refs.get(0)===ti.exports.minus,oldRef(9),refs.get(2)===oldRef]'),[3,true,10,true]);
+   assert.deepEqual(e.eval('refs.set(0,null);refs.grow(1,ti.exports.minus);[refs.get(0),refs.get(3)(9),oldRef(9)]'),[null,8,10]);
+   e.dispose();
+  `;
+  const p=spawnSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8',timeout:60000});assert.equal(p.status,0,p.stderr);
+ }finally{e.dispose();fs.rmSync(dir,{recursive:true,force:true})}
+});
+
+test('pooled restore does not inherit another tenant nested-memory policy',async()=>{
+ const {createPool}=await import('../src/index.js');
+ const pool=createPool({size:1});
+ const limit=32*1024*1024;
+ const hi=await createEngine({pool:false,nestedWasmMemoryBytes:limit});
+ const approved=hi.snapshotFull();hi.dispose();
+ const lo=await createEngine({pool:false});
+ const ordinary=lo.snapshotFull();lo.dispose();
+ try{
+  const a=await restoreEngine(approved,{pool,nestedWasmMemoryBytes:limit});a.dispose();
+  await assert.rejects(restoreEngine(approved,{pool}),x=>x.code==='nested-wasm-memory-policy-mismatch');
+  const b=await restoreEngine(ordinary,{pool});
+  assert.equal(b.eval('2+2'),4);b.dispose();
+  await assert.rejects(restoreEngine(ordinary,{pool,nestedWasmMemoryBytes:limit}),x=>x.code==='nested-wasm-memory-policy-mismatch');
+ }finally{pool.dispose()}
+});

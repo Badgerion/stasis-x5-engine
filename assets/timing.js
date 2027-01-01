@@ -17,7 +17,27 @@
   function cloneDetail(v) {
     return v === undefined ? null : typeof structuredClone === 'function' ? structuredClone(v) : v;
   }
+  // Legacy Navigation Timing names remain accepted by User Timing. The
+  // embedder owns actual fetch/transport timing; do not invent timestamps
+  // for phases the transferred document did not observe.
+  const legacyNames = new Set(['navigationStart','unloadEventStart','unloadEventEnd',
+    'redirectStart','redirectEnd','fetchStart','domainLookupStart','domainLookupEnd',
+    'connectStart','connectEnd','secureConnectionStart','requestStart','responseStart',
+    'responseEnd','domLoading','domInteractive','domContentLoadedEventStart',
+    'domContentLoadedEventEnd','domComplete','loadEventStart','loadEventEnd']);
   const key = {};
+  class PerformanceTiming {
+    constructor(secret){if(secret!==key)throw new TypeError('Illegal constructor');}
+    toJSON(){return Object.fromEntries(Array.from(legacyNames,name=>[name,this[name]]));}
+  }
+  for(const name of legacyNames)Object.defineProperty(PerformanceTiming.prototype,name,{
+    configurable:true,enumerable:true,
+    get(){if(!(this instanceof PerformanceTiming))throw new TypeError('Illegal invocation');
+      if(name==='navigationStart'){if(origin===null)reset();return Math.floor(origin);}
+      return 0;
+    }
+  });
+  const legacyTiming=new PerformanceTiming(key);
   const brand = new WeakSet();
   class PerformanceEntry {
     constructor(secret,name,type,start,duration,detail=null) {
@@ -34,6 +54,7 @@
     constructor(name,options={}) {
       const time=options.startTime===undefined?now():Number(options.startTime);
       if(!Number.isFinite(time)||time<0)throw new TypeError('invalid mark startTime');
+      if(legacyNames.has(String(name)))throw namedError('Reserved legacy timing name','SyntaxError');
       super(key,String(name),'mark',time,0,cloneDetail(options.detail));
     }
   }
@@ -47,11 +68,16 @@
       return v;
     }
     const mark=entries.findLast(e=>e.entryType==='mark'&&e.name===String(v));
-    if(!mark)throw namedError('The mark does not exist','SyntaxError');
+    if(!mark){
+      if(String(v)==='navigationStart')return 0;
+      if(legacyNames.has(String(v)))throw namedError('The timing phase has not been observed','InvalidAccessError');
+      throw namedError('The mark does not exist','SyntaxError');
+    }
     return mark.startTime;
   }
   class Performance extends EventTarget {
     constructor(secret) {if(secret!==key)throw new TypeError('Illegal constructor');super();brand.add(this);}
+    get timing(){if(!brand.has(this))throw new TypeError('Illegal invocation');return legacyTiming;}
     get timeOrigin(){if(!brand.has(this))throw new TypeError('Illegal invocation');if(origin===null)reset();return origin;}
     now(){if(!brand.has(this))throw new TypeError('Illegal invocation');return now();}
     mark(name,options){return add(new PerformanceMark(name,options));}
@@ -81,6 +107,7 @@
   }
   Object.defineProperty(globalThis,'Performance',{value:Performance,writable:true,configurable:true});
   Object.defineProperty(globalThis,'PerformanceEntry',{value:PerformanceEntry,writable:true,configurable:true});
+  Object.defineProperty(globalThis,'PerformanceTiming',{value:PerformanceTiming,writable:true,configurable:true});
   Object.defineProperty(globalThis,'PerformanceMark',{value:PerformanceMark,writable:true,configurable:true});
   Object.defineProperty(globalThis,'PerformanceMeasure',{value:PerformanceMeasure,writable:true,configurable:true});
   Object.defineProperty(globalThis,'performance',{value:new Performance(key),configurable:true,enumerable:true});

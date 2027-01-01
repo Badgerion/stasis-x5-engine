@@ -172,19 +172,32 @@
     class ErrorEvent extends Event {
       constructor(type,opts={}){super(type,opts);this.message=String(opts.message||'');this.filename=String(opts.filename||'');this.lineno=0;this.colno=0;this.error=opts.error??null;}
     }
+    const eventTargets=new WeakMap();
+    function eventState(receiver){const state=eventTargets.get(receiver);if(!state)throw new TypeError('Illegal invocation');return state;}
     class EventTarget {
-      constructor(){this._listeners=new Map();this._handlers=new Map();}
-      addEventListener(type,fn,opts={}){if(typeof fn!=='function'&&typeof fn?.handleEvent!=='function')return;const k=String(type),list=this._listeners.get(k)||[];const capture=typeof opts==='boolean'?opts:!!opts.capture;if(!list.some(e=>e.fn===fn&&e.capture===capture))list.push({fn,capture,once:!!opts?.once});this._listeners.set(k,list);}
-      removeEventListener(type,fn,opts={}){const list=this._listeners.get(String(type));const capture=typeof opts==='boolean'?opts:!!opts.capture;if(list){const i=list.findIndex(x=>x.fn===fn&&x.capture===capture);if(i>=0)list.splice(i,1);}}
+      constructor(){eventTargets.set(this,{listeners:new Map(),handlers:new Map()});}
+      addEventListener(type,fn,opts={}){const {listeners}=eventState(this);if(typeof fn!=='function'&&typeof fn?.handleEvent!=='function')return;const k=String(type),list=listeners.get(k)||[];const capture=typeof opts==='boolean'?opts:!!opts.capture;if(!list.some(e=>e.fn===fn&&e.capture===capture))list.push({fn,capture,once:!!opts?.once});listeners.set(k,list);}
+      removeEventListener(type,fn,opts={}){const list=eventState(this).listeners.get(String(type));const capture=typeof opts==='boolean'?opts:!!opts.capture;if(list){const i=list.findIndex(x=>x.fn===fn&&x.capture===capture);if(i>=0)list.splice(i,1);}}
       dispatchEvent(event){return this._dispatch(event,this);}
-      _dispatch(event,receiver){event.target=receiver;event.currentTarget=receiver;for(const x of (this._listeners.get(event.type)||[]).slice()){if(event._stopped)break;if(x.once)this.removeEventListener(event.type,x.fn,x.capture);if(typeof x.fn==='function')x.fn.call(receiver,event);else x.fn.handleEvent(event);}if(!event._stopped){const handler=this._handlers.get(event.type);if(handler&&handler.call(receiver,event)===false)event.preventDefault();}event.currentTarget=null;return !event.defaultPrevented;}
+      _dispatch(event,receiver){const {listeners,handlers}=eventState(this);event.target=receiver;event.currentTarget=receiver;for(const x of (listeners.get(event.type)||[]).slice()){if(event._stopped)break;if(x.once)this.removeEventListener(event.type,x.fn,x.capture);if(typeof x.fn==='function')x.fn.call(receiver,event);else x.fn.handleEvent(event);}if(!event._stopped){const handler=handlers.get(event.type);if(handler&&handler.call(receiver,event)===false)event.preventDefault();}event.currentTarget=null;return !event.defaultPrevented;}
     }
+    // The dedicated Worker global is a genuine realm-local EventTarget with
+    // the appropriate global-scope prototypes. Constructors are illegal;
+    // only the engine-created global object has the global-scope identity.
+    class WorkerGlobalScope extends EventTarget {constructor(){throw new TypeError('Illegal constructor');}}
+    class DedicatedWorkerGlobalScope extends WorkerGlobalScope {constructor(){throw new TypeError('Illegal constructor');}}
+    Object.defineProperty(WorkerGlobalScope.prototype,Symbol.toStringTag,{value:'WorkerGlobalScope',configurable:true});
+    Object.defineProperty(DedicatedWorkerGlobalScope.prototype,Symbol.toStringTag,{value:'DedicatedWorkerGlobalScope',configurable:true});
     globalThis.Event=Event;globalThis.MessageEvent=MessageEvent;globalThis.ErrorEvent=ErrorEvent;globalThis.EventTarget=EventTarget;
-    const target=new EventTarget();
+    globalThis.WorkerGlobalScope=WorkerGlobalScope;globalThis.DedicatedWorkerGlobalScope=DedicatedWorkerGlobalScope;
+    Object.setPrototypeOf(globalThis,DedicatedWorkerGlobalScope.prototype);
+    Object.defineProperty(globalThis,Symbol.toStringTag,{value:'DedicatedWorkerGlobalScope',configurable:true});
+    const target=new EventTarget(),targetState=eventState(target);
+    eventTargets.set(globalThis,targetState);
     globalThis.addEventListener=(...args)=>target.addEventListener(...args);
     globalThis.removeEventListener=(...args)=>target.removeEventListener(...args);
     globalThis.dispatchEvent=e=>target._dispatch(e,globalThis);
-    for(const type of ['message','messageerror','error','unhandledrejection'])Object.defineProperty(globalThis,'on'+type,{configurable:true,enumerable:true,get(){return target._handlers.get(type)||null;},set(fn){target._handlers.set(type,typeof fn==='function'?fn:null);}});
+    for(const type of ['message','messageerror','error','unhandledrejection'])Object.defineProperty(globalThis,'on'+type,{configurable:true,enumerable:true,get(){return targetState.handlers.get(type)||null;},set(fn){targetState.handlers.set(type,typeof fn==='function'?fn:null);}});
     globalThis.self=globalThis;
     globalThis.name='';
     const url=new URLCtor(entry);

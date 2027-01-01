@@ -317,7 +317,8 @@ function dispatchEventImpl(targetNode, event) {
       if (phase === 1 && !entry.capture) continue;
       if (phase === 3 && entry.capture) continue;
       if (entry.once) removeListenerImpl(current, event.type, entry.fn, entry.capture);
-      if (entry.fn.call(current, event)===false && entry.handler) event.preventDefault();
+      const result=typeof entry.fn==='function'?entry.fn.call(current,event):entry.fn.handleEvent?.call(entry.fn,event);
+      if(result===false&&entry.handler)event.preventDefault();
     }
   };
   // Capture: outermost down to but excluding target.
@@ -332,7 +333,7 @@ function dispatchEventImpl(targetNode, event) {
   return !event.defaultPrevented;
 }
 function addListenerImpl(node, type, fn, options) {
-  if (typeof fn !== 'function') return;
+  if (typeof fn !== 'function' && (fn===null || typeof fn!=='object')) return;
   const opts = normalizeListenerOptions(options);
   node._listeners = node._listeners || {};
   const list = node._listeners[type] = node._listeners[type] || [];
@@ -489,6 +490,12 @@ function isConnectedNode(node) {
 }
 function fireConnected(node) {
   if (node.ownerDocument !== globalThis.document) return;
+  // Custom-element candidates built in inert documents can only upgrade
+  // after adoption into the active document.
+  if(node.nodeType===1&&!node._isCustom&&!node._customElementFailed&&node.ownerDocument===globalThis.document){
+    const ctor=__stasisCustomElements[node.localName];
+    if(ctor){__stasisUpgradeElement(node,ctor);return;}
+  }
   if (node.tagName==='SCRIPT') __stasisPrepareDynamicScript(node);
   if (node.tagName==='LINK') __stasisPrepareStylesheet(node);
   if (node.nodeType === 1 && node._isCustom && !node._connectedFired) {
@@ -516,6 +523,7 @@ function setOwnerDocumentDeep(node, doc) {
     if ('_columnRules' in node) node._columnRules=null;
     if ('_textFragments' in node) node._textFragments=null;
   }
+  if(node._attributeNodes)for(const attr of node._attributeNodes.values())attr.ownerDocument=doc;
   for (const child of node.childNodes) setOwnerDocumentDeep(child, doc);
   if (node.content) setOwnerDocumentDeep(node.content, doc);
   if (node._shadowRoot) setOwnerDocumentDeep(node._shadowRoot, doc);
@@ -582,7 +590,7 @@ class StasisNode extends StasisEventTarget {
   appendChild(child) { return this.insertBefore(child, null); }
   insertBefore(child, ref) {
     if(!(child instanceof StasisNode))throw new TypeError('insertBefore requires a Node');
-    if(child.nodeType===9||child.nodeType===10&&this.nodeType!==9)throw new DOMException('Invalid hierarchy','HierarchyRequestError');
+    if(child.nodeType===2||child.nodeType===9||child.nodeType===10&&this.nodeType!==9)throw new DOMException('Invalid hierarchy','HierarchyRequestError');
     if (child === this || child.contains(this)) throw new Error('HierarchyRequestError: cannot insert a node into itself or a descendant');
     if (child.nodeType === 11 && !child.host) {
       // DocumentFragment insertion moves its children.
@@ -709,12 +717,55 @@ class StasisNode extends StasisEventTarget {
     queueMutation({ type: 'childList', target: this, addedNodes: nodes, removedNodes: removed, previousSibling: null, nextSibling: null, attributeName: null, oldValue: null });
   }
 }
-StasisNode.ELEMENT_NODE = 1; StasisNode.TEXT_NODE = 3; StasisNode.COMMENT_NODE = 8;
+StasisNode.ELEMENT_NODE = 1; StasisNode.ATTRIBUTE_NODE = 2; StasisNode.TEXT_NODE = 3; StasisNode.COMMENT_NODE = 8;
 StasisNode.DOCUMENT_NODE = 9; StasisNode.DOCUMENT_TYPE_NODE = 10; StasisNode.DOCUMENT_FRAGMENT_NODE = 11;
 class StasisDocumentType extends StasisNode {
   constructor(name='html',publicId='',systemId='') { super(10);this.name=this.nodeName=String(name);this.publicId=String(publicId);this.systemId=String(systemId); }
   get textContent() { return null; }
   set textContent(value) {}
+}
+// Retain attribute-node identity and a live NamedNodeMap. Framework
+// hydration may consume a captured list while removing its first member.
+const __stasisAttrKey={};
+class StasisAttr extends StasisNode {
+  constructor(secret,name,value='',doc=null){
+    if(secret!==__stasisAttrKey)throw new TypeError('Illegal constructor');
+    super(2);this.name=this.nodeName=this.localName=String(name);
+    this.namespaceURI=null;this.prefix=null;this.ownerDocument=doc;this._ownerElement=null;this._value=String(value);
+  }
+  get ownerElement(){return this._ownerElement;}
+  get specified(){return true;}
+  get value(){return this._ownerElement?this._ownerElement.getAttribute(this.name)??'':this._value;}
+  set value(v){if(this._ownerElement)this._ownerElement.setAttribute(this.name,v);else this._value=String(v);}
+  get nodeValue(){return this.value;} set nodeValue(v){this.value=v??'';}
+  get textContent(){return this.value;} set textContent(v){this.value=v??'';}
+}
+function __stasisForgetAttr(el,name,old){
+  const attr=el._attributeNodes?.get(name);
+  if(attr){attr._ownerElement=null;attr._value=String(old??'');el._attributeNodes.delete(name);}
+}
+class StasisNamedNodeMap {
+  constructor(secret,element){
+    if(secret!==__stasisAttrKey)throw new TypeError('Illegal constructor');
+    Object.defineProperty(this,'_element',{value:element});
+  }
+  get length(){return this._element.getAttributeNames().length;}
+  item(index){const name=this._element.getAttributeNames()[Number(index)];return name===undefined?null:this.getNamedItem(name);}
+  getNamedItem(name){return this._element.getAttributeNode(name);}
+  setNamedItem(attr){return this._element.setAttributeNode(attr);}
+  removeNamedItem(name){const a=this.getNamedItem(name);if(!a)throw new DOMException('Attribute missing','NotFoundError');return this._element.removeAttributeNode(a);}
+  *[Symbol.iterator](){for(let i=0;i<this.length;i++)yield this.item(i);}
+}
+function __stasisNamedNodeMap(el) {
+  const numeric=key=>typeof key==='string'&&/^(0|[1-9]\d*)$/.test(key);
+  const target=new StasisNamedNodeMap(__stasisAttrKey,el);
+  const lookup=(t,k)=>numeric(k)?t.item(Number(k)):typeof k==='string'?t.getNamedItem(k):null;
+  return new Proxy(target,{
+    get(t,k,r){if(Reflect.has(t,k))return Reflect.get(t,k,r);return lookup(t,k)??undefined;},
+    has(t,k){return Reflect.has(t,k)||lookup(t,k)!==null;},
+    ownKeys(t){const names=el.getAttributeNames();return [...new Set([...Reflect.ownKeys(t),...names.map((_,i)=>String(i)),...names])];},
+    getOwnPropertyDescriptor(t,k){return Reflect.getOwnPropertyDescriptor(t,k)||(lookup(t,k)?{configurable:true,enumerable:true,value:lookup(t,k),writable:false}:undefined);}
+  });
 }
 class StasisText extends StasisNode {
   constructor(data) { super(3); this.data = String(data); this.nodeName = '#text'; }
@@ -781,6 +832,7 @@ function cloneNodeImpl(node, deep, targetDoc=node.ownerDocument) {
   if (node.nodeType === 3) copy = new StasisText(node.data);
   else if (node.nodeType === 8) copy = new StasisComment(node.data);
   else if (node.nodeType === 10) copy = new StasisDocumentType(node.name,node.publicId,node.systemId);
+  else if (node.nodeType === 2) copy = new StasisAttr(__stasisAttrKey,node.name,node.value,targetDoc);
   else if (node.nodeType === 11 && !node.host) copy = new StasisDocumentFragment();
   else if (node.nodeType === 1) {
     copy = targetDoc && node.namespaceURI!=='http://www.w3.org/1999/xhtml'
@@ -845,7 +897,7 @@ class StasisStyleDeclaration {
     if (!this._el) return;
     const text = this.cssText;
     const old = this._el.getAttribute("style");
-    if (text) this._el._attrs.style = text; else delete this._el._attrs.style;
+    if (text) this._el._attrs.style = text; else {__stasisForgetAttr(this._el,'style',old);delete this._el._attrs.style;}
     queueMutation({ type: "attributes", target: this._el, attributeName: "style", oldValue: old, addedNodes: [], removedNodes: [] });
   }
   setProperty(name, value) {
@@ -908,6 +960,369 @@ function makeDatasetProxy(el) {
   });
 }
 
+// ---- CSSOM ----
+// Rules are owned by the guest heap (and survive snapshots). The native
+// cascade receives an optional per-owner source override and scoped adopted
+// sheets. CSSOM never rewrites the owner's DOM text or injects fake nodes.
+function __cssError(name, text) { return new DOMException(text, name); }
+const __cssLimit = 8 * 1024 * 1024;
+function __cssStripComments(value) {
+  const s=String(value);
+  if(s.length>__cssLimit)throw new RangeError('Stylesheet capacity exceeded');
+  let out='',start=0,quote='';
+  for(let i=0;i<s.length;i++){
+    const c=s[i];
+    if(c==='\\'){i++;continue;}
+    if(quote){if(c===quote)quote='';continue;}
+    if(c==='"'||c==="'"){quote=c;continue;}
+    if(c==='/'&&s[i+1]==='*'){
+      out+=s.slice(start,i)+' ';
+      const end=s.indexOf('*/',i+2);
+      if(end<0)return out;
+      i=end+1;start=i+1;
+    }
+  }
+  return out+s.slice(start);
+}
+// Find a delimiter outside escaped/quoted strings, functions and brackets.
+// When braceAware is true, also skip nested blocks.
+function __cssFind(s,start,delimiters,braceAware=false) {
+  let quote='',paren=0,bracket=0,brace=0;
+  for(let i=start;i<s.length;i++){
+    const c=s[i];
+    if(c==='\\'){i++;continue;}
+    if(quote){if(c===quote)quote='';continue;}
+    if(c==='"'||c==="'"){quote=c;continue;}
+    if(!paren&&!bracket&&!brace&&delimiters.includes(c))return i;
+    if(c==='(')paren++;
+    else if(c===')'&&paren)paren--;
+    else if(c==='[')bracket++;
+    else if(c===']'&&bracket)bracket--;
+    else if(braceAware&&!paren&&!bracket&&c==='{')brace++;
+    else if(braceAware&&!paren&&!bracket&&c==='}'&&brace)brace--;
+  }
+  return -1;
+}
+function __cssDeclarations(value) {
+  const s=__cssStripComments(value), entries=new Map();
+  for(let i=0;i<s.length;){
+    let end=__cssFind(s,i,';',true);if(end<0)end=s.length;
+    const decl=s.slice(i,end).trim();i=end+1;
+    const colon=__cssFind(decl,0,':');if(colon<1)continue;
+    const raw=decl.slice(0,colon).trim(),name=raw.startsWith('--')?raw:raw.toLowerCase();
+    if(!/^(--[^\s:;{}]+|-?[a-zA-Z][a-zA-Z0-9-]*)$/.test(name))continue;
+    let v=decl.slice(colon+1).trim(),priority='';
+    if(/\s*!\s*important\s*$/i.test(v)){v=v.replace(/\s*!\s*important\s*$/i,'').trim();priority='important';}
+    if(v){const previous=entries.get(name);if(!previous||priority||!previous.priority)entries.set(name,{value:v,priority});}
+  }
+  return entries;
+}
+class StasisCSSRuleList {
+  constructor(getRules) {
+    this._getRules=getRules;
+    return new Proxy(this,{
+      get(target,key){
+        if(typeof key==='string'&&/^(0|[1-9]\d*)$/.test(key))return target.item(+key)??undefined;
+        return Reflect.get(target,key);
+      },
+      set(){return false;},
+      ownKeys(target){return [...target._getRules().map((_,i)=>String(i)),'_getRules'];},
+      getOwnPropertyDescriptor(target,key){if(/^(0|[1-9]\d*)$/.test(String(key))&&+key<target.length)return {enumerable:true,configurable:true,value:target.item(+key),writable:false};return Reflect.getOwnPropertyDescriptor(target,key);}
+    });
+  }
+  get length(){return this._getRules().length;}
+  item(i){return this._getRules()[Number(i)]||null;}
+  [Symbol.iterator](){return this._getRules()[Symbol.iterator]();}
+}
+class StasisStyleSheetList extends StasisCSSRuleList {}
+function __cssSplitStyleBody(body) {
+  let declarations='',nested=[];
+  for(let i=0;i<body.length;){
+    const end=__cssFind(body,i,';{');
+    if(end<0){declarations+=body.slice(i);break;}
+    if(body[end]===';'){declarations+=body.slice(i,end+1);i=end+1;continue;}
+    const close=__cssFind(body,end+1,'}',true);
+    if(close<0){declarations+=body.slice(i);break;}
+    const segment=body.slice(i,close+1);
+    if(/^\s*--[^:]+:/.test(segment)){declarations+=segment;i=close+1;continue;}
+    nested.push(segment.trim());i=close+1;
+  }
+  return {declarations,nested};
+}
+class StasisRuleDeclaration extends StasisStyleDeclaration {
+  constructor(rule, body){super(null);this._rule=rule;this._entries=__cssDeclarations(body);}
+  get cssText(){return Array.from(this._entries,([k,d])=>k+': '+d.value+(d.priority?' !important':'')+';').join(' ');}
+  set cssText(v){this._entries=__cssDeclarations(v);this._sync();}
+  get length(){return this._entries.size;}
+  item(i){return Array.from(this._entries.keys())[Number(i)]||'';}
+  _name(n){n=String(n).trim();return n.startsWith('--')?n:n.toLowerCase();}
+  getPropertyValue(n){return this._entries.get(this._name(n))?.value||'';}
+  getPropertyPriority(n){return this._entries.get(this._name(n))?.priority||'';}
+  setProperty(n,v,priority=''){
+    n=this._name(n);v=String(v??'').trim();priority=String(priority??'').toLowerCase();
+    if(!v){this.removeProperty(n);return;}
+    if(priority!==''&&priority!=='important')return;
+    if(!/^(--[^\s:;{}]+|-?[a-zA-Z][a-zA-Z0-9-]*)$/.test(n)||__cssFind(v,0,';{}')>=0)return;
+    this._entries.set(n,{value:v,priority});this._sync();
+  }
+  removeProperty(n){n=this._name(n);const old=this.getPropertyValue(n);if(this._entries.delete(n))this._sync();return old;}
+  _sync(){this._rule._body=[this.cssText,...this._rule._nested].join(' ');this._rule._changed();}
+}
+class StasisCSSRule {
+  constructor(sheet,parent,type,source){this._sheet=sheet;this._parent=parent;this._type=type;this._source=source;}
+  get parentStyleSheet(){return this._sheet;}
+  get parentRule(){return this._parent;}
+  get type(){return this._type;}
+  get cssText(){return this._source;}
+  _changed(){if(this._sheet)this._sheet._changed();}
+  _detach(){this._sheet=null;this._parent=null;}
+}
+Object.assign(StasisCSSRule,{STYLE_RULE:1,CHARSET_RULE:2,IMPORT_RULE:3,MEDIA_RULE:4,FONT_FACE_RULE:5,PAGE_RULE:6,KEYFRAMES_RULE:7,KEYFRAME_RULE:8,NAMESPACE_RULE:10,SUPPORTS_RULE:12});
+for(const name of Object.keys(StasisCSSRule))Object.defineProperty(StasisCSSRule.prototype,name,{value:StasisCSSRule[name]});
+class StasisCSSStyleRule extends StasisCSSRule {
+  constructor(sheet,parent,selector,body){
+    super(sheet,parent,1,'');this._selector=selector;this._body=body;
+    const {declarations,nested}=__cssSplitStyleBody(body);this._nested=nested;
+    this._style=new Proxy(new StasisRuleDeclaration(this,declarations),{
+      get(target,key){if(typeof key==='string'&&/^(0|[1-9]\d*)$/.test(key))return target.item(+key)||undefined;if(key in target||typeof key==='symbol'){const v=target[key];return typeof v==='function'?v.bind(target):v;}return target.getPropertyValue(hyphenate(key));},
+      set(target,key,value){if(key==='cssText')target.cssText=value;else target.setProperty(hyphenate(key),value);return true;}
+    });
+  }
+  get selectorText(){return this._selector;}
+  set selectorText(v){v=String(v).trim();if(v&&__cssFind(v,0,'{};')<0){this._selector=v;this._changed();}}
+  get style(){return this._style;}
+  set style(value){this._style.cssText=value;}
+  get cssText(){return this._selector+' { '+this._body.trim()+' }';}
+}
+class StasisCSSGroupingRule extends StasisCSSRule {
+  constructor(sheet,parent,type,prelude,rules){super(sheet,parent,type,'');this._prelude=prelude;this._rules=rules;this._list=new StasisCSSRuleList(()=>this._rules);}
+  get cssRules(){return this._list;}
+  get cssText(){return this._prelude+' { '+this._rules.map(r=>r.cssText).join('\n')+' }';}
+  get conditionText(){return this._prelude.replace(/^@[^\s]+\s*/, '');}
+  insertRule(rule,index=0){return __cssInsert(this,rule,index);}
+  deleteRule(index){__cssDelete(this,index);}
+  _detach(){for(const r of this._rules)r._detach();super._detach();}
+}
+class StasisCSSMediaRule extends StasisCSSGroupingRule {}
+class StasisCSSSupportsRule extends StasisCSSGroupingRule {}
+function __cssParse(source,sheet,parent=null,depth=0,budget={rules:0}){
+  if(depth>32)throw new RangeError('CSS nesting limit exceeded');
+  const s=__cssStripComments(source),out=[];
+  for(let i=0;i<s.length;){
+    while(i<s.length&&/\s|;/.test(s[i]))i++;
+    if(i===s.length)break;
+    const at=__cssFind(s,i,'{;}');if(at<0)break;
+    const prelude=s.slice(i,at).trim(),end=s[at];
+    if(end==='}') {i=at+1;continue;}
+    if(end===';'){
+      if(/^@(import|namespace|charset|layer)\b/i.test(prelude)){
+        const name=prelude.match(/^@([\w-]+)/)[1].toLowerCase();
+        const type={import:3,namespace:10,charset:2,layer:0}[name];
+        if(!(type===3&&sheet._constructed)){
+          if(++budget.rules>30000)throw new RangeError('CSS rule capacity exceeded');
+          out.push(new StasisCSSRule(sheet,parent,type,prelude+';'));
+        }
+      }
+      i=at+1;continue;
+    }
+    const close=__cssFind(s,at+1,'}',true);if(close<0)break;
+    const body=s.slice(at+1,close);i=close+1;
+    if(!prelude)continue;
+    if(++budget.rules>30000)throw new RangeError('CSS rule capacity exceeded');
+    if(prelude[0]==='@'){
+      const name=(prelude.match(/^@([\w-]+)/)||[])[1]?.toLowerCase();
+      const type={media:4,supports:12,'font-face':5,page:6,keyframes:7,'-webkit-keyframes':7}[name]||0;
+      if(['media','supports','layer','scope','container','keyframes','-webkit-keyframes'].includes(name)){
+        const C=name==='media'?StasisCSSMediaRule:name==='supports'?StasisCSSSupportsRule:StasisCSSGroupingRule;
+        const rule=new C(sheet,parent,type,prelude,[]);
+        rule._rules=__cssParse(body,sheet,rule,depth+1,budget);out.push(rule);
+      }else out.push(new StasisCSSRule(sheet,parent,type,prelude+' { '+body+' }'));
+    }else out.push(new StasisCSSStyleRule(sheet,parent,prelude,body));
+  }
+  return out;
+}
+function __cssRuleIndex(index,length,inserting){
+  index=Number(index);
+  if(!Number.isInteger(index)||index<0||index>length||(!inserting&&index===length))throw __cssError('IndexSizeError','CSS rule index outside the list');
+  return index;
+}
+function __cssInsert(container,source,index){
+  const sheet=container instanceof StasisCSSStyleSheet?container:container._sheet;
+  if(!sheet)throw __cssError('InvalidStateError','CSS rule is detached');
+  sheet._readable();sheet._refresh();
+  const rules=container._rules;index=__cssRuleIndex(index,rules.length,true);
+  source=String(source);
+  const parent=container===sheet?null:container,parsed=__cssParse(source,sheet,parent);
+  if(/^\s*@import\b/i.test(source)&&sheet._constructed)throw __cssError('SyntaxError','Constructed stylesheets cannot import sheets');
+  if(parsed.length!==1)throw __cssError('SyntaxError','Exactly one CSS rule is required');
+  if(parsed[0].type===3&&(parent||rules.slice(0,index).some(r=>r.type!==3&&r.type!==2)))throw __cssError('HierarchyRequestError','Import must precede other rules');
+  if(parsed[0].type!==3&&rules.slice(index).some(r=>r.type===3))throw __cssError('HierarchyRequestError','Rule cannot precede imports');
+  rules.splice(index,0,parsed[0]);sheet._changed();return index;
+}
+function __cssDelete(container,index){
+  const sheet=container instanceof StasisCSSStyleSheet?container:container._sheet;
+  if(!sheet)throw __cssError('InvalidStateError','CSS rule is detached');
+  sheet._readable();sheet._refresh();
+  const rules=container._rules;index=__cssRuleIndex(index,rules.length,false);
+  rules.splice(index,1)[0]._detach();sheet._changed();
+}
+class StasisCSSStyleSheet {
+  constructor(options={}) {
+    this._constructed=true;this._originDocument=globalThis.document;this._owner=null;
+    this._rules=[];this._sourceText=null;this._sourceNodes=[];this._sourceHref=null;
+    this._modified=false;this._disabled=!!options.disabled;this._media=String(options.media||'');
+    this._adopters=new Set();this._list=new StasisCSSRuleList(()=>{this._readable();this._refresh();return this._rules;});
+  }
+  static _owned(owner){const sheet=new StasisCSSStyleSheet();sheet._constructed=false;sheet._owner=owner;sheet._originDocument=owner.ownerDocument;return sheet;}
+  get ownerNode(){return this._owner;}
+  get ownerRule(){return null;}
+  get parentStyleSheet(){return null;}
+  get href(){return this._owner?.tagName==='LINK'?this._owner.href:null;}
+  get title(){return this._owner?.getAttribute('title')||'';}
+  get type(){return 'text/css';}
+  get disabled(){return this._disabled;}
+  set disabled(value){const next=!!value;if(next!==this._disabled){this._disabled=next;this._invalidate();}}
+  get cssRules(){this._readable();this._refresh();return this._list;}
+  get rules(){return this.cssRules;}
+  _readable(){
+    if(this._owner?.tagName==='LINK') {
+      const u=new URL(this._owner.href), d=new URL(this._owner.ownerDocument?.URL||location.href);
+      // The host cache does not carry response CORS-origin-clean metadata.
+      // Expose only known same-origin rules; cross-origin sheets still style.
+      if(u.origin!==d.origin)throw __cssError('SecurityError','Cross-origin stylesheet rules are unavailable');
+    }
+  }
+  _ownerSource(){
+    if(!this._owner)return null;
+    if(this._owner.tagName==='STYLE')return this._owner.textContent;
+    const o=this._owner,cache=o.ownerDocument?._stylesheetSources||{}, href=o.getAttribute('href');
+    const value=Object.prototype.hasOwnProperty.call(cache,href)?cache[href]:Object.prototype.hasOwnProperty.call(cache,o.href)?cache[o.href]:null;
+    return typeof value==='string'?value:null;
+  }
+  _refresh(){
+    if(!this._owner)return;
+    const source=this._ownerSource(),nodes=this._owner.tagName==='STYLE'?this._owner.childNodes:[],href=this._owner.tagName==='LINK'?this._owner.href:null;
+    if(source===this._sourceText&&href===this._sourceHref&&nodes.length===this._sourceNodes.length&&nodes.every((n,i)=>n===this._sourceNodes[i]))return;
+    for(const r of this._rules)r._detach();
+    this._rules=source===null?[]:__cssParse(source,this);
+    this._sourceText=source;this._sourceNodes=nodes.slice();this._sourceHref=href;this._modified=false;
+  }
+  _invalidate(){
+    if(this._owner&&__stasisInLayoutTree(this._owner)||Array.from(this._adopters).some(root=>__stasisInLayoutTree(root)))__stasisInvalidateLayout();
+  }
+  _changed(){this._modified=true;this._invalidate();}
+  _text(){if(this._disabled)return '';const text=this._rules.map(r=>r.cssText).join('\n');return this._media?'@media '+this._media+' { '+text+' }':text;}
+  _override(){
+    if(this._disabled)return '';
+    if(this._owner){if(!this._modified)return null;this._refresh();if(!this._modified)return null;}
+    return this._text();
+  }
+  insertRule(rule,index=0){return __cssInsert(this,rule,index);}
+  deleteRule(index){__cssDelete(this,index);}
+  addRule(selector='undefined',style='undefined',index=this.cssRules.length){this.insertRule(String(selector)+'{'+String(style)+'}',index);return -1;}
+  removeRule(index=0){this.deleteRule(index);}
+  replaceSync(text){
+    if(!this._constructed)throw __cssError('NotAllowedError','Only constructed stylesheets can be replaced');
+    const parsed=__cssParse(text,this);
+    for(const r of this._rules)r._detach();this._rules=parsed;this._changed();
+  }
+  async replace(text){this.replaceSync(text);return this;}
+}
+function __cssOwnerSheet(owner) {
+  if(!owner.ownerDocument||owner.ownerDocument!==globalThis.document||!owner.isConnected)return null;
+  if(owner.tagName==='STYLE'&&owner.getAttribute('type')&&!/^text\/css$/i.test(owner.getAttribute('type')))return null;
+  if(owner.tagName==='LINK'){
+    if(!owner.rel.toLowerCase().split(/\s+/).includes('stylesheet'))return null;
+    const cache=owner.ownerDocument._stylesheetSources||{};
+    if(!Object.prototype.hasOwnProperty.call(cache,owner.getAttribute('href'))&&!Object.prototype.hasOwnProperty.call(cache,owner.href))return null;
+  }
+  return owner._cssomSheet||(owner._cssomSheet=StasisCSSStyleSheet._owned(owner));
+}
+function __cssStyleSheets(root) {
+  if(!root._cssomStyleSheets)root._cssomStyleSheets=new StasisStyleSheetList(()=>descendants(root,[]).filter(n=>n.tagName==='STYLE'||n.tagName==='LINK').map(__cssOwnerSheet).filter(Boolean));
+  return root._cssomStyleSheets;
+}
+function __cssAdoptCheck(root,sheet){
+  if(!(sheet instanceof StasisCSSStyleSheet))throw new TypeError('Expected a CSSStyleSheet');
+  if(!sheet._constructed||sheet._originDocument!==(root.nodeType===9?root:root.ownerDocument))throw __cssError('NotAllowedError','Stylesheet was not constructed in this document');
+}
+function __cssSyncAdopters(root,before,after) {
+  for(const sheet of before)if(sheet&&!after.includes(sheet))sheet._adopters.delete(root);
+  for(const sheet of after)if(sheet)sheet._adopters.add(root);
+  if(__stasisInLayoutTree(root))__stasisInvalidateLayout();
+}
+function __cssAdopted(root){
+  if(root.nodeType===11&&!root.host)throw new TypeError('Not a ShadowRoot');
+  if(root._cssomAdopted)return root._cssomAdopted;
+  const array=[];root._cssomAdoptedArray=array;
+  root._cssomAdopted=new Proxy(array,{
+    set(target,key,value){
+      const before=target.slice();
+      if(key==='length'){
+        const length=Number(value);if(!Number.isInteger(length)||length<0||length>target.length)throw new RangeError('Invalid stylesheet list length');
+        target.length=length;
+      }else if(typeof key==='string'&&/^(0|[1-9]\d*)$/.test(key)){
+        if(+key>target.length)throw new RangeError('Sparse stylesheet list');
+        __cssAdoptCheck(root,value);target[+key]=value;
+      }else return Reflect.set(target,key,value);
+      __cssSyncAdopters(root,before,target);return true;
+    },
+    deleteProperty(target,key){
+      if(key===String(target.length-1)){const before=target.slice();delete target[key];__cssSyncAdopters(root,before,target);return true;}
+      return false;
+    },
+    defineProperty(){return false;}
+  });
+  return root._cssomAdopted;
+}
+function __cssSetAdopted(root,iterable){
+  const next=Array.from(iterable);for(const sheet of next)__cssAdoptCheck(root,sheet);
+  __cssAdopted(root);const target=root._cssomAdoptedArray,before=target.slice();
+  target.length=0;for(const sheet of next)target.push(sheet);
+  __cssSyncAdopters(root,before,target);
+}
+function __cssAdoptedSources(root){return (root._cssomAdoptedArray||[]).filter(Boolean).map(s=>s._text());}
+function __cssEscape(value){
+  if(!arguments.length)throw new TypeError('CSS.escape requires a value');
+  const s=String(value);let out='';
+  for(let i=0;i<s.length;i++){
+    const c=s.charCodeAt(i);
+    if(c===0){out+='\ufffd';continue;}
+    if((c>=1&&c<=31)||c===127||(i===0&&c>=48&&c<=57)||(i===1&&c>=48&&c<=57&&s.charCodeAt(0)===45)){out+='\\'+c.toString(16)+' ';continue;}
+    if(i===0&&c===45&&s.length===1){out+='\\-';continue;}
+    if(c>=128||c===45||c===95||c>=48&&c<=57||c>=65&&c<=90||c>=97&&c<=122){out+=s[i];continue;}
+    out+='\\'+s[i];
+  }
+  return out;
+}
+// Conservative declaration support reporting for the native layout subset.
+// Unknown grammars/features deliberately return false rather than claiming
+// full browser support (e.g. modern dynamic viewport units).
+function __cssSupports(property,value){
+  if(arguments.length===1){
+    const s=String(property).trim();
+    if(s.startsWith('not '))return !__cssSupports(s.slice(4));
+    const inner=s.startsWith('(')&&s.endsWith(')')?s.slice(1,-1).trim():s;
+    const at=__cssFind(inner,0,':');return at>0&&__cssSupports(inner.slice(0,at),inner.slice(at+1));
+  }
+  const p=String(property).trim().toLowerCase(),v=String(value).trim().toLowerCase();
+  if(!v||__cssFind(v,0,';{}')>=0)return false;
+  if(p.startsWith('--'))return true;
+  if(!Object.prototype.hasOwnProperty.call(globalThis.__stasisStyleInitials||{},p)&&!['margin','padding','border','background','flex','grid','font'].includes(p))return false;
+  if(['inherit','initial','unset','revert'].includes(v)||/^var\(--[^)]+\)$/.test(v))return true;
+  if(p==='display')return /^(none|contents|block|inline|inline-block|flex|inline-flex|grid|inline-grid|table|table-row|table-cell|list-item)$/.test(v);
+  if(p==='position')return /^(static|relative|absolute|fixed)$/.test(v);
+  if(/^(min-|max-)?(width|height)$|^(margin|padding)(-|$)|^(top|right|bottom|left|gap|row-gap|column-gap|font-size)$/.test(p))return v.split(/\s+/).every(x=>/^(auto|none|normal|0|[-+]?(?:\d+\.?\d*|\.\d+)(px|em|rem|%|vw|vh|vmin|vmax))$/.test(x));
+  if(p==='color'||p.endsWith('-color'))return /^#[0-9a-f]{3,8}$|^(rgb|rgba|hsl|hsla)\([^)]*\)$|^(transparent|currentcolor|black|white|red|green|blue|gray|grey|yellow|orange|purple|pink|brown)$/.test(v);
+  if(p==='opacity'||/^flex-(grow|shrink)$/.test(p))return /^[-+]?(?:\d+\.?\d*|\.\d+)$/.test(v);
+  if(p==='overflow'||p==='overflow-x'||p==='overflow-y')return /^(visible|hidden|clip|scroll|auto)$/.test(v);
+  if(p==='flex-direction')return /^(row|column)(-reverse)?$/.test(v);
+  if(p==='flex-wrap')return /^(nowrap|wrap|wrap-reverse)$/.test(v);
+  if(/^grid-template-(columns|rows)$/.test(p))return v==='none'||/^(auto|min-content|max-content|[\d.]+(?:px|fr|%)|repeat\(|minmax\()/i.test(v);
+  if(p==='visibility')return /^(visible|hidden|collapse)$/.test(v);
+  return false;
+}
+
 // ---- Elements ----
 function initElementFields(el, tag, doc) {
   el.tagName = String(tag).toUpperCase();
@@ -960,8 +1375,33 @@ class StasisElement extends StasisNode {
       toString() { return el._attrs.class || ''; },
     };
   }
-  get attributes() {
-    return Object.keys(this._attrs).map(name => ({ name, value: this._attrs[name] }));
+  get attributes() {return this._namedAttributes||=__stasisNamedNodeMap(this);}
+  getAttributeNode(name) {
+    name=this._attributeName(name);
+    if(!Object.prototype.hasOwnProperty.call(this._attrs,name))return null;
+    const nodes=this._attributeNodes||=new Map();
+    let attr=nodes.get(name);
+    if(!attr){attr=new StasisAttr(__stasisAttrKey,name,this._attrs[name],this.ownerDocument);attr._ownerElement=this;nodes.set(name,attr);}
+    return attr;
+  }
+  setAttributeNode(attr) {
+    if(!(attr instanceof StasisAttr))throw new TypeError('Expected Attr');
+    if(attr.ownerElement&&attr.ownerElement!==this)throw new DOMException('Attribute is already in use','InUseAttributeError');
+    const name=this._attributeName(attr.name);
+    const old=this.getAttributeNode(name);
+    if(old===attr)return attr;
+    const value=attr.value;
+    if(old)__stasisForgetAttr(this,name,old.value);
+    attr.name=attr.nodeName=attr.localName=name;
+    attr.ownerDocument=this.ownerDocument;attr._ownerElement=this;
+    (this._attributeNodes||=new Map()).set(name,attr);
+    this.setAttribute(name,value);
+    return old;
+  }
+  removeAttributeNode(attr) {
+    if(!(attr instanceof StasisAttr))throw new TypeError('Expected Attr');
+    if(attr.ownerElement!==this||this.getAttributeNode(attr.name)!==attr)throw new DOMException('Attribute missing','NotFoundError');
+    this.removeAttribute(attr.name);return attr;
   }
   _attributeName(name) { return this.namespaceURI==='http://www.w3.org/1999/xhtml'?String(name).toLowerCase():String(name); }
   setAttribute(name, value) {
@@ -1005,6 +1445,7 @@ class StasisElement extends StasisNode {
     name = this._attributeName(name);
     if (!(name in this._attrs)) return;
     const old = this._attrs[name];
+    __stasisForgetAttr(this,name,old);
     delete this._attrs[name];
     if(name.startsWith('on')&&__stasisHandlerEvents.includes(name.slice(2))) setHandlerImpl(this,name.slice(2),null);
     if (name === "style") this._styleDecl._props = {};
@@ -1028,6 +1469,7 @@ class StasisElement extends StasisNode {
     }
   }
   getAttributeNames() { return Object.keys(this._attrs); }
+  hasAttributes() { return Object.keys(this._attrs).length!==0; }
   matches(selector) { return matchSelector(this, selector); }
   closest(selector) {
     let n = this;
@@ -1186,7 +1628,14 @@ class StasisElement extends StasisNode {
 class StasisHTMLElement extends StasisElement {
   get lang() { return this.getAttribute('lang') || ''; }
   set lang(v) { this.setAttribute('lang',v); }
-  constructor() { super('div'); }
+  constructor() {
+    super('div');
+    // During a late upgrade, super() returns the already-parsed element.
+    // The derived class's field initializers and constructor then run on
+    // that exact object, rather than on a replacement or skipped prototype.
+    const frame=__stasisCustomConstructionStack[__stasisCustomConstructionStack.length-1];
+    if(frame&&!frame.used&&new.target===frame.ctor){frame.used=true;return frame.element;}
+  }
   get title() { return this._attrs.title || ''; }
   set title(v) { this.setAttribute('title', v); }
   get hidden() { return this.hasAttribute('hidden'); }
@@ -1527,7 +1976,17 @@ class StasisHTMLBaseElement extends StasisHTMLElement {
   get target() { return this._attrs.target||''; }
   set target(v) { this.setAttribute('target',v); }
 }
+class StasisHTMLStyleElement extends StasisHTMLElement {
+  get sheet(){return __cssOwnerSheet(this);}
+  get disabled(){return !!this.sheet?.disabled;}
+  set disabled(value){const sheet=this.sheet;if(sheet)sheet.disabled=value;}
+  get type(){return this.getAttribute('type')||'';} set type(v){this.setAttribute('type',v);}
+  get media(){return this.getAttribute('media')||'';} set media(v){this.setAttribute('media',v);}
+}
 class StasisHTMLLinkElement extends StasisHTMLElement {
+  get sheet(){return __cssOwnerSheet(this);}
+  get disabled(){return !!this.sheet?.disabled;}
+  set disabled(value){const sheet=this.sheet;if(sheet)sheet.disabled=value;}
   get href() { return __stasisReflectURL(this,'href'); } set href(v) { this.setAttribute('href',v); }
   get rel() { return this._attrs.rel||''; } set rel(v) { this.setAttribute('rel',v); }
   get as() { return this._attrs.as||''; } set as(v) { this.setAttribute('as',v); }
@@ -1841,6 +2300,25 @@ function queryAll(root, selector) {
 // ---- Custom elements ----
 const __stasisCustomElements = {};
 const __stasisCustomWaiters = {};
+const __stasisCustomConstructionStack = [];
+function __stasisUpgradeElement(el,ctor){
+  if(el._isCustom||el._customElementFailed||el.ownerDocument!==globalThis.document)return;
+  Object.setPrototypeOf(el,ctor.prototype);
+  const frame={element:el,ctor,used:false};__stasisCustomConstructionStack.push(frame);
+  try{
+    if(Reflect.construct(ctor,[])!==el||!frame.used)throw new TypeError('Custom element constructor failed to initialize the upgraded element');
+  }catch(error){
+    el._customElementFailed=true;
+    console.error('Custom element upgrade failed:',String(error));
+    return;
+  }finally{__stasisCustomConstructionStack.pop();}
+  el._isCustom=true;
+  const observed=ctor.observedAttributes||[];
+  for(const attr of observed){
+    if(el.hasAttribute(attr)&&typeof el.attributeChangedCallback==='function')el.attributeChangedCallback(attr,null,el.getAttribute(attr));
+  }
+  if(el.isConnected)fireConnected(el);
+}
 function defineCustomElement(name, ctor) {
   name = String(name).toLowerCase();
   if (!name.includes('-')) throw new Error('SyntaxError: custom element name must contain a hyphen: ' + name);
@@ -1849,23 +2327,17 @@ function defineCustomElement(name, ctor) {
   const waiters = __stasisCustomWaiters[name] || [];
   delete __stasisCustomWaiters[name];
   for (const resolve of waiters) resolve(ctor);
-  // Upgrade existing elements in the document. The constructor is not
-  // re-run on late upgrade (documented subset); the prototype is swapped,
-  // observed attributes are reported, and connected fires if connected.
-  if (globalThis.document) {
-    for (const el of descendants(globalThis.document, [])) {
-      if (el.localName === name && !el._isCustom) {
-        Object.setPrototypeOf(el, ctor.prototype);
-        el._isCustom = true;
-        const observed = ctor.observedAttributes || [];
-        for (const attr of observed) {
-          if (el.hasAttribute(attr) && typeof el.attributeChangedCallback === 'function') {
-            el.attributeChangedCallback(attr, null, el.getAttribute(attr));
-          }
-        }
-        if (el.isConnected) fireConnected(el);
+  // Upgrade actual existing nodes, including pre-parsed custom elements
+  // inside shadow roots, while leaving template contents inert.
+  if(globalThis.document){
+    const walk=root=>{
+      for(const el of root.children.slice()){
+        if(el.localName===name&&!el._isCustom)__stasisUpgradeElement(el,ctor);
+        walk(el);
+        if(el._shadowRoot)walk(el._shadowRoot);
       }
-    }
+    };
+    walk(globalThis.document);
   }
 }
 const __stasisElementClasses = {
@@ -1878,6 +2350,7 @@ const __stasisElementClasses = {
   A: StasisHTMLAnchorElement,
   IFRAME: StasisHTMLIFrameElement,
   SCRIPT: StasisHTMLScriptElement,
+  STYLE: StasisHTMLStyleElement,
   LINK: StasisHTMLLinkElement,
   BASE: StasisHTMLBaseElement,
   IMG: StasisHTMLImageElement,
@@ -2207,20 +2680,24 @@ class StasisTreeWalker {
     this.currentNode = root;
   }
   nextNode() {
-    const list = preorderList(this.root);
-    let i = list.indexOf(this.currentNode);
-    while (++i < list.length) {
-      const verdict = filterAccepts(this, list[i]);
-      if (verdict === NodeFilterImpl.FILTER_ACCEPT) { this.currentNode = list[i]; return list[i]; }
-      if (verdict === NodeFilterImpl.FILTER_REJECT) {
-        const rejected = list[i];
-        while (i + 1 < list.length && rejected.contains(list[i + 1])) i++;
+    // TreeWalker.currentNode can be explicitly set outside its root
+    // (Lit reuses a document walker for detached template fragments).
+    // Traverse from the current node itself, honoring reject vs skip.
+    let node=this.currentNode, verdict=NodeFilterImpl.FILTER_ACCEPT;
+    while(node){
+      while(verdict!==NodeFilterImpl.FILTER_REJECT&&node.firstChild){
+        node=node.firstChild;verdict=filterAccepts(this,node);
+        if(verdict===NodeFilterImpl.FILTER_ACCEPT){this.currentNode=node;return node;}
       }
+      while(node&&node!==this.root&&!node.nextSibling)node=node.parentNode;
+      if(!node||node===this.root)return null;
+      node=node.nextSibling;verdict=filterAccepts(this,node);
+      if(verdict===NodeFilterImpl.FILTER_ACCEPT){this.currentNode=node;return node;}
     }
     return null;
   }
   previousNode() {
-    const list = preorderList(this.root);
+    const list = preorderList(this.root.contains(this.currentNode)?this.root:rootOf(this.currentNode));
     let i = list.indexOf(this.currentNode);
     while (--i >= 0) {
       if (filterAccepts(this, list[i]) === NodeFilterImpl.FILTER_ACCEPT) { this.currentNode = list[i]; return list[i]; }
@@ -2659,6 +3136,11 @@ class StasisDocument extends StasisNode {
     el.namespaceURI = ns==null?null:String(ns);
     return el;
   }
+  createAttribute(name) {
+    name=String(name).toLowerCase();
+    if(!/^[A-Za-z_:][A-Za-z0-9_.:-]*$/.test(name))throw new DOMException('Invalid attribute name','InvalidCharacterError');
+    return new StasisAttr(__stasisAttrKey,name,'',this);
+  }
   createTextNode(data) { const t = new StasisText(data); t.ownerDocument = this; return t; }
   createComment(data) { const c = new StasisComment(data); c.ownerDocument = this; return c; }
   createDocumentFragment() { const f = new StasisDocumentFragment(); f.ownerDocument = this; return f; }
@@ -2670,6 +3152,7 @@ class StasisDocument extends StasisNode {
   adoptNode(node) {
     if (!(node instanceof StasisNode)) throw new TypeError('adoptNode requires a Node');
     if (node.nodeType===9 || node.host) throw new DOMException('Cannot adopt document or shadow root','NotSupportedError');
+    if(node.nodeType===2&&node.ownerElement)node.ownerElement.removeAttributeNode(node);
     if (node.parentNode) node.parentNode.removeChild(node);
     setOwnerDocumentDeep(node,this); return node;
   }
@@ -2766,6 +3249,8 @@ globalThis.self = globalThis;
 defineHandlerProperties(StasisNode.prototype);
 defineHandlerProperties(globalThis);
 globalThis.Node = StasisNode;
+globalThis.Attr = StasisAttr;
+globalThis.NamedNodeMap = StasisNamedNodeMap;
 globalThis.Element = StasisElement;
 globalThis.HTMLElement = StasisHTMLElement;
 globalThis.HTMLInputElement = StasisHTMLInputElement;
@@ -2779,6 +3264,21 @@ globalThis.HTMLIFrameElement = StasisHTMLIFrameElement;
 globalThis.HTMLScriptElement=StasisHTMLScriptElement;
 globalThis.HTMLLinkElement=StasisHTMLLinkElement;
 globalThis.HTMLBaseElement=StasisHTMLBaseElement;
+globalThis.HTMLStyleElement=StasisHTMLStyleElement;
+globalThis.CSSStyleSheet=StasisCSSStyleSheet;
+globalThis.CSSRule=StasisCSSRule;
+globalThis.CSSRuleList=StasisCSSRuleList;
+globalThis.StyleSheetList=StasisStyleSheetList;
+globalThis.CSSStyleDeclaration=StasisStyleDeclaration;
+globalThis.CSSStyleRule=StasisCSSStyleRule;
+globalThis.CSSGroupingRule=StasisCSSGroupingRule;
+globalThis.CSSMediaRule=StasisCSSMediaRule;
+globalThis.CSSSupportsRule=StasisCSSSupportsRule;
+globalThis.CSS={escape:__cssEscape,supports:__cssSupports};
+for(const proto of [StasisDocument.prototype,StasisDocumentFragment.prototype]){
+  Object.defineProperty(proto,'styleSheets',{get(){return __cssStyleSheets(this);},configurable:true});
+  Object.defineProperty(proto,'adoptedStyleSheets',{get(){return __cssAdopted(this);},set(value){__cssSetAdopted(this,value);},configurable:true});
+}
 globalThis.HTMLImageElement=StasisHTMLImageElement;
 globalThis.Image=function(width,height){const el=document.createElement('img');if(width!==undefined)el.width=width;if(height!==undefined)el.height=height;return el;};
 globalThis.Image.prototype=StasisHTMLImageElement.prototype;
@@ -2824,11 +3324,7 @@ globalThis.customElements = {
   upgrade: function (root) {
     for (const el of descendants(root, [])) {
       const ctor = __stasisCustomElements[el.localName];
-      if (ctor && !el._isCustom) {
-        Object.setPrototypeOf(el, ctor.prototype);
-        el._isCustom = true;
-        if (el.isConnected) fireConnected(el);
-      }
+      if (ctor && !el._isCustom) __stasisUpgradeElement(el,ctor);
     }
   },
 };
@@ -3038,11 +3534,11 @@ globalThis.__stasisModuleSource = function (name) {
   throw new TypeError('Module source unavailable: ' + name);
 };
 
-function __stasisEvalClassicSource(code, filename, script) {
+function __stasisEvalClassicSource(code, filename, script, checkpoint=false) {
   const doc=script?.ownerDocument||globalThis.document, previous=doc.currentScript;
   doc.currentScript=script||null;
   try {
-    if (typeof globalThis.__stasisEvalClassic === 'function') return globalThis.__stasisEvalClassic(code,filename);
+    if (typeof globalThis.__stasisEvalClassic === 'function') return globalThis.__stasisEvalClassic(code,filename,checkpoint);
     return (0,eval)(code);
   } finally { doc.currentScript=previous||null; }
 }
@@ -3083,7 +3579,7 @@ function __stasisPrepareDynamicScript(script) {
   } else if(src!==null) {
     setTimeout(()=>{
       if(script.ownerDocument!==globalThis.document)return;
-      try{__stasisEvalClassicSource(__stasisModuleSource(filename),filename,script);}
+      try{__stasisEvalClassicSource(__stasisModuleSource(filename),filename,script,true);}
       catch(err){fail(err);return;}
       loaded();
     },0);
@@ -3220,7 +3716,7 @@ globalThis.__stasisRunScripts = function (entries, documentUrl) {
         continue;
       }
       try {
-        __stasisEvalClassicSource(entry.code,entry.src ? __stasisModuleAddress(entry.src,__stasisModuleBase) : __stasisModuleBase,scriptEls[entry.index]||null);
+        __stasisEvalClassicSource(entry.code,entry.src ? __stasisModuleAddress(entry.src,__stasisModuleBase) : __stasisModuleBase,scriptEls[entry.index]||null,true);
         result.status = 'ok';
       } catch (error) {
         result.status = 'error';
@@ -3251,14 +3747,18 @@ globalThis.__stasisSerializeForRelayout = function () {
     if (n.nodeType === 10) return {kind:"doctype",name:n.name||n.nodeName};
     const result = {kind:"element",name:n.localName,namespace:n.namespaceURI||null,
       attributes:Object.keys(n._attrs).map(k=>[k,n._attrs[k]]),children:n.childNodes.map(build)};
+    if(n._cssomSheet){
+      const css=n._cssomSheet._override();
+      if(css!==null)result.cssomSource=css;
+    }
     if (n.content) result.template={children:n.content.childNodes.map(build)};
     if (n._shadowRoot) {
-      result.shadow={children:n._shadowRoot.childNodes.map(build)};
+      result.shadow={children:n._shadowRoot.childNodes.map(build),adoptedStyles:__cssAdoptedSources(n._shadowRoot)};
       result.shadowMode=n._shadowRoot.mode;
     }
     return result;
   }
-  return {tree:{quirks:doc._quirks||(doc.compatMode==="BackCompat"?"quirks":"no-quirks"),children:doc.childNodes.map(build)},
+  return {tree:{quirks:doc._quirks||(doc.compatMode==="BackCompat"?"quirks":"no-quirks"),children:doc.childNodes.map(build),adoptedStyles:__cssAdoptedSources(doc)},
     viewport:doc._viewport||{width:globalThis.innerWidth||1024,height:globalThis.innerHeight||768},
     stylesheets:doc._stylesheetSources||{},nativeTransferred:!!doc._nativeLayoutInitialized,dirty:!!globalThis.__stasisLayoutDirty};
 };

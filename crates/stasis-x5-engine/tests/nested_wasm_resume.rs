@@ -32,3 +32,47 @@ fn nested_engine_memory_globals_imports_cross_node_rust_node(){
     "#,&[b.to_str().unwrap()]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn elevated_nested_memory_and_table_refs_cross_node_rust_node() {
+    let dir=std::env::temp_dir().join(format!("stasis-nested-policy-interop-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a=dir.join("node.bin");let b=dir.join("rust.bin");
+    const LIMIT:usize=32*1024*1024;
+    node(r#"
+      import {createEngine,createPool,restoreEngine} from './src/index.js';import fs from 'node:fs';import assert from 'node:assert/strict';
+      const raw=fs.readFileSync('test/fixtures/nested-wasm-table.wasm');
+      const e=await createEngine({pool:false,nestedWasmMemoryBytes:32*1024*1024});
+      const memoryModule=[0,97,115,109,1,0,0,0,5,6,1,1,0xd2,2,0x80,8,7,10,1,6,109,101,109,111,114,121,2,0];
+      e.eval('globalThis.m=new WebAssembly.Module(Uint8Array.from('+JSON.stringify(memoryModule)+'));globalThis.i=new WebAssembly.Instance(m);globalThis.mem=i.exports.memory;new Uint8Array(mem.buffer)[123456]=57;');
+      e.eval('globalThis.tm=new WebAssembly.Module(Uint8Array.from('+JSON.stringify([...raw])+'));globalThis.ti=new WebAssembly.Instance(tm);globalThis.t=ti.exports.refs;globalThis.saved=t.get(0);t.set(0,ti.exports.minus)');
+      fs.writeFileSync(process.argv[1],e.snapshotFull());e.dispose();
+    "#,&[a.to_str().unwrap()]);
+    let bytes=std::fs::read(&a).unwrap();
+    let denied=restore_engine(&[&bytes],None,host_table(vec![]),system_clock()).err().unwrap();
+    assert_eq!(denied.code,"nested-wasm-memory-policy-mismatch");
+    let mut e=restore_engine_with_nested_wasm_memory(&[&bytes],None,host_table(vec![]),system_clock(),LIMIT).unwrap();
+    assert_eq!(e.eval("[mem.buffer.byteLength,new Uint8Array(mem.buffer)[123456],saved(8),t.get(0)(8),t.get(0)===ti.exports.minus]").unwrap(),json!([22151168,57,9,7,true]));
+    e.eval("new Uint8Array(mem.buffer)[123456]=89;t.grow(1,saved)").unwrap();
+    std::fs::write(&b,e.snapshot_full()).unwrap();e.dispose();
+    node(r#"
+      import {restoreEngine} from './src/index.js';import fs from 'node:fs';import assert from 'node:assert/strict';
+      const bytes=fs.readFileSync(process.argv[1]);
+      await assert.rejects(restoreEngine(bytes,{pool:false}),e=>e.code==='nested-wasm-memory-policy-mismatch');
+      const e=await restoreEngine(bytes,{pool:false,nestedWasmMemoryBytes:32*1024*1024});
+      assert.deepEqual(e.eval('[mem.buffer.byteLength,new Uint8Array(mem.buffer)[123456],saved(9),t.get(0)(9),t.get(2)===saved]'),[22151168,89,10,8,true]);e.dispose();
+    "#,&[b.to_str().unwrap()]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn nested_memory_pool_policy_is_explicit() {
+    let base=create_base_image_with_nested_wasm_memory(host_table(vec![]),system_clock(),32*1024*1024).unwrap();
+    let pool=Pool::new(1,host_table(vec![]),system_clock(),Some(base.clone()));
+    assert_eq!(pool.warmup(1).unwrap_err().code,"nested-wasm-memory-policy-mismatch");
+    assert_eq!(pool.fork().err().unwrap().code,"nested-wasm-memory-policy-mismatch");
+    let pool=Pool::new_with_nested_wasm_memory(1,host_table(vec![]),system_clock(),Some(base),32*1024*1024).unwrap();
+    pool.warmup(1).unwrap();
+    let mut e=pool.fork().unwrap();
+    assert_eq!(e.eval("2+2").unwrap(),json!(4));e.dispose();
+}

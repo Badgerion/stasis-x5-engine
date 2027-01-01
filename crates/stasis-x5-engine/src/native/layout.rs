@@ -1789,39 +1789,21 @@ impl<'a> Ctx<'a> {
             result = collapse_margins(result, margin.bottom);
         }
         if self.collapses_through_top(id, cbw) {
-            // Walk leading empty blocks plus the first solid block:
-            // all their top margins adjoin.
-            let mut current = id;
-            loop {
-                let Some(child) = self.first_inflow_block(current) else { break };
-                result = collapse_margins(result, self.effective_top_margin(child, cbw));
-                if self.is_empty_collapsible(child, cbw) {
-                    // Continue to the next sibling after the empty block.
-                    let siblings = self.doc.children(current);
-                    let pos = siblings.iter().position(|n| *n == child).unwrap_or(0);
-                    let next = siblings[pos + 1..].iter().copied().find(|n| {
-                        self.doc.is_element(*n)
-                            && self.display(*n) != "none"
-                            && !matches!(self.style(*n, "position"), "absolute" | "fixed")
-                            && !matches!(self.style(*n, "float"), "left" | "right")
-                    });
-                    match next {
-                        Some(next) if is_block_level(self.display(next)) => {
-                            result = collapse_margins(result, self.effective_top_margin(next, cbw));
-                            if !self.is_empty_collapsible(next, cbw) {
-                                break;
-                            }
-                            // Rare chains of empties: keep scanning via a
-                            // synthetic step on the same parent.
-                            current = next;
-                            if self.first_inflow_block(current).is_none() {
-                                break;
-                            }
-                        }
-                        _ => break,
+            // Walk the flattened composed children (including shadow and
+            // slot content). A light-DOM sibling list is not necessarily
+            // the one containing first_inflow_block's result.
+            for child in self.effective_children(id) {
+                match self.doc.get(child).map(|n| &n.kind) {
+                    Some(NodeKind::Text(text)) if !text.trim().is_empty() => break,
+                    Some(NodeKind::Element(_)) => {
+                        if self.display(child) == "none"
+                            || matches!(self.style(child, "position"), "absolute" | "fixed")
+                            || matches!(self.style(child, "float"), "left" | "right") { continue; }
+                        if !is_block_level(self.display(child)) { break; }
+                        result = collapse_margins(result, self.effective_top_margin(child, cbw));
+                        if !self.is_empty_collapsible(child, cbw) { break; }
                     }
-                } else {
-                    break;
+                    _ => {}
                 }
             }
         }

@@ -26,6 +26,19 @@ export { NetworkPolicy } from './network.js';
 export const HOST_TABLE_VERSION = 2;
 export const BASE_VERSION = 2;
 export const ENGINE_ABI = 'guest-wasm-quickjs-2';
+const NESTED_WASM_DEFAULT_MEMORY = 16 * 1024 * 1024;
+const NESTED_WASM_MAX_MEMORY = 64 * 1024 * 1024;
+function nestedWasmMemoryLimit(options = {}) {
+  const bytes=options.nestedWasmMemoryBytes ?? NESTED_WASM_DEFAULT_MEMORY;
+  if(!Number.isSafeInteger(bytes)||bytes<NESTED_WASM_DEFAULT_MEMORY||bytes>NESTED_WASM_MAX_MEMORY||bytes%65536)
+    throw new RangeError('nestedWasmMemoryBytes must be page-aligned between 16 and 64 MiB');
+  return bytes;
+}
+function authorizeNestedWasmRestore(inst, options) {
+  const limit=nestedWasmMemoryLimit(options);
+  if(inst.ex.stasis_nested_wasm_memory_limit()!==limit)
+    throw new StasisSnapshotError('nested-wasm-memory-policy-mismatch','snapshot nested Wasm memory policy does not match supplied host authorization');
+}
 const INTERNAL_HOST = ['__stasisNow', '__stasisNativeLayout', '__stasisRandomBytes'];
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -115,6 +128,8 @@ async function makeInstance(slot, options = {}) {
   const ex = instance.exports;
   if (ex._initialize) ex._initialize();
   if (ex.stasis_init() !== 0) throw new StasisSnapshotError("guest-init", "guest initialization failed");
+  if(ex.stasis_set_nested_wasm_memory_limit(nestedWasmMemoryLimit(options))!==0)
+    throw new StasisSnapshotError('guest-init','could not configure nested Wasm memory policy');
   // Register host functions in deterministic sorted order; guest heap
   // stores ids, so order is part of the snapshot format.
   function register(name, id) {
@@ -303,7 +318,7 @@ class Engine {
   }
   async restore(bytesOrChain, options = {}) {
     this._assertUsable();
-    return restoreEngine(bytesOrChain, { host: this._host, clock: this._slot.clock, layoutProvider: this._slot.layoutProvider, wasmBytes: this._inst.wasmBytes, ...options });
+    return restoreEngine(bytesOrChain, { host: this._host, clock: this._slot.clock, layoutProvider: this._slot.layoutProvider, wasmBytes: this._inst.wasmBytes, nestedWasmMemoryBytes:this._inst.ex.stasis_nested_wasm_memory_limit(), ...options });
   }
   dispose() {
     if (this._disposed) return;
@@ -383,6 +398,7 @@ function checkHeaders(chain, host, fingerprint = guestFingerprint()) {
 }
 
 export async function restoreEngine(bytesOrChain, { host = {}, clock = () => Date.now(), base = null, pool, ...options } = {}) {
+  nestedWasmMemoryLimit(options);
   let chain = Array.isArray(bytesOrChain) ? [...bytesOrChain] : [bytesOrChain];
   if (base && chain.length === 1 && decodeHeader(chain[0]).kind === 'pagediff') {
     if (decodeHeader(chain[0]).baseId !== snapshotId(base)) {
@@ -414,6 +430,7 @@ export async function restoreEngine(bytesOrChain, { host = {}, clock = () => Dat
   const slot = { host, clock, layoutProvider: options.layoutProvider || null };
   const inst = await makeInstance(slot, options);
   overwrite(inst, memory, slot);
+  authorizeNestedWasmRestore(inst,options);
   return new Engine({ inst, slot, base: engineBase });
 }
 function overwrite(inst, memory, slot) {
@@ -525,7 +542,10 @@ export class StasisPool {
     const started = performance.now();
     const record = await this._checkout(host, clock, options, memory.length);
     this._stats.restores++; if (!record.ephemeral) this._stats.pooledRestores++;
-    overwrite(record.inst, memory, record.slot);
+    try {
+      overwrite(record.inst, memory, record.slot);
+      authorizeNestedWasmRestore(record.inst,options);
+    } catch(error) {this._discard(record);throw error;}
     this._stats.restoreSamplesMs.push(performance.now() - started);
     return new Engine({ inst: record.inst, slot: record.slot, base, poolRecord: { pool: this, record } });
   }
