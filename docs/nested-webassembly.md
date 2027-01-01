@@ -143,3 +143,21 @@ cases use the default unless explicitly configured. The default-policy
 structural diagnostic remains a valid resource-denial test. Arbitrary
 Emscripten extension loading, arbitrary cross-instance table/reference
 sharing, and standalone WASM tables remain outside this subset.
+
+### Function arity and constructor semantics
+
+Exported functions and functions retrieved through the supported function
+table expose `length` from the actual Wasmi function signature, not the
+length of the JS forwarding closure. They are callable but not constructible.
+The signature metadata and same-instance reference identity survive cold
+restoration and the Node/Rust host boundary. This does not relax numeric
+call signatures, table limits, memory or fuel policy.
+
+The actual SQLite Fiddle worker now gets past its exported-function arity
+check. A disposable diagnostic of its unmodified worker code traced the
+next failure to its Emscripten function-table setup: it attempts to insert
+a function not owned by the same nested Wasm instance. That is explicitly
+rejected by the existing safe table boundary. SQLite Fiddle itself has not
+passed a query/resumption gate; SQL.js still does. Full cross-instance
+function/JS callback table integration requires an additional safe
+interpreter boundary design, not simply deleting the check.

@@ -1764,7 +1764,11 @@ class StasisHTMLInputElement extends StasisFormControl {
     if ((this.type === 'checkbox' || this.type === 'radio') && this._value === '') return 'on';
     return this._value;
   }
-  set value(v) { this._value = String(v); this._valueDirty = true; }
+  set value(v) {
+    const next=String(v),previous=this.value;
+    this._value=next;this._valueDirty=true;
+    if(next!==previous&&__stasisHasTextSelection(this))__stasisSetTextSelection(this,next.length,next.length,'none',false);
+  }
   get defaultValue() { return this._attrs.value || ''; }
   set defaultValue(v) { this.setAttribute('value', v); }
   get checked() { return !!this._checked; }
@@ -1802,11 +1806,59 @@ class StasisHTMLTextAreaElement extends StasisFormControl {
   constructor() { super(); this._value = ''; this._valueDirty = false; this._customValidity = ''; }
   get type() { return 'textarea'; }
   get value() { return this._valueDirty ? this._value : this.textContent; }
-  set value(v) { this._value = String(v); this._valueDirty = true; }
+  set value(v) {
+    const next=String(v),previous=this.value;
+    this._value=next;this._valueDirty=true;
+    if(next!==previous&&__stasisHasTextSelection(this))__stasisSetTextSelection(this,next.length,next.length,'none',false);
+  }
   get defaultValue() { return this.textContent; }
   set defaultValue(v) { this.textContent = v; }
   get placeholder() { return this._attrs.placeholder || ''; }
   set placeholder(v) { this.setAttribute('placeholder', v); }
+}
+// Text control selection is measured in UTF-16 code units, like HTML's
+// value APIs. It is independent of the document's DOM Range selection;
+// password or textarea selections never become DOM text ranges.
+function __stasisHasTextSelection(el) {
+  return el.tagName==='TEXTAREA'||el.tagName==='INPUT'&&['text','search','url','tel','password'].includes(el.type);
+}
+function __stasisRequireTextSelection(el){
+  if(!__stasisHasTextSelection(el))throw new DOMException('Text selection is not supported by this control type','InvalidStateError');
+}
+function __stasisSelectionIndex(value,length){return Math.min(Number(value)>>>0,length);}
+function __stasisTextSelection(el){
+  const length=el.value.length,end=Math.min(el._selectionEnd||0,length);
+  return [Math.min(el._selectionStart||0,end),end,el._selectionDirection||'none'];
+}
+function __stasisSetTextSelection(el,start,end,direction,notify=true){
+  const length=el.value.length,old=__stasisTextSelection(el);
+  end=__stasisSelectionIndex(end,length);start=Math.min(__stasisSelectionIndex(start,length),end);
+  direction=direction==='forward'||direction==='backward'?direction:'none';
+  el._selectionStart=start;el._selectionEnd=end;el._selectionDirection=direction;
+  if(notify&&(old[0]!==start||old[1]!==end||old[2]!==direction))
+    setTimeout(()=>el.dispatchEvent(new StasisEvent('select',{bubbles:true})),0);
+}
+for(const proto of [StasisHTMLInputElement.prototype,StasisHTMLTextAreaElement.prototype]){
+  Object.defineProperties(proto,{
+    selectionStart:{configurable:true,enumerable:true,get(){return __stasisHasTextSelection(this)?__stasisTextSelection(this)[0]:null;},set(value){
+      __stasisRequireTextSelection(this);const [,end,direction]=__stasisTextSelection(this),start=__stasisSelectionIndex(value,this.value.length);
+      __stasisSetTextSelection(this,start,Math.max(start,end),direction);
+    }},
+    selectionEnd:{configurable:true,enumerable:true,get(){return __stasisHasTextSelection(this)?__stasisTextSelection(this)[1]:null;},set(value){
+      __stasisRequireTextSelection(this);let [start,,direction]=__stasisTextSelection(this);
+      __stasisSetTextSelection(this,start,value,direction);
+    }},
+    selectionDirection:{configurable:true,enumerable:true,get(){return __stasisHasTextSelection(this)?__stasisTextSelection(this)[2]:null;},set(value){
+      __stasisRequireTextSelection(this);const [start,end]=__stasisTextSelection(this);__stasisSetTextSelection(this,start,end,String(value));
+    }},
+    setSelectionRange:{configurable:true,writable:true,value:function(start,end,direction='none'){
+      if(arguments.length<2)throw new TypeError('setSelectionRange requires start and end');
+      __stasisRequireTextSelection(this);__stasisSetTextSelection(this,start,end,String(direction));
+    }},
+    select:{configurable:true,writable:true,value:function(){
+      if(__stasisHasTextSelection(this))__stasisSetTextSelection(this,0,this.value.length,'none');
+    }}
+  });
 }
 class StasisHTMLOptionElement extends StasisHTMLElement {
   constructor() { super(); this._selected = false; }
@@ -3070,6 +3122,32 @@ class StasisDOMImplementation {
     return doc;
   }
 }
+// Live document name collection. A NodeList is indexed and iterable, but
+// its membership is determined by the current DOM rather than retained as
+// a stale array. The query closure remains a heap object across snapshots.
+const __stasisNodeListKey={};
+class StasisNameNodeList {
+  constructor(secret,doc,name){
+    if(secret!==__stasisNodeListKey)throw new TypeError('Illegal constructor');
+    Object.defineProperties(this,{_document:{value:doc},_name:{value:name}});
+    const numeric=k=>typeof k==='string'&&/^(0|[1-9]\d*)$/.test(k);
+    return new Proxy(this,{
+      get(t,k,r){return numeric(k)?t.item(Number(k))??undefined:Reflect.get(t,k,r);},
+      has(t,k){return numeric(k)?t.item(Number(k))!==null:Reflect.has(t,k);},
+      ownKeys(t){return [...Reflect.ownKeys(t),...t._collect().map((_,i)=>String(i))];},
+      getOwnPropertyDescriptor(t,k){if(numeric(k)){const value=t.item(Number(k));return value===null?undefined:{enumerable:true,configurable:true,writable:false,value};}return Reflect.getOwnPropertyDescriptor(t,k);},
+      set(t,k,v,r){return numeric(k)?false:Reflect.set(t,k,v,r);}
+    });
+  }
+  _collect(){return descendants(this._document,[]).filter(n=>n.namespaceURI==='http://www.w3.org/1999/xhtml'&&n.getAttribute('name')===this._name);}
+  get length(){return this._collect().length;}
+  item(i){if(!arguments.length)throw new TypeError('NodeList.item requires an index');return this._collect()[Number(i)>>>0]||null;}
+  *values(){for(let i=0;i<this.length;i++)yield this.item(i);}
+  *keys(){for(let i=0;i<this.length;i++)yield i;}
+  *entries(){for(let i=0;i<this.length;i++)yield [i,this.item(i)];}
+  [Symbol.iterator](){return this.values();}
+  forEach(callback,thisArg){if(typeof callback!=='function')throw new TypeError('Expected callback');for(let i=0;i<this.length;i++)callback.call(thisArg,this.item(i),i,this);}
+}
 class StasisDocument extends StasisNode {
   constructor(detached=false,initialize=true) {
     super(9);
@@ -3167,6 +3245,7 @@ class StasisDocument extends StasisNode {
     return new ctor('');
   }
   getElementById(id) { return descendants(this, []).find(el => el.id === id) || null; }
+  getElementsByName(name){if(!arguments.length)throw new TypeError('Expected a name');return new StasisNameNodeList(__stasisNodeListKey,this,String(name));}
   get title() {
     const t = descendants(this, []).find(el => el.tagName === 'TITLE');
     return t ? t.textContent : '';
@@ -3249,6 +3328,11 @@ globalThis.self = globalThis;
 defineHandlerProperties(StasisNode.prototype);
 defineHandlerProperties(globalThis);
 globalThis.Node = StasisNode;
+globalThis.NodeList=StasisNameNodeList;
+for(const [property,attribute] of [['ariaLive','aria-live'],['role','role']]){
+  Object.defineProperty(StasisElement.prototype,property,{configurable:true,enumerable:true,
+    get(){return this.getAttribute(attribute);},set(value){if(value===null)this.removeAttribute(attribute);else this.setAttribute(attribute,String(value));}});
+}
 globalThis.Attr = StasisAttr;
 globalThis.NamedNodeMap = StasisNamedNodeMap;
 globalThis.Element = StasisElement;

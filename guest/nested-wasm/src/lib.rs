@@ -140,6 +140,14 @@ unsafe fn function(v:*mut Live,index:usize,caller:*mut std::ffi::c_void)->Result
 #[no_mangle] pub unsafe extern "C" fn sn_func_ref(v:*mut Live,index:usize,caller:*mut std::ffi::c_void)->i32{
     match function(v,index,caller).and_then(|f|func_index(v,f)){Ok(i)=>i,Err(e)=>error(e)}
 }
+// The JS WebAssembly embedding exposes the actual Wasm signature arity
+// even before a function has been called. Read from the typed handle
+// rather than the JS forwarding closure's rest parameter list.
+#[no_mangle] pub unsafe extern "C" fn sn_func_arity(v:*mut Live,index:usize,caller:*mut std::ffi::c_void)->i32{
+    let f=match function(v,index,caller){Ok(f)=>f,Err(e)=>return error(e)};
+    let ty=if caller.is_null(){f.ty(&(*v).store)}else{f.ty(&*caller.cast::<Caller<'_,State>>())};
+    i32::try_from(ty.params().len()).unwrap_or_else(|_|error("Wasm function arity exceeds host range"))
+}
 unsafe fn table(v:*mut Live,index:usize,caller:*mut std::ffi::c_void)->Result<wasmi::Table,Error>{
     let name=(&(*v).names).get(index).ok_or_else(||Error::new("invalid Wasm export index"))?;
     let t=if caller.is_null(){(*v).instance.get_table(&(*v).store,name)}

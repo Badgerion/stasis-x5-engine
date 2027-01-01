@@ -19,7 +19,7 @@ fn nested_engine_memory_globals_imports_cross_node_rust_node(){
       fs.writeFileSync(process.argv[1],e.snapshotFull());e.dispose();
     "#,&[a.to_str().unwrap()]);
     let bytes=std::fs::read(&a).unwrap();let mut e=restore_engine(&[&bytes],None,host_table(vec![]),system_clock()).unwrap();
-    assert_eq!(e.eval("[i.exports.counter.value,i.exports.get(0),i.exports.next(3),log,mem.grow(1),mem.buffer.byteLength]").unwrap(),json!([9,47,15,[9,12],1,131072]));
+    assert_eq!(e.eval("[i.exports.counter.value,i.exports.get(0),i.exports.next(3),log,mem.grow(1),mem.buffer.byteLength,i.exports.put.length,i.exports.trap.length]").unwrap(),json!([9,47,15,[9,12],1,131072,2,0]));
     assert!(e.eval("i.exports.trap()").unwrap_err().message.contains("RuntimeError"));
     assert!(e.eval("i.exports.spin()").unwrap_err().message.to_lowercase().contains("fuel"));
     e.eval("i.exports.put(8,55)").unwrap();
@@ -52,7 +52,7 @@ fn elevated_nested_memory_and_table_refs_cross_node_rust_node() {
     let denied=restore_engine(&[&bytes],None,host_table(vec![]),system_clock()).err().unwrap();
     assert_eq!(denied.code,"nested-wasm-memory-policy-mismatch");
     let mut e=restore_engine_with_nested_wasm_memory(&[&bytes],None,host_table(vec![]),system_clock(),LIMIT).unwrap();
-    assert_eq!(e.eval("[mem.buffer.byteLength,new Uint8Array(mem.buffer)[123456],saved(8),t.get(0)(8),t.get(0)===ti.exports.minus]").unwrap(),json!([22151168,57,9,7,true]));
+    assert_eq!(e.eval("[mem.buffer.byteLength,new Uint8Array(mem.buffer)[123456],saved(8),t.get(0)(8),t.get(0)===ti.exports.minus,saved.length]").unwrap(),json!([22151168,57,9,7,true,1]));
     e.eval("new Uint8Array(mem.buffer)[123456]=89;t.grow(1,saved)").unwrap();
     std::fs::write(&b,e.snapshot_full()).unwrap();e.dispose();
     node(r#"

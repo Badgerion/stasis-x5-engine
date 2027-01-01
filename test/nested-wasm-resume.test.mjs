@@ -13,6 +13,11 @@ test('nested WebAssembly validates, executes, reenters imports, traps, and resto
   assert.equal(e.eval(make+'WebAssembly.validate(moduleBytes)'),true);
   assert.equal(e.eval('WebAssembly.validate(Uint8Array.from([1,2,3]))'),false);
   assert.deepEqual(e.eval('WebAssembly.Module.imports(m)'),[{kind:'function',module:'env',name:'notify'}]);
+  const reference=new WebAssembly.Instance(new WebAssembly.Module(raw),{env:{notify:n=>n}});
+  const names=['next','put','get','spin','trap'];
+  assert.deepEqual(e.eval(`${JSON.stringify(names)}.map(k=>inst.exports[k].length)`),names.map(k=>reference.exports[k].length));
+  assert.equal(e.eval('inst.exports.put.prototype===undefined'),true);
+  assert.throws(()=>e.eval('new inst.exports.put(0,1)'),/TypeError/);
   assert.deepEqual(e.eval('[inst.exports.next(2),inst.exports.counter.value,inst.exports.indirect(5),String(inst.exports.wide(7n))]'),[12,9,15,'4294967303']);
   assert.deepEqual(e.eval('globalThis.old=mem.buffer;new Uint8Array(mem.buffer)[0]=19;inst.exports.put(4,42);[inst.exports.get(0),new Int32Array(mem.buffer)[1],mem.grow(1),old.byteLength,mem.buffer.byteLength,inst.exports.get(0)]'),[19,42,1,0,131072,19]);
   assert.throws(()=>e.eval('inst.exports.trap()'),/RuntimeError:.*unreachable/);
@@ -27,7 +32,7 @@ test('nested WebAssembly validates, executes, reenters imports, traps, and resto
    const e=await restoreEngine(fs.readFileSync(${JSON.stringify(snap)}),{pool:false});
    assert.deepEqual(e.eval('[inst.exports.counter.value,inst.exports.next(3),log,inst.exports.get(4),mem.buffer.byteLength]'),[9,15,[9,12],42,131072]);
    e.eval("inst.exports.counter.value=20");assert.equal(e.eval("inst.exports.next(1)"),24);
-   assert.equal(e.eval('inst.exports.memory===mem'),true);e.dispose();
+   assert.equal(e.eval('inst.exports.memory===mem'),true);assert.deepEqual(e.eval('[inst.exports.put.length,inst.exports.trap.length]'),[2,0]);e.dispose();
   `;
   const p=spawnSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8',timeout:60000});assert.equal(p.status,0,p.stderr);
  }finally{e.dispose();fs.rmSync(dir,{recursive:true,force:true})}
@@ -88,7 +93,7 @@ test('exported funcref table identity, bounded mutation, and captured references
  const init='globalThis.tm=new WebAssembly.Module(Uint8Array.from('+JSON.stringify([...bytes])+'));globalThis.ti=new WebAssembly.Instance(tm);globalThis.refs=ti.exports.refs;globalThis.oldRef=refs.get(0);';
  const e=await createEngine({pool:false}),dir=fs.mkdtempSync(path.join(os.tmpdir(),'stasis-table-'));
  try{
-  assert.deepEqual(e.eval(init+'[refs instanceof WebAssembly.Table,refs.length,oldRef===ti.exports.plus,refs.get(0)===oldRef,refs.get(1),oldRef(8)]'),[true,2,true,true,null,9]);
+  assert.deepEqual(e.eval(init+'[refs instanceof WebAssembly.Table,refs.length,oldRef===ti.exports.plus,refs.get(0)===oldRef,refs.get(1),oldRef(8),oldRef.length]'),[true,2,true,true,null,9,1]);
   assert.deepEqual(e.eval('refs.set(0,ti.exports.minus);[refs.get(0)===ti.exports.minus,refs.get(0)(8),oldRef(8),refs.grow(1,oldRef),refs.get(2)===oldRef]'),[true,7,9,2,true]);
   assert.throws(()=>e.eval('refs.set(1,()=>5)'),/same-instance/);
   e.eval('globalThis.other=new WebAssembly.Instance(tm)');
@@ -99,7 +104,7 @@ test('exported funcref table identity, bounded mutation, and captured references
   const script=`
    import fs from 'node:fs';import assert from 'node:assert/strict';import {restoreEngine} from ${JSON.stringify(new URL('../src/index.js',import.meta.url).href)};
    const e=await restoreEngine(fs.readFileSync(${JSON.stringify(snap)}),{pool:false});
-   assert.deepEqual(e.eval('[refs.length,refs.get(0)===ti.exports.minus,oldRef(9),refs.get(2)===oldRef]'),[3,true,10,true]);
+   assert.deepEqual(e.eval('[refs.length,refs.get(0)===ti.exports.minus,oldRef(9),refs.get(2)===oldRef,oldRef.length]'),[3,true,10,true,1]);
    assert.deepEqual(e.eval('refs.set(0,null);refs.grow(1,ti.exports.minus);[refs.get(0),refs.get(3)(9),oldRef(9)]'),[null,8,10]);
    e.dispose();
   `;

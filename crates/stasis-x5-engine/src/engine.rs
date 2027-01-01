@@ -206,7 +206,23 @@ fn make_instance(host: HostTable, clock: Clock) -> Result<Instance> {
     linker.func_wrap("wasi_snapshot_preview1", "fd_prestat_dir_name", |_: Caller<'_, HostState>, _: i32, _: i32, _: i32| -> i32 { 8 }).map_err(wrap_err)?;
     linker.func_wrap("wasi_snapshot_preview1", "fd_close", |_: Caller<'_, HostState>, _: i32| -> i32 { 0 }).map_err(wrap_err)?;
     linker.func_wrap("wasi_snapshot_preview1", "fd_seek", |_: Caller<'_, HostState>, _: i32, _: i64, _: i32, _: i32| -> i32 { 0 }).map_err(wrap_err)?;
-    linker.func_wrap("wasi_snapshot_preview1", "clock_time_get", |_: Caller<'_, HostState>, _: i32, _: i64, _: i32| -> i32 { 0 }).map_err(wrap_err)?;
+    // QuickJS Date uses WASI CLOCK_REALTIME. Expose only the embedder's
+    // explicit epoch clock, with the same semantics as the Node host.
+    linker.func_wrap("wasi_snapshot_preview1", "clock_time_get", |mut c: Caller<'_, HostState>, id: i32, _: i64, pointer: i32| -> i32 {
+        if id != 0 { return if (1..=3).contains(&id) {58} else {28}; }
+        let Some(memory) = c.get_export("memory").and_then(|e| e.into_memory()) else { return 21; };
+        let offset=pointer as u32 as usize;
+        if offset.checked_add(8).is_none_or(|end| end>memory.data_size(&c)) { return 21; }
+        let Ok(ms)=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (c.data().clock)())) else { return 29; };
+        if !ms.is_finite() || ms<0.0 { return 28; }
+        let whole=ms.floor();
+        // Split the conversion to preserve millisecond boundaries at the
+        // current epoch; reject values beyond the WASI u64 timestamp range.
+        if whole>u64::MAX as f64/1_000_000.0 { return 61; }
+        let Some(ns)=(whole as u64).checked_mul(1_000_000).and_then(|n| n.checked_add(((ms-whole)*1_000_000.0).floor() as u64)) else { return 61; };
+        if memory.write(&mut c,offset,&ns.to_le_bytes()).is_err() { return 21; }
+        0
+    }).map_err(wrap_err)?;
 
     linker.func_wrap("wasi_snapshot_preview1", "environ_get", |_: Caller<'_, HostState>, _: i32, _: i32| -> i32 { 0 }).map_err(wrap_err)?;
     linker.func_wrap("wasi_snapshot_preview1", "environ_sizes_get", |mut c: Caller<'_, HostState>, count: i32, size: i32| -> i32 {

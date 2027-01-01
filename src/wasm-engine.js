@@ -113,7 +113,25 @@ async function makeInstance(slot, options = {}) {
       },
     },
     wasi_snapshot_preview1: {
-      fd_write: () => 0, fd_close: () => 0, fd_prestat_get: () => 8, fd_prestat_dir_name: () => 8, fd_seek: () => 0, clock_time_get: () => 0,
+      fd_write: () => 0, fd_close: () => 0, fd_prestat_get: () => 8, fd_prestat_dir_name: () => 8, fd_seek: () => 0,
+      // QuickJS Date uses WASI CLOCK_REALTIME, not the performance/timer
+      // callback. Supply the embedder's explicit epoch millisecond clock.
+      // Never report success without writing the required u64 nanoseconds.
+      clock_time_get: (id, _precision, pointer) => {
+        if(id!==0)return id>=1&&id<=3?58:28; // NOTSUP / INVAL
+        const offset=pointer>>>0;
+        if(!memory||offset>memory.buffer.byteLength-8)return 21; // FAULT
+        let ms;
+        try{ms=Number(slot.clock());}catch{return 29;} // IO
+        if(!Number.isFinite(ms)||ms<0)return 28;
+        const whole=Math.floor(ms);
+        // Avoid performing the epoch-to-nanos conversion in f64, where
+        // modern epoch timestamps lose enough precision to cross a ms.
+        const ns=BigInt(whole)*1000000n+BigInt(Math.floor((ms-whole)*1000000));
+        if(ns>0xffffffffffffffffn)return 61; // OVERFLOW
+        new DataView(memory.buffer).setBigUint64(offset,ns,true);
+        return 0;
+      },
       environ_get: () => 0,
       environ_sizes_get: (count, size) => {
         const view = new DataView(memory.buffer);
