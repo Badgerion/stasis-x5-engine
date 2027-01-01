@@ -150,8 +150,26 @@ function untilEditor(predicate,limit,label){
  for(let i=0;i<=limit;i++){
   const current=editorState();if(predicate(current))return current;
   if(i===limit)throw new Error(label+' not observed: '+JSON.stringify({...current,value:current.value?.slice(0,160),preview:current.preview.slice(0,250)}));
-  if(i%10===0)console.error('editor wait',label,i,current.width,current.height,current.lines,current.heading);
+  if(i%10===0)console.error('editor wait',label,i,current.width,current.height,current.lines,current.heading,JSON.stringify(editorSubscription()),'stored heading',current.stored?.split('\n')[0]);
   pump();
+ }
+}
+// Monaco's mounted model/view can precede the actual wrapper's passive
+// React subscription to content changes. Observe the real captured app
+// callback without subscribing, firing, or mutating any app state.
+function editorSubscription(){
+ const listeners=engine.eval(`(()=>{const editor=globalThis.monaco?.editor.getEditors()[0],emitter=editor?._onDidChangeModelContent;
+ const refs=Array.isArray(emitter?._listeners)?emitter._listeners:[emitter?._listeners];
+ const appListener=refs.some(ref=>typeof ref?.value==='function'&&String(ref.value).includes('.current||')&&String(ref.value).includes('.current.getValue()'));
+ const timers=globalThis.__stasisTimers||[];return {count:emitter?._size||0,appListener,timers:timers.length,due:timers.filter(t=>t.due<=__stasisNow()).length};})()`);
+ return {...listeners,pressure:engine._inst.ex.stasis_worker_pressure?.()??0};
+}
+function awaitEditorSubscription(){
+ const initial=editorSubscription();console.error('editor subscription at mounted gate',JSON.stringify(initial));
+ for(let i=0;i<=30;i++){
+  const observed=editorSubscription();if(observed.appListener){console.error('editor actual app subscription ready',i,JSON.stringify(observed));return {initial,observed,turns:i};}
+  if(i===30)throw new Error('actual app Monaco change subscription not observed '+JSON.stringify(observed));
+  if(i%5===0)console.error('editor awaiting passive subscription',i,JSON.stringify(observed));pump();
  }
 }
 function edit(markdown,heading,strong){
@@ -190,6 +208,7 @@ try{
   if(editorMode){
     result.editorReady=untilEditor(s=>s.models===1&&s.editors===1&&s.lines>0&&s.width>10&&s.heading==='Welcome to Dillinger',90,'mounted and rendered real Monaco and markdown preview');
     if(fromDraft)for(let i=0;i<5;i++)pump();
+    result.editorSubscription=awaitEditorSubscription();
     engine.eval("globalThis.__dillEditor=monaco.editor.getEditors()[0];globalThis.__dillModel=__dillEditor.getModel();globalThis.__dillNode=__dillEditor.getDomNode();globalThis.__dillPreview=document.querySelector('#preview')");
     result.firstEdit=edit(firstMarkdown,'Stasis editor checkpoint','bold');
   }
