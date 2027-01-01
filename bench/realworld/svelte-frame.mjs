@@ -1,6 +1,6 @@
 // Actual deployed Svelte playground sandbox bootstrap/handshake proof.
 // Capture with prepare.py svelte and probe.mjs svelte freeze on the same
-// build, without opting into the still-unimplemented nested-WASM bundler.
+// build, without enabling the independent full compiler/preview gate.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';

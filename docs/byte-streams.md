@@ -35,6 +35,7 @@ access to only the public version-resolution and package-tarball paths
 needed by that playground (data.jsdelivr.com, registry.npmjs.org,
 pkg.svelte.dev). Real response CORS headers are respected, no credentials
 or external mutations are used, and the cached responses are not committed.
-That test advances past the earlier compiler network failure, but the live
-bundler uses nested WebAssembly; this increment does not imply nested WASM
-execution or complete live-playground parity.
+The live bundler subsequently uses [nested WebAssembly](nested-webassembly.md)
+to execute the actual parser. The separate compiled-preview gate verifies
+the real site's mounted output, cold resumption, and subsequent
+editor-triggered recompilation.

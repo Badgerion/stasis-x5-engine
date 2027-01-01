@@ -97,15 +97,17 @@ with data-only postMessage, no implicit external I/O, and a trusted host
 inspection API. The deployed Svelte playground's actual srcdoc handshake
 is preserved. A separately compiled real Svelte component fixture verifies
 reactive input/clicks and recompiled mounting inside the frame after cold
-restore. The deployed site's own compiler remains an open gate: public
-npm metadata and package tarballs load using the bounded gzip stream path,
-but the bundler invokes its wasm-bindgen parser through WebAssembly.
-Nested WebAssembly is not yet implemented, and no injected compilation
-result substitutes for this missing feature.
+restore. The deployed site's own compiler now uses the in-guest nested WebAssembly
+interpreter for its real wasm-bindgen parser, after retrieving public npm
+metadata and tarballs through the bounded gzip stream path. A full initial
+bundle rendered the real Hello world preview and accepted a click, then
+restored that exact iframe and accepted another click in a fresh process.
+An actual CodeMirror edit then triggered a fresh compilation and rendered
+Hello restored!, whose new counter accepted a click. See [nested WebAssembly](nested-webassembly.md) for the precise feature
+gates and remaining browser-compatibility limits.
 
-Production hardening should proceed independently of full Chromium parity:
-validate the opt-in Hollow perceive/act integration, enforce exact
+Production hardening should proceed within Stasis itself: enforce exact
 snapshot build compatibility and safe rejection of old heaps, measure
-tenant isolation and per-session resource ceilings, expand real-site
-regressions, and preserve the existing fallback. Do not treat this
-alpha coverage as a production-wide browser replacement.
+tenant isolation and per-session resource ceilings, and expand real-site
+regressions. Do not treat this alpha coverage as a production-wide
+Chromium replacement or change downstream Hollow integration prematurely.

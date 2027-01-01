@@ -59,3 +59,29 @@ process after restoring the original nested module/instance. This proves
 genuine execution of the deployed parser, not merely exposing a
 WebAssembly-shaped object. The deploy's separate full compiler/preview
 gate is measured independently.
+
+
+A subsequent live run used the real Svelte playground's original compiler
+worker and srcdoc protocol (the optional same-source native Rust layout
+reference provider was selected for the long public run). The bundler
+produced **Hello world!**, bound input value `world` and `clicks: 0`.
+A real preview click advanced it to 1, then the full 42,403,060-byte
+snapshot preserved the compiler workers, iframe, DOM and live state.
+In a distinctly new OS process, the exact same button object and preview
+state were present before any new tick; a second click advanced it to 2.
+No injected compiler output or host compiler substituted for the public
+site's own Worker. The original authoring model and actual preview
+interaction are distinct from browser-wide pixel/layout parity.
+
+The stronger end-to-end gate also passed. After the cold restore (2,768 ms),
+the original button changed from `clicks: 1` to `clicks: 2`. A genuine
+CodeMirror contenteditable input changed the source initializer from
+`world` to `restored`. The deployed compiler rebuilt through its own
+Worker and parser, and after 115 cooperative turns the Result iframe
+rendered **Hello restored!** with the bound input value `restored` and
+`clicks: 0`. A new button click advanced it to 1. The bounded microtask
+checkpoint reported one recoverable limit during recompilation and the
+next checkpoint continued; no application substitution was used. The
+harness returned `DEPLOYED_COMPILED_PREVIEW_PASS`. This proves real
+compiler-to-preview resumption on the captured deployment; it does not
+claim universal Wasm API, Chromium rendering, or website parity.
