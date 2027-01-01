@@ -400,6 +400,7 @@ function queueMutation(record) {
   const unchanged = record.type === 'attributes' &&
     record.target.getAttribute(record.attributeName) === record.oldValue;
   if (!unchanged && __stasisInLayoutTree(record.target)) __stasisInvalidateLayout();
+  if(!unchanged && typeof globalThis.__stasisFrameMutation==="function") globalThis.__stasisFrameMutation(record);
   // Same-value attribute assignments still produce MutationRecords;
   // layout invalidation is independent of the observation contract.
   for (const observer of __stasisObservers.slice()) {
@@ -625,6 +626,12 @@ class StasisNode extends StasisEventTarget {
   }
   replaceWith() {
     if (!this.parentNode) return;
+    // An explicitly reinserted frame navigates to a fresh child context.
+    // The equivalent insertion of ordinary nodes must not remove itself.
+    if(arguments.length===1 && arguments[0]===this) {
+      if(this.tagName==='IFRAME'){const p=this.parentNode,r=this.nextSibling;p.removeChild(this);p.insertBefore(this,r);}
+      return;
+    }
     this.before.apply(this, arguments);
     this.remove();
   }
@@ -1531,9 +1538,12 @@ class StasisHTMLIFrameElement extends StasisHTMLElement {
   set src(v) { this.setAttribute('src',v); }
   get name() { return this._attrs.name || ''; }
   set name(v) { this.setAttribute('name',v); }
-  // Child browsing contexts are not created implicitly by this engine.
+  get srcdoc() { return this.getAttribute('srcdoc') || ''; }
+  set srcdoc(v) { this.setAttribute('srcdoc',v); }
+  // Supported inline frames are opaque-origin contexts, so no parent DOM
+  // access is ever provided. Unsupported navigations have no live proxy.
   get contentDocument() { return null; }
-  get contentWindow() { return null; }
+  get contentWindow() { return globalThis.__stasisFrameWindow?.(this) || null; }
 }
 class StasisHTMLSlotElement extends StasisHTMLElement {
   get name() { return this._attrs.name || ''; }

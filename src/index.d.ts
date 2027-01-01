@@ -5,6 +5,8 @@ export interface StasisEngine {
   readonly poisoned: boolean;
   loadNativeDocument(html: string, options?: {viewport?: NativeViewport; stylesheets?: Record<string,string>}): unknown;
   eval(code: string): unknown;
+  /** Trusted embedding operation; frame IDs are reported by __stasisFrameIds(). */
+  evalFrame(id:number, code:string):unknown;
   tick(): unknown;
   registerModules(sources: Record<string, string>, base?: string): unknown;
   runScripts(entries: ScriptEntry[], documentUrl?: string): unknown;

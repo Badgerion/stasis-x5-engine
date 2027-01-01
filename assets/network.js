@@ -127,15 +127,172 @@ function __stasisInstallNetworkRealm(workerRealm) {
     if (bytes.length > MAX_BODY) throw new TypeError('Request body exceeds limit');
     return bytes;
   }
+  // Bounded, snapshotable byte-stream subset. Queues, promises and
+  // decompression buffers are guest heap objects, not host handles.
+  const MAX_STREAM_BYTES = 32 * 1024 * 1024, MAX_STREAM_CHUNKS = 4096;
+  function binaryView(value) {
+    if (value instanceof ArrayBuffer) return new Uint8Array(value);
+    if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer,value.byteOffset,value.byteLength);
+    throw new TypeError('Expected binary stream chunk');
+  }
+  function joinBytes(chunks,total) {
+    const out=new Uint8Array(total);let at=0;
+    for(const chunk of chunks){out.set(chunk,at);at+=chunk.length;}return out;
+  }
+  class ReadableStream {
+    constructor(source={}) {
+      if(source.type!==undefined)throw new TypeError('BYOB streams are not implemented');
+      this._source=source;this._queue=[];this._waiting=[];this._queued=0;this._state='open';this._error=null;this._reader=null;this._pulling=false;this._started=false;this._onRead=null;
+      const self=this;
+      this._controller={enqueue(chunk){self._enqueue(chunk)},close(){self._close()},error(e){self._fail(e)},get desiredSize(){return self._state==='open'?MAX_STREAM_BYTES-self._queued:0}};
+      try{this._start=Promise.resolve(source.start?.(this._controller)).then(()=>{this._started=true;this._pull()},e=>this._fail(e));}catch(e){this._fail(e);this._start=Promise.resolve();}
+    }
+    get locked(){return this._reader!==null;}
+    _enqueue(chunk){
+      if(this._state!=='open')throw new TypeError('Stream is not readable');
+      const bytes=binaryView(chunk);
+      if(bytes.byteLength>MAX_STREAM_BYTES||this._queued+bytes.byteLength>MAX_STREAM_BYTES||this._queue.length>=MAX_STREAM_CHUNKS){const err=new RangeError('Stream queue exceeds limit');this._fail(err);throw err;}
+      const copy=bytes.slice();
+      if(this._waiting.length)this._waiting.shift().resolve({value:copy,done:false});
+      else {this._queue.push(copy);this._queued+=copy.length;}
+    }
+    _close(){if(this._state!=='open')return;this._state='closed';if(!this._queue.length)for(const p of this._waiting.splice(0))p.resolve({value:undefined,done:true});}
+    _fail(e){if(this._state!=='open')return;this._state='errored';this._error=e;this._queue=[];this._queued=0;for(const p of this._waiting.splice(0))p.reject(e);}
+    _pull(){
+      if(!this._started||this._pulling||this._state!=='open'||!this._waiting.length||typeof this._source.pull!=='function')return;
+      this._pulling=true;
+      const prior=this._waiting.length;
+      Promise.resolve().then(()=>this._source.pull(this._controller)).then(()=>{this._pulling=false;if(this._waiting.length<prior)this._pull()},e=>{this._pulling=false;this._fail(e)});
+    }
+    _read(){
+      this._onRead?.();
+      if(this._queue.length){const value=this._queue.shift();this._queued-=value.length;return Promise.resolve({value,done:false});}
+      if(this._state==='closed')return Promise.resolve({value:undefined,done:true});
+      if(this._state==='errored')return Promise.reject(this._error);
+      if(this._waiting.length>=MAX_STREAM_CHUNKS)return Promise.reject(new RangeError('Too many pending reads'));
+      return new Promise((resolve,reject)=>{this._waiting.push({resolve,reject});this._pull()});
+    }
+    getReader(options={}){
+      if(options.mode!==undefined||this.locked)throw new TypeError('Stream is locked or unsupported reader mode');
+      const self=this;let released=false;
+      const reader={read(){if(released)return Promise.reject(new TypeError('Reader released'));return self._read();},
+        async cancel(reason){if(released)throw new TypeError('Reader released');return self._cancel(reason);},
+        releaseLock(){if(self._waiting.length)throw new TypeError('Pending reads');released=true;if(self._reader===reader)self._reader=null;}};
+      this._reader=reader;return reader;
+    }
+    async _cancel(reason){this._onRead?.();if(this._state==='errored')throw this._error;this._queue=[];this._queued=0;this._close();await this._source.cancel?.(reason);}
+    cancel(reason){if(this.locked)return Promise.reject(new TypeError('Stream is locked'));return this._cancel(reason);}
+    pipeThrough(transform){
+      if(!transform||!(transform.readable instanceof ReadableStream)||typeof transform.writable?.getWriter!=='function')throw new TypeError('Expected transform stream');
+      const reader=this.getReader(),writer=transform.writable.getWriter();
+      (async()=>{try{while(true){let p=await reader.read();if(p.done)break;await writer.write(p.value);}await writer.close();}catch(e){try{await writer.abort(e)}catch(_){}}finally{reader.releaseLock();writer.releaseLock?.();}})();
+      return transform.readable;
+    }
+  }
+
+  // RFC 1951/1952 gzip member decoding; bounded output and strict trailer
+  // size+CRC verification. No host callbacks, WebAssembly extension or
+  // platform zlib dependency. Huffman tables use reversed wire bit order.
+  const gzipCrcTable=(()=>{
+    const table=new Uint32Array(256);
+    for(let i=0;i<256;i++){let c=i;for(let j=0;j<8;j++)c=c&1?(c>>>1)^0xedb88320:c>>>1;table[i]=c;}
+    return table;
+  })();
+  function gzipCrc(bytes,start,end){let c=0xffffffff;for(let i=start;i<end;i++)c=(c>>>8)^gzipCrcTable[(c^bytes[i])&255];return (c^0xffffffff)>>>0;}
+  function gunzip(input) {
+    const bad=()=>{throw new TypeError('Invalid or truncated gzip data')};
+    const n=input.length;let pos=0,count=0,out=new Uint8Array(Math.min(MAX_STREAM_BYTES,Math.max(1024,n*2)));
+    if(n<18)bad();
+    const need=k=>{if(pos+k>n)bad()};
+    const u16=()=>{need(2);const v=input[pos]|input[pos+1]<<8;pos+=2;return v;};
+    const u32=()=>{need(4);const v=(input[pos]|input[pos+1]<<8|input[pos+2]<<16|input[pos+3]<<24)>>>0;pos+=4;return v;};
+    function grow(add){const need=count+add;if(need>MAX_STREAM_BYTES)throw new RangeError('Decompressed data exceeds 32 MiB');if(need>out.length){let next=new Uint8Array(Math.min(MAX_STREAM_BYTES,Math.max(need,out.length*2)));next.set(out.subarray(0,count));out=next;}}
+    const lengths=[3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+    const distances=[1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+    function table(lens){
+      const sizes=new Uint16Array(16),next=new Uint16Array(16);let max=0;
+      for(const len of lens){if(len>15)bad();if(len){sizes[len]++;max=Math.max(max,len)}}
+      if(!max)return {max:0,values:null};
+      let available=1,code=0;
+      for(let len=1;len<=max;len++){available=available*2-sizes[len];if(available<0)bad();code=(code+(sizes[len-1]||0))<<1;next[len]=code;}
+      const values=new Uint32Array(1<<max);
+      for(let sym=0;sym<lens.length;sym++){const len=lens[sym];if(!len)continue;let code=next[len]++,rev=0;for(let b=0;b<len;b++){rev=(rev<<1)|(code&1);code>>>=1;}for(let i=rev;i<values.length;i+=1<<len)values[i]=(sym<<4)|len;}
+      return {max,values};
+    }
+    const literalFixed=table(Array.from({length:288},(_,i)=>i<144?8:i<256?9:i<280?7:8));
+    const distFixed=table(new Array(32).fill(5));
+    while(pos<n) {
+      const head=pos;need(10);if(input[pos++]!==31||input[pos++]!==139||input[pos++]!==8)bad();const flag=input[pos++];if(flag&0xe0)bad();pos+=6;
+      if(flag&4){const extra=u16();need(extra);pos+=extra;}
+      for(const mask of [8,16])if(flag&mask){do{need(1);}while(input[pos++]!==0);}
+      if(flag&2){const crc=gzipCrc(input,head,pos)&65535;if(u16()!==crc)bad();}
+      const memberStart=count;
+      let bits=0,hold=0;
+      function fill(k){while(bits<k){if(pos===n)bad();hold|=input[pos++]<<bits;bits+=8;}}
+      function take(k){if(!k)return 0;fill(k);const v=hold&((1<<k)-1);hold>>>=k;bits-=k;return v;}
+      function symbol(t){if(!t.max)bad();fill(t.max);const v=t.values[hold&((1<<t.max)-1)],len=v&15;if(!len)bad();hold>>>=len;bits-=len;return v>>>4;}
+      function align(){const drop=bits&7;hold>>>=drop;bits-=drop;}
+      let final;
+      do {
+        final=take(1);const kind=take(2);
+        if(kind===0){align();const len=take(16),inv=take(16);if((len^65535)!==inv)bad();grow(len);for(let i=0;i<len;i++)out[count++]=take(8);continue;}
+        let lt,dt;
+        if(kind===1){lt=literalFixed;dt=distFixed;}
+        else if(kind===2){
+          const hlit=take(5)+257,hdist=take(5)+1,hclen=take(4)+4;if(hlit>286||hdist>32)bad();
+          const codeOrder=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+          const cl=new Uint8Array(19);for(let j=0;j<hclen;j++)cl[codeOrder[j]]=take(3);const ct=table(cl),lens=[];
+          while(lens.length<hlit+hdist){let c=symbol(ct);if(c<16){lens.push(c);continue;}let rep,val;if(c===16){if(!lens.length)bad();rep=take(2)+3;val=lens[lens.length-1];}else if(c===17){rep=take(3)+3;val=0;}else if(c===18){rep=take(7)+11;val=0;}else bad();if(lens.length+rep>hlit+hdist)bad();while(rep--)lens.push(val);}
+          if(!lens[256])bad();lt=table(lens.slice(0,hlit));dt=table(lens.slice(hlit));
+        } else bad();
+        while(true){const sym=symbol(lt);if(sym<256){grow(1);out[count++]=sym;continue;}if(sym===256)break;const l=sym-257;if(l<0||l>=lengths.length)bad();
+          const len=lengths[l]+take(l<8||l===28?0:((l-4)>>>2));const d=symbol(dt);if(d>=30)bad();const dist=distances[d]+take(d<4?0:(d>>>1)-1);
+          if(dist>count-memberStart)bad();grow(len);for(let i=0;i<len;i++){out[count]=out[count-dist];count++;}
+        }
+      }while(!final);
+      align();pos-=bits>>>3; // bytes fetched ahead by the lookup table belong to trailer
+      const crc=u32(),size=u32();if(size!==((count-memberStart)>>>0)||crc!==gzipCrc(out,memberStart,count))bad();
+    }
+    return out.slice(0,count);
+  }
+  class DecompressionStream {
+    constructor(format){
+      if(format!=='gzip')throw new TypeError('Only bounded gzip decompression is supported');
+      let controller,locked=false,closed=false,total=0,chunks=[];
+      this.readable=new ReadableStream({start(c){controller=c;}});
+      const readable=this.readable;
+      this.writable={get locked(){return locked},getWriter(){
+        if(locked)throw new TypeError('Writer locked');locked=true;
+        return {async write(value){if(closed)throw new TypeError('Writer closed');const v=binaryView(value);if(total+v.byteLength>MAX_STREAM_BYTES||chunks.length>=MAX_STREAM_CHUNKS)throw new RangeError('Compressed stream exceeds limit');chunks.push(v.slice());total+=v.byteLength;},
+          async close(){if(closed)throw new TypeError('Writer closed');closed=true;await readable._start;try{const decoded=gunzip(joinBytes(chunks,total));chunks=[];controller.enqueue(decoded);controller.close();}catch(e){chunks=[];controller.error(e);throw e;}},
+          async abort(reason){closed=true;chunks=[];await readable._start;controller.error(reason);},
+          releaseLock(){locked=false;}};
+      }};
+    }
+  }
+  async function consumeStream(stream){
+    if(stream.locked)throw new TypeError('Body stream is locked');const r=stream.getReader(),chunks=[];let total=0;
+    try{while(true){const p=await r.read();if(p.done)break;const b=binaryView(p.value);if(total+b.length>MAX_STREAM_BYTES||chunks.length>=MAX_STREAM_CHUNKS)throw new RangeError('Stream body exceeds limit');chunks.push(b);total+=b.length;}return joinBytes(chunks,total);}catch(e){try{await r.cancel(e)}catch(_){}throw e;}finally{r.releaseLock();}
+  }
+
   class Body {
-    _consume() {
+    get body() {
+      if(!this._bodyStream&&this._bytes!==null){
+        const bytes=Uint8Array.from(this._bytes),self=this;
+        this._bodyStream=new ReadableStream({start(c){c.enqueue(bytes);c.close();}});
+        this._bodyStream._onRead=()=>{self.bodyUsed=true;};
+      }
+      return this._bodyStream||null;
+    }
+    async _consume() {
       if (this.bodyUsed) throw new TypeError('Body already consumed');
+      if(this._bodyStream){if(this._bodyStream.locked)throw new TypeError('Body stream is locked');this.bodyUsed=true;return consumeStream(this._bodyStream);}
       if (this._bytes !== null) this.bodyUsed = true;
       return this._bytes || [];
     }
-    async text() { return decode(this._consume()); }
+    async text() { return decode(await this._consume()); }
     async json() { return JSON.parse(await this.text()); }
-    async arrayBuffer() { return Uint8Array.from(this._consume()).buffer; }
+    async arrayBuffer() { const bytes=await this._consume();return bytes instanceof Uint8Array?bytes.buffer:Uint8Array.from(bytes).buffer; }
   }
   class Request extends Body {
     constructor(input, options) {
@@ -152,7 +309,7 @@ function __stasisInstallNetworkRealm(workerRealm) {
       if (!['omit', 'same-origin', 'include'].includes(this.credentials) || !['cors', 'same-origin'].includes(this.mode) || !['follow', 'error', 'manual'].includes(this.redirect)) throw new TypeError('Unsupported request policy');
       this.signal = options.signal == null ? (previous ? previous.signal : new AbortController().signal) : options.signal;
       if (!(this.signal instanceof AbortSignal)) throw new TypeError('Signal must be an AbortSignal');
-      if (previous && previous.bodyUsed && options.body === undefined) throw new TypeError('Body already consumed');
+      if (previous && (previous.bodyUsed||previous._bodyStream?.locked) && options.body === undefined) throw new TypeError('Body already consumed');
       this._bytes = options.body !== undefined ? bodyBytes(options.body, this.headers)
         : previous && previous._bytes !== null ? previous._bytes.slice() : null;
       if (/^(GET|HEAD)$/.test(this.method) && this._bytes !== null) throw new TypeError('GET and HEAD cannot carry a body');
@@ -168,14 +325,18 @@ function __stasisInstallNetworkRealm(workerRealm) {
       if ([204, 205, 304].includes(this.status) && body != null) throw new TypeError('Null-body response status');
       this.statusText = String(init.statusText || '');
       this.headers = new Headers(init.headers);
-      this._bytes = bodyBytes(body, this.headers);
+      this._bodyStream=body instanceof ReadableStream?body:null;
+      if(this._bodyStream?.locked)throw new TypeError('Body stream is locked');
+      this._bytes=this._bodyStream?null:bodyBytes(body, this.headers);
+      if(this._bodyStream){const self=this;this._bodyStream._onRead=()=>{self.bodyUsed=true;};}
       this.url = ''; this.redirected = false; this.type = 'default'; this.bodyUsed = false;
     }
     get ok() { return this.status >= 200 && this.status < 300; }
     clone() {
-      if (this.bodyUsed) throw new TypeError('Body already consumed');
+      if (this.bodyUsed || this._bodyStream?.locked) throw new TypeError('Body already consumed or locked');
+      if(this._bodyStream && this._bytes===null)throw new TypeError('Cloning streaming responses is not implemented');
       const r = Object.create(Response.prototype);
-      Object.assign(r, this, { headers: new Headers(this.headers), _bytes: this._bytes === null ? null : this._bytes.slice() });
+      Object.assign(r, this, { headers: new Headers(this.headers), _bodyStream:null, _bytes: this._bytes === null ? null : this._bytes.slice() });
       return r;
     }
     static json(data, init) {
@@ -433,7 +594,7 @@ function __stasisInstallNetworkRealm(workerRealm) {
     XMLHttpRequest[name]=state; XMLHttpRequest.prototype[name]=state;
   }
 
-  Object.assign(globalThis, {Headers,Request,Response,AbortSignal,AbortController,XMLHttpRequest,fetch:requestFetch});
+  Object.assign(globalThis, {Headers,Request,Response,ReadableStream,DecompressionStream,AbortSignal,AbortController,XMLHttpRequest,fetch:requestFetch});
   if (typeof globalThis.TextEncoder==='undefined') globalThis.TextEncoder=class TextEncoder { encode(s=''){return Uint8Array.from(utf8(s));} };
   if (typeof globalThis.TextDecoder==='undefined') globalThis.TextDecoder=class TextDecoder { decode(b){return b===undefined?'':decode(Array.from(b instanceof ArrayBuffer?new Uint8Array(b):new Uint8Array(b.buffer,b.byteOffset,b.byteLength)));} };
   // The worker realm only receives its private result delivery primitive.

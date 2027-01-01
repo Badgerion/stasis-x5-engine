@@ -66,6 +66,7 @@
       const lo = offset(start,bytes.length,0), hi = Math.max(lo,offset(end,bytes.length,bytes.length));
       return new Blob([bytes.subarray(lo,hi)],{type});
     }
+    stream() { const bytes=ownBytes(this).bytes;return new ReadableStream({start(c){c.enqueue(bytes);c.close();}}); }
     async arrayBuffer() { return typedArraySlice.call(ownBytes(this).bytes).buffer; }
     async bytes() { return typedArraySlice.call(ownBytes(this).bytes); }
     async text() { return decoder.decode(ownBytes(this).bytes); }
