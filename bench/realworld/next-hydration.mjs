@@ -8,8 +8,8 @@ import {spawnSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 import {createEngine,restoreEngine,moduleResolverHostEntry,NetworkPolicy} from '../../src/index.js';
 
-const phase=process.argv[2]||'freeze';
-if(!['freeze','restore'].includes(phase))throw new Error('Expected freeze or restore');
+const phase=process.argv[2]||'freeze',sandpackDiagnostic=process.argv.includes('--sandpack-diagnostic');
+if(!['freeze','restore'].includes(phase)||sandpackDiagnostic&&phase!=='freeze')throw new Error('Expected freeze or restore (diagnostic freeze only)');
 const dir=path.resolve('realworld-results','react');
 const manifest=JSON.parse(fs.readFileSync(path.join(dir,'input.json'),'utf8'));
 const page=new URL(manifest.url),policy=new NetworkPolicy(page.href,'react-next-hydration');
@@ -81,6 +81,29 @@ function until(predicate,limit,label){
   pump();
  }
 }
+
+// This records the upstream hydration boundary, not a successful Sandpack
+// execution. No framework state is changed by host evaluation: the only
+// interactions are scrollIntoView and the actual Show Details button.
+function sandboxState(){
+ return engine.eval(`(()=>{
+   const root=document.getElementById('__next'),key=Object.keys(root).find(k=>k.startsWith('__reactContainer'));
+   const node=root[key],fiber=node?.stateNode?.current||node,tags={},stack=[fiber];let count=0,dehydrated=0;
+   while(stack.length&&count<100000){const f=stack.pop();if(!f)continue;count++;tags[f.tag]=(tags[f.tag]||0)+1;if(f.memoizedState?.dehydrated)dehydrated++;if(f.sibling)stack.push(f.sibling);if(f.child)stack.push(f.child)}
+   return {count,dehydrated,pending:fiber?.stateNode?.pendingLanes??null,suspended:fiber?.stateNode?.suspendedLanes??null,
+    frameInfo:Array.from(document.querySelectorAll('iframe[title="Sandbox Preview"]')).map(f=>({src:f.getAttribute('src'),sandbox:f.getAttribute('sandbox'),hydrated:Object.keys(f).some(k=>k.startsWith('__reactFiber$'))})),
+    visibleObserverCount:__stasisLayoutObservers.filter(o=>o instanceof IntersectionObserver&&o.rootMargin.includes('1400px')).length};
+ })()`);
+}
+function diagnoseSandpack(){
+ const before=sandboxState();
+ engine.eval(`document.querySelector('iframe[title="Sandbox Preview"]')?.scrollIntoView()`);
+ const click=engine.eval(`(()=>{const b=Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='Show Details');if(!b)return false;b.click();return true})()`);
+ for(let i=0;i<20;i++)pump();
+ result.sandpack={before,after:sandboxState(),clicked:click};
+ result.result='SANDPACK_DIAGNOSTIC_NOT_PROVEN';
+}
+
 const expectedHeading="State: A Component's Memory";
 try{
  if(phase==='freeze'){
@@ -92,6 +115,7 @@ try{
   engine.eval("document.readyState='interactive';document.dispatchEvent(new Event('DOMContentLoaded',{bubbles:true}));document.readyState='complete';window.dispatchEvent(new Event('load'))");
   result.ready=until(s=>s.rootHydrated&&s.darkHydrated&&s.heading===expectedHeading&&s.themeButtons,18,'React hydration');
   assert.equal(result.ready.dark,false,'fresh anonymous default theme');
+  if(sandpackDiagnostic){diagnoseSandpack();}else{
   engine.eval(`globalThis.__nextProofRoot=document.getElementById('__next');globalThis.__nextProofRouter=window.next.router;
     globalThis.__nextProofDark=document.querySelector('button[aria-label="Use Dark Mode"]');globalThis.__nextProofLight=document.querySelector('button[aria-label="Use Light Mode"]');
     __nextProofDark.click()`);
@@ -100,6 +124,7 @@ try{
   // runtime is not required or purported to mount during this gate.
   const bytes=engine.snapshotFull();fs.writeFileSync(path.join(dir,'next-snapshot.bin'),bytes);
   result.snapshotBytes=bytes.length;result.result='NEXT_DARK_THEME_FROZEN';
+  }
  }else{
   const bytes=fs.readFileSync(path.join(dir,'next-snapshot.bin'));
   const before=JSON.parse(fs.readFileSync(path.join(dir,'next-freeze.json'),'utf8'));
@@ -131,6 +156,6 @@ try{
   try{result.logs=engine.eval('__nextProofLogs||[]');result.rejections=engine.eval("__stasisTakeUnhandledRejections().rejections.map(x=>String(x.reason))")}catch{}
   engine.dispose();
  }
- fs.writeFileSync(path.join(dir,'next-'+phase+'.json'),JSON.stringify(result,null,2));
+ fs.writeFileSync(path.join(dir,sandpackDiagnostic?'sandpack-diagnostic.json':'next-'+phase+'.json'),JSON.stringify(result,null,2));
  console.log(JSON.stringify(result));
 }

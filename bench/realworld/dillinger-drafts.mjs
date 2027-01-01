@@ -7,9 +7,9 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import assert from 'node:assert/strict';
-import {createEngine,restoreEngine,moduleResolverHostEntry,NetworkPolicy} from '../../src/index.js';
+import {createEngine,restoreEngine,moduleResolverHostEntry,classicWorkerImportHostEntry,NetworkPolicy} from '../../src/index.js';
 
-const phase=process.argv[2]||'freeze',editorMode=process.argv.includes('--editor'),prefix=editorMode?'editor':'draft';
+const phase=process.argv[2]||'freeze',fromDraft=process.argv.includes('--editor-from-draft'),editorMode=fromDraft||process.argv.includes('--editor'),prefix=fromDraft?'editor-after-draft':editorMode?'editor':'draft';
 if(!['freeze','restore'].includes(phase))throw new Error('Expected freeze or restore');
 const dir=path.resolve('realworld-results','markdown');
 const manifest=JSON.parse(fs.readFileSync(path.join(dir,'input.json'),'utf8'));
@@ -17,12 +17,14 @@ const page=new URL(manifest.url),policy=new NetworkPolicy(page.href,'dillinger-d
 policy.allowWorkerNetwork();policy.allowCorsOrigin('https://cdn.jsdelivr.net');
 const result={phase,pid:process.pid,url:page.href,editorMode,modules:[],network:[],result:'NOT_PROVEN'};
 const helper=process.env.STASIS_REALWORLD_NATIVE_LAYOUT_HELPER;
-const layoutProvider=helper?((tree,viewport,extras)=>{const q=spawnSync(helper,[],{input:JSON.stringify([tree,viewport,extras]),maxBuffer:64*1024*1024,timeout:20000});if(q.status!==0)throw new Error('native layout helper failed: '+String(q.stderr));const d=JSON.parse(q.stdout);if(d.e)throw new Error(d.e);return d.v;}):undefined;
+const layoutTimeout=Number(process.env.STASIS_REALWORLD_LAYOUT_TIMEOUT_MS||20000);
+assert.ok(Number.isSafeInteger(layoutTimeout)&&layoutTimeout>=1000&&layoutTimeout<=120000,'invalid optional native helper timeout');
+const layoutProvider=helper?((tree,viewport,extras)=>{const q=spawnSync(helper,[],{input:JSON.stringify([tree,viewport,extras]),maxBuffer:64*1024*1024,timeout:layoutTimeout});if(q.status!==0)throw new Error('native layout helper failed: '+String(q.error||q.stderr));const d=JSON.parse(q.stdout);if(d.e)throw new Error(d.e);return d.v;}):undefined;
 result.layoutProvider=helper?'same-source-native-helper':'portable-native-wasm';
 const sources=new Map(manifest.entries.filter(e=>e.src&&e.code).map(e=>[e.src,e.code]));
 const hash=u=>createHash('sha256').update(u).digest('hex');
 function allowed(url){try{const u=new URL(url);return u.protocol==='https:'&&(u.origin===page.origin||(u.origin==='https://cdn.jsdelivr.net'&&u.pathname.startsWith('/npm/monaco-editor@0.55.1/min/vs/')))&&!u.username&&!u.password}catch{return false}}
-const host=moduleResolverHostEntry(url=>{
+function capturedScriptSource(url){
  if(!allowed(url)||result.modules.length>=96)return null;
  if(sources.has(url))return sources.get(url);
  const file=path.join(dir,hash(url));
@@ -34,7 +36,12 @@ const host=moduleResolverHostEntry(url=>{
  result.modules.push({url,bytes:data?.length||0,status:data?'ok':'unavailable'});
  if(!data)return null;
  const text=data.toString();sources.set(url,text);return text;
-});
+}
+const workerScript='https://cdn.jsdelivr.net/npm/monaco-editor@0.55.1/min/vs/assets/editor.worker-Be8ye1pW.js';
+const host={
+ ...moduleResolverHostEntry(capturedScriptSource),
+ ...classicWorkerImportHostEntry(page.href,[workerScript],url=>capturedScriptSource(url))
+};
 let engine;
 function pump(){
  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30);
@@ -140,6 +147,13 @@ function edit(markdown,heading,strong){
 }
 try{
  if(phase==='freeze'){
+  if(fromDraft){
+   const before=JSON.parse(fs.readFileSync(path.join(dir,'draft-freeze.json'),'utf8'));
+   engine=await restoreEngine(fs.readFileSync(path.join(dir,'draft-snapshot.bin')),{host,pool:false,layoutProvider});
+   assert.deepEqual(state(),before.draft.saved);
+   assert.equal(engine.eval("Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='New Document')===__draftNew"),true);
+   result.initialDraftRestored=true;
+  }else{
   engine=await createEngine({host,pool:false,layoutProvider});
   engine.loadNativeDocument(fs.readFileSync(manifest.html,'utf8'),{viewport:{width:1280,height:800},stylesheets:manifest.styles});
   engine.configureNetwork(policy);
@@ -149,8 +163,10 @@ try{
   result.ready=until(s=>s.newButtonHydrated&&s.names.length===1&&s.editTitle,90,'Dillinger hydrated document manager');
   engine.eval("globalThis.__draftNew=Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='New Document')");
   result.draft=draft('Stasis first draft.md',2);
+  }
   if(editorMode){
     result.editorReady=untilEditor(s=>s.models===1&&s.editors===1&&s.lines>0&&s.width>10&&s.heading==='Welcome to Dillinger',90,'mounted and rendered real Monaco and markdown preview');
+    if(fromDraft)for(let i=0;i<5;i++)pump();
     engine.eval("globalThis.__dillEditor=monaco.editor.getEditors()[0];globalThis.__dillModel=__dillEditor.getModel();globalThis.__dillNode=__dillEditor.getDomNode();globalThis.__dillPreview=document.querySelector('#preview')");
     result.firstEdit=edit(firstMarkdown,'Stasis editor checkpoint','bold');
   }

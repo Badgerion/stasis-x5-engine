@@ -93,3 +93,16 @@ export interface ScriptEntry {
   code?: string | null; reason?: string;
 }
 export declare function moduleResolverHostEntry(resolver: (url: string) => string | null | undefined): Record<string, (...args: any[]) => unknown>;
+
+/** Explicit host authorization of canonical external HTTPS classic worker script URLs.
+ * Resolver supplies script text; the engine does not perform network requests. */
+export declare function classicWorkerImportHostEntry(documentUrl: string, allowedUrls: readonly string[], resolver: (url: string) => string | null | undefined): Record<string, (...args: any[]) => unknown>;
+/** Explicit public, anonymous document capture; no redirect or implicit fetch. */
+export interface FrameDocumentCapture {
+  url: string; status: 200; headers: [string,string][]; html: string;
+  allowScripts?: boolean;
+  /** Exact absolute URL -> source text. Every entry must be host-approved. */
+  resources?: Record<string,string>;
+  stylesheets?: Record<string,string>;
+}
+export declare function frameResolverHostEntry(allowedDocumentUrls: string[], resolver: (url:string)=>FrameDocumentCapture|null|undefined): Record<string,(...args:any[])=>unknown>;

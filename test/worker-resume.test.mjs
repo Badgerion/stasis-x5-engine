@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createEngine, restoreEngine, moduleResolverHostEntry, createPool, createBaseImage } from '../src/index.js';
+import { createEngine, restoreEngine, moduleResolverHostEntry, classicWorkerImportHostEntry, NetworkPolicy, createPool, createBaseImage } from '../src/index.js';
 
 const base='https://worker.example/app/';
 async function tab(options={}) {
@@ -207,4 +207,91 @@ test('dedicated WorkerGlobalScope has realm-local identity and EventTarget seman
   assert.deepEqual(e.eval('scopeMessages'),[expected,{...expected,count:2}]);
   assert.equal(e.eval('typeof WorkerGlobalScope'),'undefined');
  }finally{e.dispose()}
+});
+
+test('cross-origin classic worker imports require narrow host permission independent of module registry and CORS',async()=>{
+ const script='https://cdn.example/pinned/worker.js',other='https://cdn.example/pinned/other.js';
+ const source="globalThis.count=(globalThis.count||0)+1;";
+ const hits=[],ordinary=[];
+ const host={...moduleResolverHostEntry(u=>{ordinary.push(u);return source}),
+  ...classicWorkerImportHostEntry(base,[script],u=>{hits.push(u);return source})};
+ const e=await tab({host,clock:()=>0,pool:false});
+ try{
+  e.configureNetwork(new NetworkPolicy(base,'classic-host').allowWorkerNetwork().allowCorsOrigin('https://cdn.example'));
+  e.registerModules({[other]:"globalThis.forbidden=true;"},base);
+  const workerCode=`onmessage=async({data:x})=>{
+   if(x==='esm'){try{await import(${JSON.stringify(script)});postMessage('esm leaked')}catch(err){postMessage('esm denied')}return}
+   if(x==='fetch'){fetch(${JSON.stringify(script)}).then(()=>postMessage('fetch allowed'),()=>postMessage('fetch denied'));return}
+   try{importScripts(x);postMessage(['ok',count,typeof forbidden,typeof document,typeof __stasisResolveClassicWorkerImport]);}
+   catch(err){postMessage(['denied',err.name]);}
+  }`;
+  e.eval(`globalThis.events=[];globalThis.w=new Worker(URL.createObjectURL(new Blob([${JSON.stringify(workerCode)}])));w.onmessage=e=>events.push(e.data)`);
+  for(const address of [script,other,script+'?x=1',script+'#hash','http://cdn.example/pinned/worker.js','https://cdn.example.evil/pinned/worker.js','esm']){
+   e.eval('w.postMessage('+JSON.stringify(address)+')');tick(e,4);
+  }
+  assert.deepEqual(e.eval('events'),[['ok',1,'undefined','undefined','undefined'],...Array(5).fill(['denied','TypeError']),'esm denied']);
+  assert.deepEqual(hits,[script]);assert.deepEqual(ordinary,[]);
+  assert.deepEqual(e.pendingNetwork(),[],'script capability does not create network leases');
+  assert.equal(e.eval('typeof __stasisResolveClassicWorkerImport'),'undefined');
+  assert.equal(e.eval(`__stasisWorkerClassicSourceGateway(${JSON.stringify(base)},${JSON.stringify(script)})`),null);
+  // Prototype poisoning cannot forge native callback argument serialization.
+  e.eval("Array.prototype.toJSON=function(){return ['https://other.example/', 'https://evil.example/']}");
+  e.eval('w.postMessage('+JSON.stringify(script)+')');tick(e,4);
+  e.eval('delete Array.prototype.toJSON');
+  assert.deepEqual(e.eval('events.at(-1)'),['ok',2,'undefined','undefined','undefined']);
+  assert.deepEqual(hits,[script,script]);
+  assert.throws(()=>e.eval('new Worker('+JSON.stringify(script)+')'),/Cross-origin worker resource denied/);
+  assert.throws(()=>host.__stasisResolveClassicWorkerImport(base,'https://user:password@cdn.example/pinned/worker.js'));
+  assert.throws(()=>host.__stasisResolveClassicWorkerImport(base,script+'#not-exact'));
+  assert.equal(host.__stasisResolveClassicWorkerImport('https://different.example/w.js',script),null);
+ }finally{e.dispose();}
+ const noHost=await tab({host:moduleResolverHostEntry(()=>source),pool:false,clock:()=>0});
+ try{
+  noHost.configureNetwork(new NetworkPolicy(base,'deny').allowCorsOrigin('https://cdn.example'));
+  noHost.registerModules({[script]:source},base);
+  noHost.eval(`globalThis.events=[];const b=new Blob([${JSON.stringify(`try{importScripts(${JSON.stringify(script)});postMessage('leak')}catch(e){postMessage(e.name)}`)}]);const w=new Worker(URL.createObjectURL(b));w.onmessage=e=>events.push(e.data)`);
+  tick(noHost,4);assert.deepEqual(noHost.eval('events'),['TypeError']);
+ }finally{noHost.dispose();}
+});
+
+test('worker import permission is rechecked after cold restore, including already imported external URLs',async()=>{
+ const script='https://cdn.example/pinned/worker.js',next='https://cdn.example/pinned/next.js';
+ const host=classicWorkerImportHostEntry(base,[script],()=> 'globalThis.imported=(globalThis.imported||0)+1;');
+ let e=await tab({host,clock:()=>0,pool:false});
+ try{
+  const workerCode=`importScripts(${JSON.stringify(script)});onmessage=({data:x})=>{
+    if(x==='state'){postMessage(imported);return}
+    try{importScripts(x);postMessage(imported)}catch(err){postMessage(err.name)}
+  }`;
+  e.eval(`globalThis.events=[];globalThis.w=new Worker(URL.createObjectURL(new Blob([${JSON.stringify(workerCode)}])));w.onmessage=e=>events.push(e.data);w.postMessage('state')`);
+  tick(e,4);assert.deepEqual(e.eval('events'),[1]);
+  const snap=e.snapshotFull();e.dispose();
+  let resolverCalls=0;
+  // Same host binding identity, new narrow policy. The already-executed
+  // script state is retained, but a future import cannot use stale grants.
+  e=await restoreEngine(snap,{host:classicWorkerImportHostEntry(base,[next],()=>{resolverCalls++;return 'globalThis.imported+=10;'}),clock:()=>0,pool:false});
+  for(const address of ['state',script,next]){
+   e.eval('w.postMessage('+JSON.stringify(address)+')');tick(e,4);
+  }
+  assert.deepEqual(e.eval('events'),[1,1,'TypeError',11]);
+  assert.equal(resolverCalls,1);
+ }finally{e.dispose();}
+});
+
+test('classic worker import attempt limit survives snapshots and module workers have no classic capability',async()=>{
+ const script='https://cdn.example/pinned/worker.js';let hits=0;
+ const host=classicWorkerImportHostEntry(base,[script],()=>{hits++;return 'globalThis.ran=(globalThis.ran||0)+1;'});
+ let e=await tab({host,pool:false,clock:()=>0});
+ try{
+  const work=`onmessage=({data:n})=>{let ok=0,error=null;for(let i=0;i<n;i++){try{importScripts(${JSON.stringify(script)});ok++;}catch(e){error=e.name;break;}}postMessage([ok,error,globalThis.ran||0]);}`;
+  e.eval(`globalThis.events=[];globalThis.w=new Worker(URL.createObjectURL(new Blob([${JSON.stringify(work)}])));w.onmessage=e=>events.push(e.data);w.postMessage(250)`);
+  tick(e,4);assert.deepEqual(e.eval('events'),[[250,null,250]]);
+  const snap=e.snapshotFull();e.dispose();e=await restoreEngine(snap,{host,clock:()=>0,pool:false});
+  e.eval('w.postMessage(10)');tick(e,4);
+  assert.deepEqual(e.eval('events'),[[250,null,250],[6,'RangeError',256]]);assert.equal(hits,256);
+  register(e,{'mod.js':"postMessage([typeof __stasisWorkerClassicRead,typeof __stasisWorkerClassicResolve]);try{importScripts('https://cdn.example/pinned/worker.js')}catch(e){postMessage(e.name)};"});
+  e.eval("const mw=new Worker('mod.js',{type:'module'});mw.onmessage=e=>events.push(e.data)");tick(e,5);
+  assert.deepEqual(e.eval('events.slice(-2)'),[['undefined','undefined'],'TypeError']);
+  assert.equal(hits,256);
+ }finally{e.dispose();}
 });

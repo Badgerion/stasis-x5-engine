@@ -401,7 +401,7 @@ function queueMutation(record) {
   const unchanged = record.type === 'attributes' &&
     record.target.getAttribute(record.attributeName) === record.oldValue;
   if (!unchanged && __stasisInLayoutTree(record.target)) __stasisInvalidateLayout();
-  if(!unchanged && typeof globalThis.__stasisFrameMutation==="function") globalThis.__stasisFrameMutation(record);
+  if((!unchanged||record.type==='attributes'&&record.target.tagName==='IFRAME'&&record.attributeName==='src'&&!record.target.hasAttribute('srcdoc')) && typeof globalThis.__stasisFrameMutation==="function") globalThis.__stasisFrameMutation(record);
   // Same-value attribute assignments still produce MutationRecords;
   // layout invalidation is independent of the observation contract.
   for (const observer of __stasisObservers.slice()) {
@@ -1439,7 +1439,7 @@ class StasisElement extends StasisNode {
     value = String(value);
     const old = name in this._attrs ? this._attrs[name] : null;
     this._attrs[name] = value;
-    if (!this.ownerDocument?._detached && name.startsWith('on') && __stasisHandlerEvents.includes(name.slice(2))) {
+    if (globalThis.__stasisFrameScriptAllowed!==false && !this.ownerDocument?._detached && name.startsWith('on') && __stasisHandlerEvents.includes(name.slice(2))) {
       // Compile content attributes in the guest realm; never execute until dispatch.
       try { setHandlerImpl(this,name.slice(2),new Function('event',value)); }
       catch (_) { setHandlerImpl(this,name.slice(2),null); }
@@ -3886,7 +3886,7 @@ function __stasisPrepareDynamicScript(script) {
   // Marked parser/fragment scripts use the host's explicit runScripts path.
   // A connected script created via DOM APIs may execute once; the source
   // resolver is the only route to external JS, and enforces host authorization.
-  if (script.ownerDocument!==globalThis.document || !script.isConnected || script._parserInserted || script._scriptStarted || __stasisSuppressMutations>0) return;
+  if (globalThis.__stasisFrameScriptAllowed===false || script.ownerDocument!==globalThis.document || !script.isConnected || script._parserInserted || script._scriptStarted || __stasisSuppressMutations>0) return;
   const type=(script.getAttribute('type')||'').trim().toLowerCase(), module=type==='module';
   if (!module && !['','text/javascript','application/javascript','text/ecmascript','application/ecmascript'].includes(type)) return;
   if (!module && script.noModule) return;
