@@ -9,10 +9,10 @@ Requested Jan 1, 2027 after the [heavy app diagnostics](https://github.com/Badge
 - [ ] Run a pinned Test262 conformance selection covering the upgraded modern language features and module behavior, account for skips/failures precisely, and resolve targeted regressions.
 
 ## 2. Browser compatibility layer
-- [ ] Inventory reusable maintained open-source components, licenses, dependencies, portable build and snapshot suitability.
+- [x] Inventory reusable maintained open-source components, licenses, dependencies, portable build and snapshot suitability.
 - [ ] Implement missing standardized DOM interfaces and reflection based on maintained WebIDL definitions, beginning with actual VS Code meta elements; preserve native parser, realm and object identity.
 - [ ] Expand pinned Web Platform Test coverage for DOM, CSSOM, events, storage, networking and workers. Use meaningful runnable assertions for each area; list unsupported test prerequisites rather than passing them.
-- [ ] Evaluate reusable graphics, text and layout libraries with a bounded executable component proof where feasible, and document what should be adopted or rejected and why.
+- [x] Evaluate reusable graphics, text and layout libraries with a bounded executable component proof where feasible, and document what should be adopted or rejected and why.
 
 ## 3. Heavy application execution
 - [ ] Refactor large-module admission/loading to avoid unnecessary transport copies and retain bounded per-module, aggregate, memory and execution limits; verify Node/Rust and restore policy.
