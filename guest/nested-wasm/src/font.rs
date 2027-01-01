@@ -9,6 +9,7 @@ const IN:usize=1024*1024;
 const SFNT:usize=4*IN;
 const OUT:usize=4*IN;
 const GLYPHS:usize=1024;
+const STATIC_GLYPHS:usize=2048;
 const POINTS:usize=65536;
 const PER_GLYPH:usize=512;
 const MAP:usize=8192;
@@ -22,7 +23,7 @@ fn base128(b:&mut &[u8])->R<usize>{let mut value=0u32;for i in 0..5{let x=byte(b
 fn compact255(b:&mut &[u8])->R<usize>{Ok(match byte(b)?{253=>b16(&take(b,2)?,0)? as usize,254=>byte(b)? as usize+506,255=>byte(b)? as usize+253,x=>x as usize})}
 // WOFF2 standardized known table indices. Only TrueType, no collection.
 const TAGS:[&[u8;4];63]=[b"cmap",b"head",b"hhea",b"hmtx",b"maxp",b"name",b"OS/2",b"post",b"cvt ",b"fpgm",b"glyf",b"loca",b"prep",b"CFF ",b"VORG",b"EBDT",b"EBLC",b"gasp",b"hdmx",b"kern",b"LTSH",b"PCLT",b"VDMX",b"vhea",b"vmtx",b"BASE",b"GDEF",b"GPOS",b"GSUB",b"EBSC",b"JSTF",b"MATH",b"CBDT",b"CBLC",b"COLR",b"CPAL",b"SVG ",b"sbix",b"acnt",b"avar",b"bdat",b"bloc",b"bsln",b"cvar",b"fdsc",b"feat",b"fmtx",b"fvar",b"gvar",b"hsty",b"just",b"lcar",b"mort",b"morx",b"opbd",b"prop",b"trak",b"Zapf",b"Silf",b"Glat",b"Gloc",b"Feat",b"Sill"];
-struct Header {decoded:usize,glyf:Option<(usize,usize)>}
+struct Header {decoded:usize,glyf:Option<(usize,usize)>,variable:bool}
 fn preflight(input:&[u8])->R<Header>{
     if input.len()<48||input.len()>IN||&input[0..4]!=b"wOF2"||b32(input,4)?!=0x10000||b32(input,8)? as usize!=input.len()||b16(input,14)?!=0{return Err("unsupported WOFF2 header")}
     let n=b16(input,12)? as usize;let declared=b32(input,16)? as usize;
@@ -40,13 +41,14 @@ fn preflight(input:&[u8])->R<Header>{
         decoded=decoded.checked_add(len).ok_or("decoded cap")?;if decoded>SFNT{return Err("decoded table cap")}
     }
     let compressed=b32(input,20)? as usize;if compressed==0||compressed>dir.len(){return Err("compressed block bounds")}
-    if !seen.contains(b"glyf")||!seen.contains(b"loca")||!seen.contains(b"fvar")||!seen.contains(b"gvar"){return Err("variable TrueType tables required")}
-    Ok(Header{decoded,glyf})
+    let variable=seen.contains(b"fvar");
+    if !seen.contains(b"glyf")||!seen.contains(b"loca")||variable!=seen.contains(b"gvar"){return Err("supported TrueType tables required")}
+    Ok(Header{decoded,glyf,variable})
 }
-fn transformed_glyph_preflight(data:&[u8])->R<()>{
+fn transformed_glyph_preflight(data:&[u8],glyph_cap:usize)->R<()>{
     if data.len()<36{return Err("transformed glyf header")}
     let count=b16(data,4)? as usize;
-    if count==0||count>GLYPHS||b16(data,6)?>1{return Err("transformed glyph cap")}
+    if count==0||count>glyph_cap||b16(data,6)?>1{return Err("transformed glyph cap")}
     let mut at:usize=36;let mut streams=Vec::new();
     for i in 0..7{let len=b32(data,8+4*i)? as usize;let end=at.checked_add(len).ok_or("glyph stream cap")?;streams.push(data.get(at..end).ok_or("glyph stream bounds")?);at=end;}
     let contours=streams[0];let mut points=streams[1];if contours.len()!=count*2{return Err("contour stream size")}
@@ -58,7 +60,7 @@ fn transformed_glyph_preflight(data:&[u8])->R<()>{
     if !points.is_empty(){return Err("extra transformed point data")}
     Ok(())
 }
-fn decode(input:&[u8])->R<Vec<u8>>{
+fn decode(input:&[u8])->R<(Vec<u8>,bool)>{
     let header=preflight(input)?;
     let mut decompress=|data:&[u8],expected:usize|->Result<Vec<u8>,Box<dyn std::error::Error>>{
         let invalid=||IoError::new(ErrorKind::InvalidData,"bounded WOFF2 decompression or glyph preflight failed");
@@ -67,12 +69,12 @@ fn decode(input:&[u8])->R<Vec<u8>>{
         let mut output=Vec::with_capacity(expected);
         decoder.take(expected as u64+1).read_to_end(&mut output)?;
         if output.len()!=expected{return Err(Box::new(invalid()))}
-        if let Some((start,len))=header.glyf{let s=output.get(start..start+len).ok_or_else(invalid)?;transformed_glyph_preflight(s).map_err(|_|invalid())?;}
+        if let Some((start,len))=header.glyf{let s=output.get(start..start+len).ok_or_else(invalid)?;transformed_glyph_preflight(s,if header.variable{GLYPHS}else{STATIC_GLYPHS}).map_err(|_|invalid())?;}
         Ok(output)
     };
     let ttf=wuff::decompress_woff2_with_custom_brotli(input,&mut decompress).map_err(|_|"WOFF2 decoding failed")?;
     if ttf.len()>SFNT{return Err("reconstructed SFNT cap")}
-    Ok(ttf)
+    Ok((ttf,header.variable))
 }
 struct Outline{done:Vec<Vec<[f32;3]>>,current:Vec<[f32;3]>,count:usize,bad:bool}
 impl Outline {
@@ -140,12 +142,17 @@ fn composite_preflight(raw:&[&[u8]])->R<()> {
 }
 fn instance(input:&[u8],weight:u32)->R<Vec<u8>>{
     if weight<100||weight>900||weight%100!=0{return Err("unsupported integer weight")}
-    let ttf=decode(input)?;let mut face=Face::parse(&ttf,0).map_err(|_|"invalid reconstructed face")?;
-    let count=face.number_of_glyphs() as usize;if count==0||count>GLYPHS{return Err("glyph count cap")}
-    let axes=face.variation_axes();if axes.len()!=1{return Err("only one wght axis supported")}
-    let axis=axes.get(0).ok_or("missing wght axis")?;
-    if axis.tag!=Tag::from_bytes(b"wght")||!axis.min_value.is_finite()||!axis.max_value.is_finite()||(weight as f32)<axis.min_value||(weight as f32)>axis.max_value{return Err("weight outside native variable font axis")}
-    face.set_variation(Tag::from_bytes(b"wght"),weight as f32).ok_or("cannot set variable weight")?;
+    let (ttf,variable)=decode(input)?;let mut face=Face::parse(&ttf,0).map_err(|_|"invalid reconstructed face")?;
+    let count=face.number_of_glyphs() as usize;if count==0||count>(if variable{GLYPHS}else{STATIC_GLYPHS}){return Err("glyph count cap")}
+    if face.is_italic(){return Err("unsupported font style")}
+    let axes=face.variation_axes();
+    if variable{
+        if axes.len()!=1{return Err("only one wght axis supported")}
+        let axis=axes.get(0).ok_or("missing wght axis")?;
+        if axis.tag!=Tag::from_bytes(b"wght")||!axis.min_value.is_finite()||!axis.max_value.is_finite()||(weight as f32)<axis.min_value||(weight as f32)>axis.max_value{return Err("weight outside native variable font axis")}
+        face.set_variation(Tag::from_bytes(b"wght"),weight as f32).ok_or("cannot set variable weight")?;
+    }else if axes.len()!=0||face.tables().os2.is_none()||u32::from(face.weight().to_number())!=weight||face.is_italic(){return Err("unsupported static font weight or style")}
+
     let units=face.units_per_em();let asc=face.ascender();let desc=face.descender();
     if !(16..=16384).contains(&units)||asc<0||desc>0{return Err("font metric bounds")}
     let raw_glyphs=glyph_data(&ttf,count)?;composite_preflight(&raw_glyphs)?;
@@ -162,7 +169,7 @@ fn instance(input:&[u8],weight:u32)->R<Vec<u8>>{
     }
     let mut cmap=Vec::new();
     for cp in 0..=65535{if let Some(ch)=char::from_u32(cp){if let Some(g)=face.glyph_index(ch){if g.0 as usize>=count{return Err("cmap index bounds")}if cmap.len()>=MAP{return Err("cmap entry cap")}cmap.push((cp,g.0));}}}
-    let output=serde_json::to_vec(&json!({"units":units,"asc":asc,"desc":desc,"glyphs":glyphs,"cmap":cmap,"pointsTotal":points,"weight":weight})).map_err(|_|"font serialization")?;
+    let output=serde_json::to_vec(&json!({"units":units,"asc":asc,"desc":desc,"glyphs":glyphs,"cmap":cmap,"pointsTotal":points,"weight":weight,"variable":variable})).map_err(|_|"font serialization")?;
     if output.len()>OUT{return Err("font output cap")}
     Ok(output)
 }
@@ -183,6 +190,12 @@ fn instance(input:&[u8],weight:u32)->R<Vec<u8>>{
 #[cfg(test)] mod tests {
  use super::*;
  #[test] fn header_limits(){assert!(preflight(&[0;48]).is_err());}
+ #[test] fn static_glyph_count_is_separately_bounded(){
+    let valid=include_bytes!("../../../test/fixtures/original-static-triangle.woff2");
+    let v:serde_json::Value=serde_json::from_slice(&instance(valid,400).unwrap()).unwrap();assert_eq!(v["variable"],false);assert_eq!(v["glyphs"][1]["advance"],760);
+    let oversized=include_bytes!("../../../test/fixtures/original-static-oversized.woff2");assert!(instance(oversized,400).is_err());
+ }
+
  #[test] fn ffi_json_buffer_has_owned_terminator(){
     let b=include_bytes!("../../../test/fixtures/original-variable-triangle.woff2");
     let mut len=0;unsafe{let p=stasis_font_instance(b.as_ptr(),b.len(),600,&mut len);

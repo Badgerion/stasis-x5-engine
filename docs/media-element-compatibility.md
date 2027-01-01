@@ -340,3 +340,67 @@ Exact artifact identity for the recorded run:
   `d67fd0ba02a8bd43d494361b57c4253fd020ee933a68e0944a0bd2c2d65e30a0`,
   30,101,533 serialized bytes / 321,781,760 guest linear-memory bytes.
   This is not an aggregate process RSS or production memory certification.
+
+### Exact Eighth packaged runtime regression
+
+The genuine multiline Mermaid gate also passed from a fresh boot on
+Eighth core `6c6e9032d67951a097e926d109c86719c1cd1dbe`, including
+the later native static/variable WOFF2 and dedicated-worker animation
+frame changes. No previously frozen image was copied or reused. The
+original authorized HTML SHA-256 remains
+`c3f69349e1684ce552fd8ef8334713b2d91342719a2cf4fbf4f4600f96aaa003`;
+the unchanged 275-file module cache digest (sorted URL-hash filename,
+colon, file-content SHA-256, newline) is
+`545662465e4bff8e157aeb377c30a1940a04364f7d6618112f87f8a54c22d437`.
+The normalized captured manifest, excluding solely its local HTML
+path, SHA-256
+`a251ef414cb88466f803946e497931626886b73e8077931e97a088e38575b938`.
+The cache digest was identical before and after all phases. No app
+source, CSS, font bytes or sizing was substituted; the packaged
+portable provider and ordinary host clock were used.
+
+Fresh boot PID 8 resolved 272 genuine module requests, mounted the
+actual editor, 62 SVGs including application icons, and one textarea,
+with no network requests, errors or unhandled rejections. The initial
+real script tick took 96.694 s under current shared load. The 13
+native layout calls were each at most 1.962 s. Boot full image
+25,554,272 bytes / 164,167,680 guest linear-memory bytes (SHA-256
+`6c4fc31eae4a266a26d17890fc945cbef564a827eb272912aa3920886fbe1240`).
+
+Actual fresh continuation clicked the deployed welcome-overlay button,
+mounted seven original visible/editor lines, then performed the real
+multiline keyboard edit. Both edited lines were rendered and visible
+at 378×161. Its actual placed `graph-3` SVG had two label text
+elements with direct tspan lines at x=0, y=-1.75 and12.25:
+`Stasis` / `checkpoint`, `Snapshot` / `retained`; two actual
+paths `M84,60L84,96.5` and `M84,106L77.61,95.5L90.39,95.5Z`,
+and seven groups. The strict first edit returned
+`MERMAID_EDITOR_FROZEN` PID18, 29,965,173 bytes /
+327,942,144 guest linear-memory bytes (SHA-256
+`8107da0a0d019ce97e0012be59a57982344e3f2de95f5355502ba718554ebe53`),
+with no console errors, network or unhandled rejections.
+
+A new process PID27 restored in 5.017 s and verified exact first SVG
+label/path data, original SVG/path references, original Monaco
+editor/model/DOM references and placement in the actual preview
+`#container` before another edit. The second real multiline keyboard
+edit rendered both new lines and a distinct `graph-4` SVG in the
+actual preview, with `Stasis restored` and `Cold continuation`
+represented by their respective tspan line elements, two nonempty
+paths and seven groups. The single-edge topology is unchanged, so
+path geometry is correctly identical while the actual SVG object and
+labels are new. Result **`MERMAID_EDITOR_COLD_PASS`**, no console
+logs, errors, unhandled rejections, network or cold module requests.
+
+All three full snapshots encoded the exact guest-image fingerprint
+`20c9bcb7d7e3b498d71db9b16493da5e456cc1566b50978aba0f4a70ee52f357`.
+Guest WASM SHA-256
+`cf7f5c1fe7aab97880ebfd3510b68d1488c9394a4633129ee1a4d69e4fe34e62`,
+guest.js SHA-256
+`039380c12853616e10ab113c1eaa004bc82d8fbc1c6e21e299742e78b4ebd05a`,
+packaged native layout WASM SHA-256
+`6fffdc8300a7591ff5e588a1fba61e9d126564449d61e19a214c670a3c829278`.
+Each of the genuine fresh boot, first edit and cold continuation ran
+with an independent 600 s outer bound. This is exact Eighth
+real-app functional regression evidence, not a memory/RSS, universal
+startup-time, media decoding or complete browser parity assertion.

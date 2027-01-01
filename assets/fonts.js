@@ -1,9 +1,9 @@
 // Explicit bounded static TrueType subset. No host fonts, variable fonts,
 // WOFF/WOFF2, CFF, composites, shaping or fake loaded status.
 function __stasisInstallFontsRealm() {
-  const MAX_BYTES=1024*1024,MAX_GLYPHS=1024,MAX_POINTS=65536,MAX_REGISTRY_POINTS=262144;
+  const MAX_BYTES=1024*1024,MAX_GLYPHS=1024,MAX_NATIVE_STATIC_GLYPHS=2048,MAX_POINTS=65536,MAX_REGISTRY_POINTS=262144;
   const fontsData=new WeakMap(),setData=new WeakMap();const nativeInstance=globalThis.__stasisNativeFontInstance;delete globalThis.__stasisNativeFontInstance;let total=0,faces=0,totalPoints=0;
-  const unsupported=()=>new DOMException('Only bounded static simple-outline TrueType fonts are supported','NotSupportedError');
+  const unsupported=()=>new DOMException('Unsupported bounded TrueType/WOFF2 format, style or source','NotSupportedError');
   const bad=()=>new DOMException('Invalid TrueType font','SyntaxError');
   const quota=()=>new DOMException('Font registry capacity exceeded','QuotaExceededError');
   function parse(input,expectedWeight){
@@ -12,7 +12,7 @@ function __stasisInstallFontsRealm() {
     if(n>=4&&v.getUint32(0)===0x774f4632){
       if(typeof nativeInstance!=='function')throw unsupported();
       const parsed=nativeInstance(input,expectedWeight);
-      if(!parsed||parsed.weight!==expectedWeight||!Array.isArray(parsed.glyphs)||!Array.isArray(parsed.cmap)||parsed.glyphs.length>MAX_GLYPHS||parsed.pointsTotal>MAX_POINTS)throw bad();
+      if(!parsed||parsed.weight!==expectedWeight||!Array.isArray(parsed.glyphs)||!Array.isArray(parsed.cmap)||typeof parsed.variable!=='boolean'||parsed.glyphs.length>(parsed.variable?MAX_GLYPHS:MAX_NATIVE_STATIC_GLYPHS)||parsed.pointsTotal>MAX_POINTS)throw bad();
       const map=new Map(parsed.cmap);return {units:parsed.units,asc:parsed.asc,desc:parsed.desc,glyphs:parsed.glyphs,lookup:cp=>map.get(cp)||0,pointsTotal:parsed.pointsTotal};
     }
     const check=(a,b,end=n)=>{if(!Number.isSafeInteger(a)||!Number.isSafeInteger(b)||a<0||b<0||a+b>end)throw bad();};
@@ -60,20 +60,62 @@ function __stasisInstallFontsRealm() {
   function family(value){const s=String(value).trim().replace(/^(['"])(.*)\1$/,'$2');if(!s||s.length>128)throw bad();return s.toLowerCase();}
   function match(font){const m=String(font).match(/^(.*?)\b\d+(?:\.\d+)?px(?:\/[^\s]+)?\s+(.+)$/);if(!m||/\b(?:italic|oblique)\b/.test(m[1]))return null;const w=m[1].match(/\b([1-9]00|bold|normal)\b/)?.[1]||'400';return {name:family(m[2].split(',')[0]),weight:w==='bold'?700:w==='normal'?400:Number(w)};}
   function matches(face,query){const s=data(face);return !!query&&s.name===query.name&&s.weight===query.weight;}
+  // Bounded explicit CSS URL list. No local()/system font lookup, data URLs,
+  // arbitrary schemes, redirects, credentials, or ambient network authority.
+  function sources(value){
+    const text=String(value);if(!text||text.length>16384)throw unsupported();
+    let i=0;const result=[],seen=new Set(),space=()=>{while(i<text.length&&/[\t\n\f\r ]/.test(text[i]))i++;};
+    const token=kind=>{
+      space();if(text.slice(i,i+kind.length).toLowerCase()!==kind)throw unsupported();i+=kind.length;space();
+      if(text[i++]!=='(')throw unsupported();space();let start=i,v;
+      if(text[i]==='"'||text[i]==="'"){const q=text[i++];start=i;while(i<text.length&&text[i]!==q){if(text[i]==='\\'||/[\x00-\x1f\x7f]/.test(text[i]))throw unsupported();i++;}if(i>=text.length)throw unsupported();v=text.slice(start,i++);space();}
+      else{while(i<text.length&&text[i]!==')'){if(/[\x00-\x20\x7f"'(\\]/.test(text[i])){if(/[\t\n\f\r ]/.test(text[i]))break;throw unsupported();}i++;}v=text.slice(start,i);space();}
+      if(!v||text[i++]!==')')throw unsupported();return v;
+    };
+    let count=0;
+    for(;;){
+      if(++count>8)throw quota();const raw=token('url');if(raw.length>4096)throw quota();space();
+      let hint=null;if(text.slice(i,i+6).toLowerCase()==='format'){hint=token('format').toLowerCase();space();}
+      const base=typeof document==='undefined'?location.href:document.baseURI||location.href;
+      let u;try{u=new URL(raw,base);}catch(_){throw unsupported();}
+      if(u.protocol!=='https:'||u.username||u.password||u.host.includes('@')||/^https:\/\/[^/?#]*@/i.test(u.href)||u.hash)throw unsupported();
+      // Unknown formats are a valid fallback entry but are never fetched.
+      if((hint===null||hint==='woff2'||hint==='woff2-variations'||hint==='truetype'||hint==='opentype')&&!seen.has(u.href)){seen.add(u.href);result.push({url:u.href,hint});}
+      if(i===text.length)break;if(text[i++]!==',')throw unsupported();space();if(i===text.length)throw unsupported();
+    }
+    if(!result.length)throw unsupported();return result;
+  }
   class FontFace {
     constructor(name,source,descriptors={}){
       if(++faces>64)throw quota();
       this.family=String(name);family(name);const w=String(descriptors.weight??'400'),weight=w==='normal'?400:w==='bold'?700:Number(w),style=String(descriptors.style??'normal');
       if(!Number.isInteger(weight)||weight<100||weight>900||weight%100||style!=='normal')throw unsupported();
-      let bytes=null,url=null;
+      let bytes=null,urls=null;
       if(source instanceof ArrayBuffer||ArrayBuffer.isView(source)){const b=source instanceof ArrayBuffer?new Uint8Array(source):new Uint8Array(source.buffer,source.byteOffset,source.byteLength);if(b.length>MAX_BYTES||total+b.length>8*MAX_BYTES)throw quota();bytes=b.slice().buffer;total+=b.length;}
-      else {const m=String(source).match(/^url\(\s*(['"]?)([^'"()]+)\1\s*\)$/);if(!m)throw unsupported();const u=new URL(m[2],location.href);if(u.protocol!=='https:'||u.origin!==location.origin||u.username||u.password||u.hash)throw unsupported();url=u.href;}
+      else urls=sources(source);
       let resolve,reject;const loaded=new Promise((a,b)=>{resolve=a;reject=b});loaded.catch(()=>{});
-      fontsData.set(this,{name:family(name),weight,bytes,url,status:'unloaded',loaded,resolve,reject,font:null});
+      fontsData.set(this,{name:family(name),weight,bytes,urls,status:'unloaded',loaded,resolve,reject,font:null});
     }
     get weight(){return String(data(this).weight)}get status(){return data(this).status}get loaded(){return data(this).loaded}
     load(){const s=data(this);if(s.status!=='unloaded')return s.loaded;s.status='loading';
-      Promise.resolve().then(async()=>{if(s.url){const r=await fetch(s.url,{redirect:'error',credentials:'omit'});if(!r.ok||r.url!==s.url)throw unsupported();const b=await r.arrayBuffer();if(b.byteLength>MAX_BYTES||total+b.byteLength>8*MAX_BYTES)throw quota();s.bytes=b;total+=b.byteLength;}const parsed=parse(s.bytes,s.weight);if(totalPoints+parsed.pointsTotal>MAX_REGISTRY_POINTS)throw quota();totalPoints+=parsed.pointsTotal;s.font=parsed;s.status='loaded';s.resolve(this);}).catch(e=>{s.status='error';s.reject(e);});
+      Promise.resolve().then(async()=>{
+        let parsed;
+        if(s.urls){
+          let failure=unsupported();
+          for(const entry of s.urls){
+            try{
+              const r=await fetch(entry.url,{redirect:'error',credentials:'omit',mode:'cors'});if(!r.ok||r.url!==entry.url)throw unsupported();
+              const b=await r.arrayBuffer();if(b.byteLength>MAX_BYTES||total+b.byteLength>8*MAX_BYTES)throw quota();total+=b.byteLength;
+              // Decode actual captured bytes. Format hints never substitute them.
+              const magic=b.byteLength>=4?new DataView(b).getUint32(0):0;
+              if((entry.hint==='woff2'||entry.hint==='woff2-variations')&&magic!==0x774f4632||entry.hint==='truetype'&&magic!==0x10000)throw unsupported();
+              parsed=parse(b,s.weight);s.bytes=b;break;
+            }catch(e){failure=e;if(e?.name==='QuotaExceededError')throw e;}
+          }
+          if(!parsed)throw failure;
+        }else parsed=parse(s.bytes,s.weight);
+        if(totalPoints+parsed.pointsTotal>MAX_REGISTRY_POINTS)throw quota();totalPoints+=parsed.pointsTotal;s.font=parsed;s.status='loaded';s.resolve(this);
+      }).catch(e=>{s.status='error';s.reject(e);});
       return s.loaded;
     }
   }

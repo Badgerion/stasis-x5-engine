@@ -381,7 +381,8 @@
     globalThis.navigator={userAgent:'StasisEngine (QuickJS; dedicated worker)',language:'en',languages:['en'],onLine:true,hardwareConcurrency:1};
     globalThis.console={log(){},info(){},warn(){},error(){},debug(){}};
     const start=now();let latest=0;
-    globalThis.performance={timeOrigin:start,now(){latest=Math.max(latest,now()-start);return latest;}};
+    const relativeNow=()=>{latest=Math.max(latest,now()-start);return latest;};
+    globalThis.performance={timeOrigin:start,now:relativeNow};
     const NativePromise=globalThis.Promise;
     const microtaskAnchor=NativePromise.resolve(),nativeThen=NativePromise.prototype.then,nativeApply=Reflect.apply;
     Object.defineProperty(microtaskAnchor,'constructor',{value:Object.freeze({[Symbol.species]:NativePromise})});
@@ -390,16 +391,22 @@
       nativeApply(nativeThen,microtaskAnchor,[()=>fn()]);
     };
     let closed=false, seq=0;const timers=[];
-    function schedule(fn,delay,interval,args){
+    function schedule(fn,delay,interval,args,kind='timer'){
       if(typeof fn!=='function')throw new TypeError('worker timers require a callback');
       if(closed)return 0;
       if(timers.length>=4096)throw new DOMException('Worker timer capacity exceeded','QuotaExceededError');
       const ms=Math.max(0,Math.min(2147483647,Number(delay)||0));
-      const id=++seq;timers.push({id,fn,args,due:now()+ms,interval:interval?Math.max(ms,1):0});return id;
+      const id=++seq;timers.push({id,fn,args,due:now()+ms,interval:interval?Math.max(ms,1):0,kind});return id;
     }
     globalThis.setTimeout=(fn,ms,...args)=>schedule(fn,ms,false,args);
     globalThis.setInterval=(fn,ms,...args)=>schedule(fn,ms,true,args);
-    globalThis.clearTimeout=globalThis.clearInterval=id=>{const i=timers.findIndex(t=>t.id===Number(id));if(i>=0)timers.splice(i,1);};
+    globalThis.clearTimeout=globalThis.clearInterval=id=>{const i=timers.findIndex(t=>t.id===Number(id)&&t.kind!=='raf');if(i>=0)timers.splice(i,1);};
+    // Dedicated worker frame callbacks are genuine cooperative timers at
+    // the next host-clock frame boundary, with worker-relative timestamps.
+    // There is no physical compositor/vsync; a queued callback and its
+    // cancellation remain guest-owned across snapshots.
+    globalThis.requestAnimationFrame=fn=>{if(typeof fn!=='function')throw new TypeError('worker frame callback required');const t=relativeNow(),period=1000/60,due=(Math.floor(t/period)+1)*period;return schedule(()=>fn(relativeNow()),Math.max(0,due-t),false,[],'raf');};
+    globalThis.cancelAnimationFrame=id=>{const i=timers.findIndex(t=>t.id===Number(id)&&t.kind==='raf');if(i>=0)timers.splice(i,1);};
     globalThis.postMessage=(value,options)=>{if(!closed)codec.send(post,[],value,options);};
     globalThis.close=()=>{closed=true;timers.length=0;closeNative();};
 

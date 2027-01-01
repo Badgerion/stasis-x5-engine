@@ -73,3 +73,11 @@ This checkpoint closes the basic ownership/2D placeholder transport
 gate. It does not claim modern deployed Pixi gameplay or advertise
 unsupported WebGL2. Actual Pixi's shaders, textures and graphics
 pipeline require further work.
+
+The dedicated worker's real `requestAnimationFrame` now schedules a bounded
+callback at the next cooperative host-clock frame boundary and supplies a
+worker-relative monotonic timestamp. No physical display/vsync is claimed.
+A queued callback and its cancellation remain native guest state across
+cold restoration; the focused test proves no early callback, cancelled
+callback omitted, and successive genuine 17ms/34ms timestamps. This is
+ordinary dedicated-worker functionality, independent of experimental GL.
