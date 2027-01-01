@@ -112,7 +112,9 @@ finally{
  if(e){try{result.logs=e.eval('logs');result.rejections=e.eval('__stasisTakeUnhandledRejections().rejections.map(x=>String(x.reason))')}catch{}e.dispose()}
  if(result.result!=='NOT_PROVEN'){
    const optional='error: iframe execution failed: iframe external script not captured: https://cdn.jsdelivr.net/npm/es-module-shims@1.5.18/dist/es-module-shims.wasm.js';
-   if(!Array.isArray(result.logs)||result.logs.length>1||result.logs.some(l=>l!==optional)||!Array.isArray(result.rejections)||result.rejections.length){
+   // Real initial hash navigation may instantiate two preview frames. The
+   // only allowed diagnostics are explicit denials of the optional shim.
+   if(!Array.isArray(result.logs)||result.logs.length>2||result.logs.some(l=>l!==optional)||!Array.isArray(result.rejections)||result.rejections.length){
      result.error='Unexpected Vue REPL logs or unhandled rejections';result.result='NOT_PROVEN';process.exitCode=1;
    }
  }
