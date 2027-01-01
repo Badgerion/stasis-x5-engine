@@ -51,3 +51,11 @@ pub unsafe extern "C" fn stasis_layout_call(ptr:*const u8,len:u32) -> i32 {
 pub extern "C" fn stasis_layout_result_ptr()->*const u8 {RESULT.with(|r|r.borrow().as_ptr())}
 #[no_mangle]
 pub extern "C" fn stasis_layout_result_len()->u32 {RESULT.with(|r|r.borrow().len() as u32)}
+
+
+// Drop the returned DOM/geometry JSON after the synchronous host copied it.
+// The per-instance optimization retains only parsed stylesheet data.
+#[no_mangle]
+pub extern "C" fn stasis_layout_clear_result() {
+    RESULT.with(|r| {*r.borrow_mut()=Vec::new();});
+}

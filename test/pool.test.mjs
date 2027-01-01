@@ -233,3 +233,26 @@ test('pool: 100 pooled cycles preserve identity', async () => {
   assert.ok(stats.hits >= 100, `hits ${stats.hits}`);
   pool.dispose();
 });
+
+test('pool: private layout provider is discarded between engine lifecycles and snapshots stay portable', async () => {
+  const base=await createBaseImage();
+  const pool=createPool({size:1,base});await pool.warmup();
+  let a,b,restored;
+  try{
+    a=await pool.fork();
+    a.loadNativeDocument('<style>#a{width:77px;color:red}</style><div id=a>A</div>');
+    assert.equal(a.eval("document.getElementById('a').offsetWidth"),77);
+    const oldProvider=a._slot.defaultLayoutProvider;
+    assert.equal(typeof oldProvider,'function');
+    const snapshot=a.snapshotFull();a.dispose();
+    assert.equal(a._slot.defaultLayoutProvider,null);
+    b=await pool.fork();
+    assert.notEqual(b._slot.defaultLayoutProvider,oldProvider);
+    b.loadNativeDocument('<style>#a{width:93px;color:blue}</style><div id=a>B</div>');
+    assert.deepEqual(b.eval("[document.getElementById('a').offsetWidth,getComputedStyle(document.getElementById('a')).color]"),[93,'rgb(0, 0, 255)']);
+    b.dispose();
+    restored=await pool.restore(snapshot);
+    assert.notEqual(restored._slot.defaultLayoutProvider,oldProvider);
+    assert.deepEqual(restored.eval("document.getElementById('a').style.width='82px';[document.getElementById('a').offsetWidth,getComputedStyle(document.getElementById('a')).color]"),[82,'rgb(255, 0, 0)']);
+  }finally{a?.dispose();b?.dispose();restored?.dispose();pool.dispose()}
+});

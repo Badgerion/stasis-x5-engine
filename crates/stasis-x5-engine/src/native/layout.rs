@@ -86,6 +86,7 @@ pub struct LayoutTree {
     pub boxes: HashMap<NodeId, Geometry>,
     pub document_height: f64,
     pub column_rules: HashMap<NodeId, Vec<ColumnRule>>,
+    pub text_fragments: HashMap<NodeId, Vec<TextFragment>>,
 }
 
 impl LayoutTree {
@@ -94,6 +95,29 @@ impl LayoutTree {
     }
 }
 
+
+/// One shaped text run in the final document coordinate space. Quad corners
+/// follow logical text order (inline start top/bottom, inline end top/bottom).
+/// Each edge holds the UTF-16 source boundary and a fractional advance along
+/// the run; this preserves source offsets through whitespace and shaping.
+#[derive(Debug, Clone, Serialize)]
+pub struct TextFragment {
+    pub quad: [[f64; 2]; 4],
+    pub edges: Vec<(usize, f64)>,
+}
+impl TextFragment {
+    fn new(rect: Rect, mut edges: Vec<(usize, f64)>, rtl: bool) -> Self {
+        for (_, x) in &mut edges {
+            *x = if rect.w > 0.0 { (*x / rect.w).clamp(0.0, 1.0) } else { 0.0 };
+        }
+        let (start, end) = if rtl { (rect.x + rect.w, rect.x) } else { (rect.x, rect.x + rect.w) };
+        Self { quad: [[start, rect.y], [start, rect.y + rect.h], [end, rect.y], [end, rect.y + rect.h]], edges }
+    }
+    fn map(&mut self, f: impl Fn(f64, f64) -> (f64, f64)) {
+        for p in &mut self.quad { let (x, y) = f(p[0], p[1]); *p = [x, y]; }
+    }
+    fn top(&self) -> f64 { self.quad.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) }
+}
 #[derive(Debug, Clone, Copy, Default)]
 struct Rect {
     x: f64,
@@ -128,12 +152,20 @@ const REPLACED: &[&str] = &[
 ];
 
 pub fn layout_document(doc: &Document, styles: &ComputedStyleMap, viewport: Viewport) -> LayoutTree {
+    let root_font_size=doc.children(doc.root()).into_iter()
+        .find(|id| doc.tag_name(*id)==Some("html"))
+        .and_then(|id| styles.get(&id))
+        .and_then(|style| style.get("font-size"))
+        .and_then(|v| v.strip_suffix("px"))
+        .and_then(|v| v.parse::<f64>().ok()).unwrap_or(16.0);
     let mut ctx = Ctx {
         doc,
         styles,
         viewport,
+        root_font_size,
         boxes: HashMap::new(),
         fragments: HashMap::new(),
+        text_fragments: HashMap::new(),
         abs_queue: Vec::new(),
         pending_subgrid: None,
         subgrid_contributions: HashMap::new(),
@@ -158,15 +190,17 @@ pub fn layout_document(doc: &Document, styles: &ComputedStyleMap, viewport: View
             document_height = document_height.max(g.height);
         }
     }
-    LayoutTree { viewport, boxes: ctx.boxes, document_height, column_rules: ctx.column_rules }
+    LayoutTree { viewport, boxes: ctx.boxes, document_height, column_rules: ctx.column_rules, text_fragments: ctx.text_fragments }
 }
 
 struct Ctx<'a> {
     doc: &'a Document,
     styles: &'a ComputedStyleMap,
     viewport: Viewport,
+    root_font_size: f64,
     boxes: HashMap<NodeId, Geometry>,
     fragments: HashMap<NodeId, Vec<Rect>>,
+    text_fragments: HashMap<NodeId, Vec<TextFragment>>,
     /// (node, containing block element or None for viewport)
     abs_queue: Vec<(NodeId, Option<NodeId>)>,
     /// Track sizes handed from a parent grid to a subgrid item:
@@ -200,7 +234,9 @@ impl<'a> Ctx<'a> {
     }
 
     fn font_size(&self, id: NodeId) -> f64 {
-        let raw = self.style(id, "font-size").trim().to_ascii_lowercase();
+        let raw = self.style(id, "font-size").trim();
+        if let Some(px)=raw.strip_suffix("px").and_then(|v| v.parse::<f64>().ok()) {return px;}
+        let raw=raw.to_ascii_lowercase();
         let parent = self
             .doc
             .parent(id)
@@ -283,73 +319,7 @@ impl<'a> Ctx<'a> {
     /// element font size for em. Supports px/em/rem/%/vw/vh/pt/pc/cm/mm/in,
     /// unitless zero, and calc()/min()/max()/clamp() over + and - terms.
     fn length(&self, raw: &str, basis: Option<f64>, fs: f64) -> Option<f64> {
-        let v = raw.trim().to_ascii_lowercase();
-        if v.is_empty() || v == "auto" || v == "none" || v == "normal" {
-            return None;
-        }
-        for (name, _) in [("calc(", 0), ("min(", 1), ("max(", 2), ("clamp(", 3)] {
-            if let Some(inner) = v.strip_prefix(name).and_then(|s| s.strip_suffix(')')) {
-                // CSS clamp is max(MIN, min(VAL, MAX)): the lower
-                // bound wins when bounds are inverted. Rust f64::clamp
-                // panics for that valid CSS case (e.g. a narrow split pane).
-                // Unresolved arguments must not be silently removed.
-                let args: Vec<f64> = split_top_level(inner, ',')
-                    .iter()
-                    .map(|a| self.length(a, basis, fs).filter(|v| v.is_finite()))
-                    .collect::<Option<Vec<_>>>()?;
-                return match (name, args.as_slice()) {
-                    ("min(", [_, ..]) => Some(args.iter().cloned().fold(f64::INFINITY, f64::min)),
-                    ("max(", [_, ..]) => Some(args.iter().cloned().fold(f64::NEG_INFINITY, f64::max)),
-                    ("clamp(", [min, preferred, max]) => Some(min.max(preferred.min(*max))),
-                    ("calc(", [value]) => Some(*value),
-                    _ => None,
-                };
-            }
-        }
-        // calc body without wrapper, or plain sum of terms.
-        if v.contains('+') || (v.contains('-') && !v.starts_with('-')) {
-            let mut total = 0.0;
-            let mut sign = 1.0;
-            let mut term = String::new();
-            let mut depth = 0i32;
-            let mut any = false;
-            for ch in v.chars() {
-                match ch {
-                    '(' => { depth += 1; term.push(ch); }
-                    ')' => { depth -= 1; term.push(ch); }
-                    '+' | '-' if depth == 0 && !term.trim().is_empty() => {
-                        total += sign * self.length(term.trim(), basis, fs)?;
-                        any = true;
-                        sign = if ch == '+' { 1.0 } else { -1.0 };
-                        term.clear();
-                    }
-                    _ => term.push(ch),
-                }
-            }
-            if any || sign < 0.0 {
-                total += sign * self.length(term.trim(), basis, fs)?;
-                return Some(total);
-            }
-        }
-        let (num, unit) = split_number_unit(&v)?;
-        Some(match unit {
-            "" | "px" => num,
-            "em" => num * fs,
-            "rem" => num * 16.0,
-            "%" => num / 100.0 * basis?,
-            "vw" => num / 100.0 * self.viewport.width,
-            "vh" => num / 100.0 * self.viewport.height,
-            "vmin" => num / 100.0 * self.viewport.width.min(self.viewport.height),
-            "vmax" => num / 100.0 * self.viewport.width.max(self.viewport.height),
-            "pt" => num * 96.0 / 72.0,
-            "pc" => num * 16.0,
-            "in" => num * 96.0,
-            "cm" => num * 96.0 / 2.54,
-            "mm" => num * 96.0 / 25.4,
-            "ch" => num * fs * 0.5,
-            "ex" => num * fs * 0.5,
-            _ => return None,
-        })
+        resolve_css_length(raw, basis, fs, self.root_font_size, self.viewport)
     }
 
     fn edges(&self, id: NodeId, kind: &str, cbw: f64) -> Edges {
@@ -623,6 +593,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn zero_subtree(&mut self, id: NodeId, x: f64, y: f64) {
+        self.text_fragments.remove(&id);
         self.boxes.insert(id, Geometry { x, y, ..Default::default() });
         for child in self.doc.children(id) {
             self.zero_subtree(child, x, y);
@@ -646,6 +617,9 @@ impl<'a> Ctx<'a> {
                 g.x += dx;
                 g.y += dy;
             }
+            if let Some(frags) = self.text_fragments.get_mut(&node) {
+                for f in frags { f.map(|x,y| (x+dx,y+dy)); }
+            }
             if let Some(frags) = self.fragments.get_mut(&node) {
                 for f in frags {
                     f.x += dx;
@@ -665,6 +639,11 @@ impl<'a> Ctx<'a> {
             all.extend(self.doc.descendants(*root));
         }
         for node in all {
+            if let Some(frags) = self.text_fragments.get_mut(&node) {
+                for f in frags {
+                    if f.top() >= y0 - 0.5 && f.top() < y1 - 0.5 { f.map(|x,y| (x+dx,y+dy)); }
+                }
+            }
             if let Some(frags) = self.fragments.get_mut(&node) {
                 for f in frags.iter_mut() {
                     if f.y >= y0 - 0.5 && f.y < y1 - 0.5 {
@@ -728,8 +707,10 @@ impl<'a> Ctx<'a> {
 
     fn clear_fragments_subtree(&mut self, id: NodeId) {
         self.fragments.remove(&id);
+        self.text_fragments.remove(&id);
         for d in self.doc.descendants(id) {
             self.fragments.remove(&d);
+            self.text_fragments.remove(&d);
         }
     }
 
@@ -1115,6 +1096,9 @@ impl<'a> Ctx<'a> {
                     g.rect_width = max_x - min_x;
                     g.rect_height = max_y - min_y;
                 }
+            }
+            if let Some(frags) = self.text_fragments.get_mut(&node) {
+                for f in frags { f.map(|x,y| mat4_project(m,x,y,0.0)); }
             }
             if let Some(frags) = self.fragments.get_mut(&node) {
                 for f in frags.iter_mut() {
@@ -1561,6 +1545,18 @@ impl<'a> Ctx<'a> {
                     std::mem::swap(&mut g.overflow_x, &mut g.overflow_y);
                 }
             }
+            if let Some(frags) = self.text_fragments.get_mut(&node) {
+                for f in frags {
+                    if let Some(root) = hroot {
+                        let rv = root_virtual.iter().find(|(r, _)| *r == root)
+                            .map(|(_, g)| *g).unwrap_or_default();
+                        let root_x = if rl { cx + cw - (rv.y + rv.height) } else { cx + rv.y };
+                        f.map(|vx,vy| (root_x + vx-rv.x, cy+rv.x+vy-rv.y));
+                    } else {
+                        f.map(|vx,vy| (if rl { cx+cw-vy } else { cx+vy }, cy+vx));
+                    }
+                }
+            }
             if let Some(frags) = self.fragments.get_mut(&node) {
                 for f in frags.iter_mut() {
                     let old = *f;
@@ -2002,10 +1998,10 @@ impl<'a> Ctx<'a> {
     ) -> f64 {
         #[derive(Clone)]
         enum Item {
-            Word { #[allow(dead_code)] text: String, w: f64, h: f64, owners: Vec<NodeId> },
-            Space { w: f64, owners: Vec<NodeId> },
+            Word { text: String, w: f64, h: f64, owners: Vec<NodeId>, node: NodeId, edges: Vec<(usize, f64)> },
+            Space { w: f64, owners: Vec<NodeId>, node: NodeId, start: usize, end: usize, preserve: bool },
             Atomic { id: NodeId, w: f64, h: f64, owners: Vec<NodeId> },
-            Break,
+            Break(Option<(NodeId, usize, usize)>),
         }
         fn collect(
             ctx: &mut Ctx,
@@ -2025,6 +2021,10 @@ impl<'a> Ctx<'a> {
                     let ws = ctx.style(parent, "white-space").to_string();
                     let preserve = matches!(ws.as_str(), "pre" | "pre-wrap" | "break-spaces");
                     let mut word = String::new();
+                    let mut word_start = 0;
+                    let mut offset = 0;
+                    let mut text_owners = owners.clone();
+                    text_owners.push(node);
                     let vertical = {
                         let wm = ctx.style(parent, "writing-mode");
                         wm.starts_with("vertical") || wm.starts_with("sideways")
@@ -2034,50 +2034,52 @@ impl<'a> Ctx<'a> {
                     } else {
                         ctx.style(parent, "text-orientation").trim().to_string()
                     };
-                    let flush = |word: &mut String, items: &mut Vec<Item>| {
+                    let flush = |word: &mut String, start: usize, items: &mut Vec<Item>| {
                         if !word.is_empty() {
-                            // Text orientation in vertical writing:
-                            // upright glyphs advance one em each along
-                            // the column; mixed keeps horizontal scripts
-                            // rotated (measured width) and vertical
-                            // scripts upright (one em).
-                            let w = if vertical && orientation == "upright" {
-                                word.chars().map(|c| if c == ' ' { fs / 2.0 } else { fs }).sum()
-                            } else if vertical && orientation != "sideways" {
-                                word.chars().map(|c| {
-                                    if font::is_full_width(c as u32) { fs }
-                                    else { font::measure(&c.to_string(), &tstyle) }
-                                }).sum()
+                            let (w, mut edges) = if vertical && orientation != "sideways" {
+                                let mut w = 0.0;
+                                let mut end = 0;
+                                let mut edges = vec![(0,0.0)];
+                                for c in word.chars() {
+                                    w += if orientation == "upright" || font::is_full_width(c as u32) { fs }
+                                         else { font::measure(&c.to_string(), &tstyle) };
+                                    end += c.len_utf16();
+                                    edges.push((end,w));
+                                }
+                                (w,edges)
                             } else {
-                                font::measure(word, &tstyle)
+                                font::measure_clusters(word, &tstyle)
                             };
-                            items.push(Item::Word { text: std::mem::take(word), w, h: lh, owners: owners.clone() });
+                            for (end, _) in &mut edges { *end += start; }
+                            items.push(Item::Word { text: std::mem::take(word), w, h: lh, owners: text_owners.clone(), node, edges });
                         }
                     };
                     for ch in text.chars() {
+                        let end = offset + ch.len_utf16();
                         if ch == '\n' && (preserve || ws == "pre-line") {
-                            flush(&mut word, items);
-                            items.push(Item::Break);
-                        } else if ch.is_whitespace() {
-                            flush(&mut word, items);
+                            flush(&mut word, word_start, items);
+                            items.push(Item::Break(Some((node, offset, end))));
+                        } else if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{000c}') {
+                            flush(&mut word, word_start, items);
                             if preserve {
-                                items.push(Item::Space { w: space_w, owners: owners.clone() });
-                            } else if !matches!(items.last(), Some(Item::Space { .. }) | Some(Item::Break) | None) {
-                                items.push(Item::Space { w: space_w, owners: owners.clone() });
+                                let w = if ch == '\t' { font::measure("\t", &tstyle) } else { space_w };
+                                items.push(Item::Space { w, owners: text_owners.clone(), node, start: offset, end, preserve });
+                            } else if !matches!(items.last(), Some(Item::Space { .. }) | Some(Item::Break(_)) | None) {
+                                items.push(Item::Space { w: space_w, owners: text_owners.clone(), node, start: offset, end, preserve });
+                            } else if let Some(Item::Space { node: last_node, end: last_end, preserve: false, .. }) = items.last_mut() {
+                                if *last_node == node { *last_end = end; }
                             }
-                        } else if font::is_full_width(ch as u32)
-                            || (vertical && orientation == "upright")
-                        {
-                            // Ideographs and upright glyphs are their
-                            // own break opportunities.
-                            flush(&mut word, items);
+                        } else if font::is_full_width(ch as u32) || (vertical && orientation == "upright") {
+                            flush(&mut word, word_start, items);
                             word.push(ch);
-                            flush(&mut word, items);
+                            flush(&mut word, offset, items);
                         } else {
+                            if word.is_empty() { word_start = offset; }
                             word.push(ch);
                         }
+                        offset = end;
                     }
-                    flush(&mut word, items);
+                    flush(&mut word, word_start, items);
                 }
                 Some(NodeKind::Element(_)) => {
                     if ctx.display(node) == "none" {
@@ -2085,7 +2087,7 @@ impl<'a> Ctx<'a> {
                         return;
                     }
                     if ctx.tag(node) == "br" {
-                        items.push(Item::Break);
+                        items.push(Item::Break(None));
                         ctx.boxes.insert(node, Geometry { x: 0.0, y: 0.0, width: 0.0, height: ctx.line_height(container), ..Default::default() });
                         return;
                     }
@@ -2115,13 +2117,7 @@ impl<'a> Ctx<'a> {
 
         let mut items: Vec<Item> = Vec::new();
         for node in run {
-            let mut owners = vec![*node];
-            if matches!(self.doc.get(*node).map(|n| &n.kind), Some(NodeKind::Text(_))) {
-                collect(self, *node, &mut owners, &mut items, container, width);
-            } else {
-                let mut empty = Vec::new();
-                collect(self, *node, &mut empty, &mut items, container, width);
-            }
+            collect(self, *node, &mut Vec::new(), &mut items, container, width);
         }
         let nowrap = matches!(self.style(container, "white-space"), "nowrap" | "pre");
         let align = self.style(container, "text-align").to_string();
@@ -2129,13 +2125,17 @@ impl<'a> Ctx<'a> {
         let mut line: Vec<Item> = Vec::new();
         let mut line_w = 0.0f64;
 
-        let flush_line = |ctx: &mut Ctx, line: &mut Vec<Item>, line_w: f64, cursor_y: f64, last: bool| -> f64 {
-            while matches!(line.last(), Some(Item::Space { .. })) {
+        let flush_line = |ctx: &mut Ctx, line: &mut Vec<Item>, cursor_y: f64, last: bool, hard_break: Option<(NodeId,usize,usize)>| -> f64 {
+            while matches!(line.last(), Some(Item::Space { preserve: false, .. })) {
                 line.pop();
             }
-            if line.is_empty() {
+            if line.is_empty() && hard_break.is_none() {
                 return 0.0;
             }
+            let line_w = line.iter().map(|item| match item {
+                Item::Word { w, .. } | Item::Space { w, .. } | Item::Atomic { w, .. } => *w,
+                Item::Break(_) => 0.0,
+            }).sum::<f64>();
             let line_h = line
                 .iter()
                 .map(|item| match item {
@@ -2161,6 +2161,7 @@ impl<'a> Ctx<'a> {
             }
             // Bidi visual ordering of the line's items (UAX #9 L2 over
             // item units; atomic boxes are object replacement chars).
+            let mut line_rtl = vec![false; line.len()];
             {
                 let rtl_base = ctx.style(container, "direction") == "rtl";
                 let mut probe = String::new();
@@ -2171,7 +2172,7 @@ impl<'a> Ctx<'a> {
                         Item::Word { text, .. } => probe.push_str(text),
                         Item::Space { .. } => probe.push(' '),
                         Item::Atomic { .. } => probe.push('\u{fffc}'),
-                        Item::Break => {}
+                        Item::Break(_) => {}
                     }
                     spans.push((start, probe.chars().count()));
                 }
@@ -2195,23 +2196,26 @@ impl<'a> Ctx<'a> {
                             }
                         }
                     }
+                    line_rtl = item_levels.iter().map(|l| l % 2 == 1).collect();
                 }
             }
             let mut cx = start_x;
-            for item in line.drain(..) {
+            for (item, rtl) in line.drain(..).zip(line_rtl) {
                 match item {
-                    Item::Word { w, h, owners, .. } => {
+                    Item::Word { w, h, owners, node, edges, .. } => {
                         let rect = Rect { x: cx, y: cursor_y + line_h - h, w, h };
                         for owner in owners {
                             ctx.fragments.entry(owner).or_default().push(rect);
                         }
+                        ctx.text_fragments.entry(node).or_default().push(TextFragment::new(rect,edges,rtl));
                         cx += w;
                     }
-                    Item::Space { w, owners } => {
+                    Item::Space { w, owners, node, start, end, .. } => {
                         let rect = Rect { x: cx, y: cursor_y, w: w + extra_space, h: line_h };
                         for owner in owners {
                             ctx.fragments.entry(owner).or_default().push(rect);
                         }
+                        ctx.text_fragments.entry(node).or_default().push(TextFragment::new(rect,vec![(start,0.0),(end,rect.w)],rtl));
                         cx += w + extra_space;
                     }
                     Item::Atomic { id, w, h, owners } => {
@@ -2230,31 +2234,35 @@ impl<'a> Ctx<'a> {
                         }
                         cx += w;
                     }
-                    Item::Break => {}
+                    Item::Break(_) => {}
                 }
+            }
+            if let Some((node,start,end))=hard_break {
+                let rect=Rect{x:cx,y:cursor_y,w:0.0,h:line_h};
+                ctx.text_fragments.entry(node).or_default().push(TextFragment::new(rect,vec![(start,0.0),(end,0.0)],false));
             }
             line_h
         };
 
         for item in items {
             match item {
-                Item::Break => {
-                    let h = flush_line(self, &mut line, line_w, cursor_y, true);
+                Item::Break(hard_break) => {
+                    let h = flush_line(self, &mut line, cursor_y, true, hard_break);
                     cursor_y += if h == 0.0 { self.line_height(container) } else { h };
                     line_w = 0.0;
                 }
-                Item::Space { .. } if line.is_empty() => {}
+                Item::Space { preserve: false, .. } if line.is_empty() => {}
                 item => {
                     let item_w = match &item {
                         Item::Word { w, .. } | Item::Space { w, .. } | Item::Atomic { w, .. } => *w,
-                        Item::Break => 0.0,
+                        Item::Break(_) => 0.0,
                     };
                     let (_, avail_w) = float_intrusion(floats, cursor_y, self.line_height(container), x, width);
                     if !nowrap && !line.is_empty() && line_w + item_w > avail_w + 0.5 {
-                        let h = flush_line(self, &mut line, line_w, cursor_y, false);
+                        let h = flush_line(self, &mut line, cursor_y, false,None);
                         cursor_y += h;
                         line_w = 0.0;
-                        if matches!(item, Item::Space { .. }) {
+                        if matches!(item, Item::Space { preserve: false, .. }) {
                             continue;
                         }
                     }
@@ -2263,9 +2271,15 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        let h = flush_line(self, &mut line, line_w, cursor_y, true);
+        let h = flush_line(self, &mut line, cursor_y, true,None);
         cursor_y += h;
 
+        // Source order (not visual bidi order) for CSSOM Range traversal.
+        for node in run.iter().flat_map(|n| std::iter::once(*n).chain(self.doc.descendants(*n))) {
+            if let Some(frags) = self.text_fragments.get_mut(&node) {
+                frags.sort_by_key(|f| f.edges.first().map(|(start,_)| *start).unwrap_or(0));
+            }
+        }
         // Inline element geometry is the union of its fragments.
         let mut owners_seen: Vec<NodeId> = Vec::new();
         for node in run {
@@ -3378,6 +3392,80 @@ pub fn text_width(text: &str, font_size: f64, bold: bool) -> f64 {
         size: font_size,
         weight: if bold { 700 } else { 400 },
         ..Default::default()
+    })
+}
+
+/// Pure shared length resolver for computed font-relative CSS values and
+/// layout. The caller supplies the viewport, inherited/current em basis,
+/// and the document root's already computed font size for rem units.
+pub(crate) fn resolve_css_length(raw: &str, basis: Option<f64>, fs: f64, root_fs: f64, viewport: Viewport) -> Option<f64> {
+
+    let v = raw.trim().to_ascii_lowercase();
+    if v.is_empty() || v == "auto" || v == "none" || v == "normal" {
+        return None;
+    }
+    for (name, _) in [("calc(", 0), ("min(", 1), ("max(", 2), ("clamp(", 3)] {
+        if let Some(inner) = v.strip_prefix(name).and_then(|s| s.strip_suffix(')')) {
+            // CSS clamp is max(MIN, min(VAL, MAX)): the lower
+            // bound wins when bounds are inverted. Rust f64::clamp
+            // panics for that valid CSS case (e.g. a narrow split pane).
+            // Unresolved arguments must not be silently removed.
+            let args: Vec<f64> = split_top_level(inner, ',')
+                .iter()
+                .map(|a| resolve_css_length(a, basis, fs, root_fs, viewport).filter(|v| v.is_finite()))
+                .collect::<Option<Vec<_>>>()?;
+            return match (name, args.as_slice()) {
+                ("min(", [_, ..]) => Some(args.iter().cloned().fold(f64::INFINITY, f64::min)),
+                ("max(", [_, ..]) => Some(args.iter().cloned().fold(f64::NEG_INFINITY, f64::max)),
+                ("clamp(", [min, preferred, max]) => Some(min.max(preferred.min(*max))),
+                ("calc(", [value]) => Some(*value),
+                _ => None,
+            };
+        }
+    }
+    // calc body without wrapper, or plain sum of terms.
+    if v.contains('+') || (v.contains('-') && !v.starts_with('-')) {
+        let mut total = 0.0;
+        let mut sign = 1.0;
+        let mut term = String::new();
+        let mut depth = 0i32;
+        let mut any = false;
+        for ch in v.chars() {
+            match ch {
+                '(' => { depth += 1; term.push(ch); }
+                ')' => { depth -= 1; term.push(ch); }
+                '+' | '-' if depth == 0 && !term.trim().is_empty() => {
+                    total += sign * resolve_css_length(term.trim(), basis, fs, root_fs, viewport)?;
+                    any = true;
+                    sign = if ch == '+' { 1.0 } else { -1.0 };
+                    term.clear();
+                }
+                _ => term.push(ch),
+            }
+        }
+        if any || sign < 0.0 {
+            total += sign * resolve_css_length(term.trim(), basis, fs, root_fs, viewport)?;
+            return Some(total);
+        }
+    }
+    let (num, unit) = split_number_unit(&v)?;
+    Some(match unit {
+        "" | "px" => num,
+        "em" => num * fs,
+        "rem" => num * root_fs,
+        "%" => num / 100.0 * basis?,
+        "vw" => num / 100.0 * viewport.width,
+        "vh" => num / 100.0 * viewport.height,
+        "vmin" => num / 100.0 * viewport.width.min(viewport.height),
+        "vmax" => num / 100.0 * viewport.width.max(viewport.height),
+        "pt" => num * 96.0 / 72.0,
+        "pc" => num * 16.0,
+        "in" => num * 96.0,
+        "cm" => num * 96.0 / 2.54,
+        "mm" => num * 96.0 / 25.4,
+        "ch" => num * fs * 0.5,
+        "ex" => num * fs * 0.5,
+        _ => return None,
     })
 }
 

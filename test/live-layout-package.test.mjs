@@ -40,3 +40,39 @@ test('optional provider is a host capability and failure for transferred geometr
   assert.throws(()=>r.eval("document.getElementById('a').getBoundingClientRect().width"),/Native layout provider required/i);
   r.dispose();
 });
+
+test('layout skips detached and same-value writes without skipping MutationObservers or connected dependencies',async()=>{
+  let calls=0;
+  const provider=(...args)=>{calls++;return nativeLayout(...args)};
+  const e=await createEngine({layoutProvider:provider,pool:false});
+  let r;
+  try{
+    e.loadNativeDocument('<style>.container{display:flex;color:red}.container.blue{color:blue}.container>.first + .second{width:40px}.second{height:20px;width:10px}</style><div id=row class=container><div id=a class=first></div><div id=b class=second></div></div><template id=tpl></template>');
+    e.eval(`globalThis.a=document.getElementById('a');globalThis.b=document.getElementById('b');globalThis.row=document.getElementById('row');
+      globalThis.events=[]; globalThis.obs=new MutationObserver(xs=>events.push(...xs.map(x=>[x.attributeName,x.oldValue])));
+      obs.observe(row,{attributes:true,attributeOldValue:true,subtree:true});
+      globalThis.detached=document.createElement('div');globalThis.detachedEvents=[];
+      globalThis.detachedObs=new MutationObserver(xs=>detachedEvents.push(...xs.map(x=>x.attributeName)));
+      detachedObs.observe(detached,{attributes:true});
+      a.style.width='60px';`);
+    assert.deepEqual(e.eval('[a.offsetWidth,b.offsetWidth]'),[60,40]);
+    const loaded=calls;
+    e.eval(`row.setAttribute('class','container');a.style.width='60px';detached.className='fixture';detached.appendChild(document.createElement('span'));
+      detached.attachShadow({mode:'open'}).appendChild(document.createElement('span'));`);
+    assert.deepEqual(e.eval('[a.offsetWidth,b.offsetWidth,getComputedStyle(b).color,detached.offsetWidth]'),[60,40,'rgb(255, 0, 0)',0]);
+    assert.equal(calls,loaded,'same attributes and unconnected DOM do not invalidate native layout');
+    assert.deepEqual(e.eval('events.slice(-2)'),[['class','container'],['style','width: 60px;']]);
+    assert.deepEqual(e.eval('detachedEvents'),['class']);
+    e.eval("document.getElementById('tpl').content.appendChild(document.createElement('span'))");
+    e.eval('b.offsetWidth');
+    assert.equal(calls,loaded+1,'serialized template content remains conservatively invalidated');
+    const bytes=e.snapshotFull();e.dispose();r=await restoreEngine(bytes,{layoutProvider:provider,pool:false});
+    const restoredCalls=calls;
+    assert.deepEqual(r.eval("row.setAttribute('class','container');detached.setAttribute('class','fixture');[b.offsetWidth,getComputedStyle(b).color]"),[40,'rgb(255, 0, 0)']);
+    assert.equal(calls,restoredCalls,'invalidation behavior survives restore');
+    assert.deepEqual(r.eval("row.className='container blue';a.className='not-first';[b.offsetWidth,getComputedStyle(b).color]"),[10,'rgb(0, 0, 255)']);
+    assert.equal(calls,restoredCalls+1,'connected ancestor/sibling changes still cascade and reflow together');
+    r.eval("row.appendChild(detached);b.offsetWidth");
+    assert.equal(calls,restoredCalls+2,'insertion of formerly detached content invalidates');
+  }finally{if(r)r.dispose();else e.dispose()}
+});

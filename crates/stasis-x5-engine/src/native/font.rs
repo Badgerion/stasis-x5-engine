@@ -677,6 +677,35 @@ pub fn measure(text: &str, style: &TextStyle) -> f64 {
     width.max(0.0)
 }
 
+/// Source cluster ends in UTF-16 code units, with cumulative advances in px.
+/// Shares shaping, kerning, and spacing with measure; partial selections
+/// inside a shaped cluster can therefore use the entire cluster rectangle.
+pub fn measure_clusters(text: &str, style: &TextStyle) -> (f64, Vec<(usize, f64)>) {
+    let glyphs = shape(text, style);
+    let scale = style.size / metrics(style.family).units_per_em;
+    let mut advance = 0.0;
+    let mut end = 0;
+    let mut edges = Vec::with_capacity(glyphs.len() + 1);
+    edges.push((0, 0.0));
+    for (i, g) in glyphs.iter().enumerate() {
+        advance += g.advance;
+        if style.kerning {
+            if let Some(next) = glyphs.get(i + 1) {
+                if let (Some(a), Some(b)) = (g.text.chars().last(), next.text.chars().next()) {
+                    advance += kern_adjustment(a, b) * scale;
+                }
+            }
+        }
+        advance += style.letter_spacing * g.text.chars().count() as f64;
+        advance += style.word_spacing * g.text.chars().filter(|c| *c == ' ').count() as f64;
+        end += g.text.encode_utf16().count();
+        edges.push((end, advance));
+    }
+    let width = if style.size <= 0.0 { 0.0 } else { advance.max(0.0) };
+    for (_, x) in &mut edges { *x = x.clamp(0.0, width); }
+    (width, edges)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
