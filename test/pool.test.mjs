@@ -256,3 +256,23 @@ test('pool: private layout provider is discarded between engine lifecycles and s
     assert.deepEqual(restored.eval("document.getElementById('a').style.width='82px';[document.getElementById('a').offsetWidth,getComputedStyle(document.getElementById('a')).color]"),[82,'rgb(255, 0, 0)']);
   }finally{a?.dispose();b?.dispose();restored?.dispose();pool.dispose()}
 });
+
+test('pool: concurrent/repeated warmup and retained cap while a lease is active', async () => {
+  const base=await createBaseImage({host});
+  const pool=createPool({size:1,host,base});
+  await Promise.all([pool.warmup(1),pool.warmup(1),pool.warmup(1)]);
+  assert.equal(pool.stats().totalInstances,1);
+  assert.equal(pool.stats().idle,1);
+  const lease=await pool.fork();
+  await pool.warmup(1);
+  assert.equal(pool.stats().totalInstances,1);
+  const fallback=await pool.fork();
+  assert.equal(pool.stats().totalInstances,1);
+  fallback.dispose();lease.dispose();
+  assert.equal(pool.stats().idle,1);
+  pool.dispose();
+  const zero=createPool({size:3,host,base,maxMemoryBytes:0});
+  await zero.warmup();
+  assert.equal(zero.stats().totalInstances,0);
+  zero.dispose();
+});

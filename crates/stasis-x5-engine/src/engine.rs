@@ -431,8 +431,7 @@ impl Engine {
             // globals are not restored by overwriting linear memory.
             self.inst.take();
             if let Some(record) = self.pool_record.take() {
-                let mut total = record.pool.total.lock().unwrap();
-                *total = total.saturating_sub(1);
+                record.pool.release();
             }
         }
         result
@@ -642,6 +641,16 @@ impl Engine {
     }
 }
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // An abandoned lease must not permanently consume warm pool
+        // capacity. Never return an implicitly dropped/trapped store.
+        if let Some(record) = self.pool_record.take() {
+            record.pool.release();
+        }
+    }
+}
+
 pub fn create_engine(host: HostTable, clock: Clock) -> Result<Engine> {
     create_engine_with_nested_wasm_memory(host, clock, DEFAULT_NESTED_WASM_MEMORY_BYTES)
 }
@@ -675,6 +684,9 @@ fn check_restore_headers(chain: &[&[u8]], host: &HostTable) -> Result<(Header, H
     if chain.is_empty() {
         return Err(StasisSnapshotError::new("empty-chain", "snapshot chain is empty"));
     }
+    if chain.len() > MAX_CHAIN_ARTIFACTS {
+        return Err(StasisSnapshotError::new("chain-too-deep", "snapshot chain contains too many artifacts"));
+    }
     let first = decode_header(chain[0])?;
     let last = decode_header(chain[chain.len() - 1])?;
     for bytes in chain {
@@ -682,6 +694,12 @@ fn check_restore_headers(chain: &[&[u8]], host: &HostTable) -> Result<(Header, H
         verify_guest_image(&h)?;
         if h.host_table_version != HOST_TABLE_VERSION || h.host_table_hash != host_table_hash(host) {
             return Err(StasisSnapshotError::new("host-table-mismatch", "snapshot host table does not match the supplied host functions: restore refused rather than binding host ids to the wrong functions"));
+        }
+        if h.memory_size < DEFAULT_MEMORY_BYTES || h.memory_size > MAX_SNAPSHOT_MEMORY_BYTES || h.memory_size % 65536 != 0 {
+            return Err(StasisSnapshotError::new("size-mismatch", "invalid declared guest Wasm memory size"));
+        }
+        if first.kind == "base" && h.kind == "pagediff" && h.base_version != first.base_version {
+            return Err(StasisSnapshotError::new("base-version-mismatch", "pagediff base version does not match supplied base"));
         }
     }
     if chain.len() == 2 && last.kind == "pagediff" && last.base_id.as_deref() != Some(&snapshot_id(chain[0])) {
@@ -727,6 +745,9 @@ fn materialize_for_restore(chain: &[&[u8]], engine_base: Option<&BaseInfo>) -> R
         let mut page_index = info.page_hashes.clone();
         for bytes in &chain[1..] {
             let (header, image) = decode_snapshot(bytes)?;
+            if header.kind != "pagediff" {
+                return Err(StasisSnapshotError::new("bad-chain", "non-pagediff after base"));
+            }
             if header.chain_depth > MAX_CHAIN_DEPTH {
                 return Err(StasisSnapshotError::new("chain-too-deep", "snapshot chain too deep"));
             }
@@ -825,23 +846,36 @@ pub struct PoolStats {
     pub checkouts: usize,
     pub checkins: usize,
     pub created: usize,
+    pub retained: usize,
+    pub idle: usize,
 }
 impl PoolInner {
+    fn reserve(&self) -> bool {
+        let mut total = self.total.lock().unwrap();
+        if *total >= self.size { return false; }
+        *total += 1;
+        true
+    }
+    fn release(&self) {
+        let mut total = self.total.lock().unwrap();
+        *total = total.saturating_sub(1);
+    }
     fn checkin(&self, record: Box<PoolRecord>, mut inst: Instance) {
         // Drop tenant closures at checkin.
         inst.store.data_mut().host = Vec::new();
+        inst.store.data_mut().clock = system_clock();
         inst.store.data_mut().cache = None;
         self.stats.lock().unwrap().checkins += 1;
         // Wasm memory cannot shrink; never place an expanded instance
         // back into the default-size bucket used by other tenants.
         if inst.memory.data_size(&inst.store) != DEFAULT_MEMORY_BYTES {
-            *self.total.lock().unwrap() -= 1;
+            self.release();
             return;
         }
         let mut idle = self.idle.lock().unwrap();
         let idle_count: usize = idle.values().map(|v| v.len()).sum();
         if idle_count >= self.size {
-            *self.total.lock().unwrap() -= 1;
+            self.release();
             return;
         }
         idle.entry(record.key.clone()).or_default().push((inst, None));
@@ -889,11 +923,26 @@ impl Pool {
         check_restore_headers(&[base_bytes.as_slice()], &self.host)?;
         let info = base_info_from_bytes(&base_bytes)?;
         let key = self.bucket_key(&self.host, Some(&info.id));
-        for _ in 0..count.min(self.inner.size) {
-            let mut inst = make_instance(self.host.clone(), self.clock.clone())?;
-            overwrite_memory(&mut inst, &info.memory)?;
-            authorize_nested_wasm_restore(&mut inst, self.nested_wasm_memory_bytes)?;
-            *self.inner.total.lock().unwrap() += 1;
+        let idle_count: usize = self.inner.idle.lock().unwrap().values().map(|v| v.len()).sum();
+        for _ in idle_count..count.min(self.inner.size) {
+            if !self.inner.reserve() { break; }
+            let created = (|| -> Result<Instance> {
+                let mut inst=make_instance(self.host.clone(),self.clock.clone())?;
+                overwrite_memory(&mut inst,&info.memory)?;
+                authorize_nested_wasm_restore(&mut inst,self.nested_wasm_memory_bytes)?;
+                Ok(inst)
+            })();
+            let mut inst=match created {
+                Ok(inst)=>inst,
+                Err(error)=>{self.inner.release();return Err(error);}
+            };
+            if inst.memory.data_size(&inst.store) != DEFAULT_MEMORY_BYTES {
+                self.inner.release();
+                break;
+            }
+            inst.store.data_mut().host=Vec::new();
+            inst.store.data_mut().clock=system_clock();
+            inst.store.data_mut().cache=None;
             self.inner.stats.lock().unwrap().created += 1;
             self.inner.idle.lock().unwrap().entry(key.clone()).or_default().push((inst, Some(info.id.clone())));
         }
@@ -936,14 +985,11 @@ impl Pool {
         let expose = self.base.is_some();
         match self.checkout(&self.host, self.clock.clone(), Some(&info.id)) {
             Some((mut inst, pristine, key)) => {
-                if pristine.as_deref() != Some(&info.id) {
-                    overwrite_memory(&mut inst, &info.memory)?;
-                }
-                if let Err(error) = authorize_nested_wasm_restore(&mut inst, self.nested_wasm_memory_bytes) {
-                    let mut total=self.inner.total.lock().unwrap();
-                    *total=total.saturating_sub(1);
-                    return Err(error);
-                }
+                let prepared=(|| -> Result<()> {
+                    if pristine.as_deref()!=Some(&info.id) {overwrite_memory(&mut inst,&info.memory)?;}
+                    authorize_nested_wasm_restore(&mut inst,self.nested_wasm_memory_bytes)
+                })();
+                if let Err(error)=prepared {self.inner.release();return Err(error);}
                 Ok(Engine {
                     inst: Some(inst),
                     host: self.host.clone(),
@@ -975,23 +1021,21 @@ impl Pool {
         let base_id = engine_base.as_ref().map(|b| b.id.clone());
         match self.checkout(&self.host, self.clock.clone(), base_id.as_deref()) {
             Some((mut inst, pristine, key)) => {
-                if pristine.as_deref() == base_id.as_deref() && chain.len() == 2 && last.kind == "pagediff" {
-                    // Diff in place on the pristine base image.
-                    let (_h, image) = decode_snapshot(chain[1])?;
-                    let info = engine_base.clone().unwrap();
-                    let memory = inst.memory.data_mut(&mut inst.store);
-                    apply_page_diff(memory, &image, &last, Some(&info.page_hashes))?;
-                } else if pristine.as_deref() == base_id.as_deref() && chain.len() == 1 {
-                    // Fork: base already loaded.
-                } else {
-                    let memory = materialize_for_restore(&chain, engine_base.as_deref())?;
-                    overwrite_memory(&mut inst, &memory)?;
-                }
-                if let Err(error) = authorize_nested_wasm_restore(&mut inst, self.nested_wasm_memory_bytes) {
-                    let mut total=self.inner.total.lock().unwrap();
-                    *total=total.saturating_sub(1);
-                    return Err(error);
-                }
+                let prepared=(|| -> Result<()> {
+                    let pristine_base=base_id.is_some() && pristine.as_deref()==base_id.as_deref();
+                    if pristine_base && chain.len()==2 && last.kind=="pagediff" {
+                        // Diff in place on the pristine base image.
+                        let (_h,image)=decode_snapshot(chain[1])?;
+                        let info=engine_base.as_ref().unwrap();
+                        let memory=inst.memory.data_mut(&mut inst.store);
+                        apply_page_diff(memory,&image,&last,Some(&info.page_hashes))?;
+                    } else if !(pristine_base && chain.len()==1) {
+                        let memory=materialize_for_restore(&chain,engine_base.as_deref())?;
+                        overwrite_memory(&mut inst,&memory)?;
+                    }
+                    authorize_nested_wasm_restore(&mut inst,self.nested_wasm_memory_bytes)
+                })();
+                if let Err(error)=prepared {self.inner.release();return Err(error);}
                 Ok(Engine {
                     inst: Some(inst),
                     host: self.host.clone(),
@@ -1008,6 +1052,9 @@ impl Pool {
     }
 
     pub fn stats(&self) -> PoolStats {
-        self.inner.stats.lock().unwrap().clone()
+        let mut stats=self.inner.stats.lock().unwrap().clone();
+        stats.retained=*self.inner.total.lock().unwrap();
+        stats.idle=self.inner.idle.lock().unwrap().values().map(|v|v.len()).sum();
+        stats
     }
 }

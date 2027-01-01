@@ -41,14 +41,26 @@ export declare function restoreEngine(bytes: Buffer | Buffer[], options?: Restor
 export declare function createBaseImage(options?: EngineOptions): Promise<Buffer>;
 export declare function baseImageInfo(bytes: Buffer): Record<string, unknown>;
 export declare function compactChain(bytes: Buffer | Buffer[], options?: { host?: EngineOptions['host'] }): Buffer;
+export type PoolOptions = {
+  size?: number;
+  host?: EngineOptions['host'];
+  clock?: EngineOptions['clock'];
+  base?: Buffer | null;
+  idleTimeoutMs?: number;
+  /** Retained-pool byte budget, not an admission limit on active cold engines. */
+  maxMemoryBytes?: number | null;
+  memoryBytes?: number;
+};
 export declare class StasisPool {
-  constructor(options?: { size?: number });
-  stats(): Record<string, number>;
-  fork(base: Buffer, options?: EngineOptions): Promise<StasisEngine>;
-  warmup(count?: number, options?: EngineOptions): Promise<void>;
+  constructor(options?: PoolOptions);
+  stats(): { size: number; idle: number; checkedOut: number; totalInstances: number; estimatedMemoryBytes: number; memoryBytesPerInstance: number; maxMemoryBytes: number | null; [key: string]: unknown };
+  fork(options?: Buffer | EngineOptions): Promise<StasisEngine>;
+  createEngine(options?: EngineOptions): Promise<StasisEngine>;
+  restore(bytes: Buffer | Buffer[], options?: RestoreOptions): Promise<StasisEngine>;
+  warmup(count?: number, options?: EngineOptions): Promise<ReturnType<StasisPool['stats']>>;
   dispose(): void;
 }
-export declare function createPool(options?: { size?: number }): StasisPool;
+export declare function createPool(options?: PoolOptions): StasisPool;
 export declare function setDefaultPool(pool: StasisPool | null): void;
 export declare function getDefaultPool(): StasisPool | null;
 export declare class StasisSnapshotError extends Error { code: string; }

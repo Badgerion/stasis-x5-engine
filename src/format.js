@@ -63,6 +63,34 @@ export const MAGIC = Buffer.from('STASIS01', 'ascii');
 export const FORMAT_VERSION = 2;
 export const MAX_CHAIN_DEPTH = 16;
 export const PAGE_SIZE = 4096;
+// The shipped guest has a hard 2 GiB Wasm ceiling. Container inspection
+// must not allocate unbounded decompression output or arbitrary headers.
+export const MAX_SNAPSHOT_MEMORY_BYTES = 2 ** 31;
+export const MAX_SNAPSHOT_HEADER_BYTES = 64 * 1024;
+export const MAX_CHAIN_ARTIFACTS = MAX_CHAIN_DEPTH + 2;
+function expectedPayloadSize(header) {
+  if (!header || typeof header !== 'object' || Array.isArray(header))
+    throw new StasisSnapshotError('bad-header', 'snapshot header must be an object');
+  if (header.formatVersion !== 1 && header.formatVersion !== FORMAT_VERSION)
+    throw new StasisSnapshotError('unsupported-version', `unsupported snapshot format version ${header.formatVersion}`);
+  const size = header.memorySize;
+  if (!Number.isSafeInteger(size) || size < 0 || size > MAX_SNAPSHOT_MEMORY_BYTES)
+    throw new StasisSnapshotError('snapshot-memory-limit', 'snapshot memory size exceeds container limits');
+  const depth = header.chainDepth ?? 0;
+  if (!Number.isSafeInteger(depth) || depth < 0 || depth > MAX_CHAIN_DEPTH)
+    throw new StasisSnapshotError('chain-too-deep', 'snapshot chain depth exceeds limit');
+  if (header.kind === 'pagediff') {
+    if (header.pageSize !== PAGE_SIZE || !Number.isSafeInteger(header.dirtyPageCount) ||
+      header.dirtyPageCount < 0 || header.dirtyPageCount > Math.ceil(size / PAGE_SIZE))
+      throw new StasisSnapshotError('bad-page', 'invalid pagediff page size or dirty page count');
+    if (typeof header.imagePageHash !== 'string' || !/^[a-f0-9]{64}$/.test(header.imagePageHash))
+      throw new StasisSnapshotError('bad-header', 'pagediff requires a resulting image checksum');
+    return header.dirtyPageCount * (4 + PAGE_SIZE);
+  }
+  if (!['full', 'base', 'incremental'].includes(header.kind))
+    throw new StasisSnapshotError('bad-kind', `unknown snapshot kind ${header.kind}`);
+  return size;
+}
 // A tab diff that dirties more than this fraction of all pages, or whose
 // payload exceeds this fraction of the base artifact, is stored as a fresh
 // full image instead (rebase). Past that point the diff no longer pays.
@@ -170,21 +198,34 @@ export function decodeHeader(bytes) {
   }
   const headerLen = buf.readUInt32LE(MAGIC.length);
   const headerStart = MAGIC.length + 4;
+  if (headerLen > MAX_SNAPSHOT_HEADER_BYTES)
+    throw new StasisSnapshotError('bad-header', 'snapshot header exceeds size limit');
   if (headerStart + headerLen > buf.length) {
     throw new StasisSnapshotError('truncated', 'snapshot header extends past end of input');
   }
   try {
-    return JSON.parse(buf.subarray(headerStart, headerStart + headerLen).toString('utf8'));
+    const header = JSON.parse(buf.subarray(headerStart, headerStart + headerLen).toString('utf8'));
+    if (!header || typeof header !== 'object' || Array.isArray(header)) throw new Error('invalid header');
+    return header;
   } catch {
     throw new StasisSnapshotError('bad-header', 'snapshot header is not valid JSON');
   }
 }
 
 export function applyPageDiff(memory, payload, header, baseIndex = null) {
-  const pageSize = header.pageSize || PAGE_SIZE;
+  const pageSize = PAGE_SIZE;
   const count = header.dirtyPageCount;
-  if (!Number.isInteger(count) || count < 0 || payload.length !== count * (4 + pageSize)) {
-    throw new StasisSnapshotError('size-mismatch', 'pagediff payload size does not match header dirtyPageCount');
+  const expected = expectedPayloadSize(header);
+  if (header.kind !== 'pagediff' || header.memorySize !== memory.length || payload.length !== expected)
+    throw new StasisSnapshotError('size-mismatch', 'pagediff shape does not match target memory');
+  // Validate every index before writing any page. Encoders produce sorted,
+  // unique indices; reject duplicate, out-of-order or out-of-range entries.
+  let previous = -1;
+  for (let i = 0; i < count; i++) {
+    const page = payload.readUInt32LE(i * 4);
+    if (page <= previous || page * pageSize >= memory.length)
+      throw new StasisSnapshotError('bad-page', 'invalid or duplicate pagediff page');
+    previous = page;
   }
   const words = new Uint32Array(memory.buffer, memory.byteOffset, Math.floor(memory.length / 4));
   const wordsPerPage = pageSize / 4;
@@ -254,33 +295,20 @@ export function encodeSnapshot({
 
 export function decodeSnapshot(bytes) {
   const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
-  if (buf.length < MAGIC.length + 4 || !buf.subarray(0, MAGIC.length).equals(MAGIC)) {
-    throw new StasisSnapshotError('bad-magic', 'not a Stasis snapshot: magic mismatch');
-  }
-  const headerLen = buf.readUInt32LE(MAGIC.length);
-  const headerStart = MAGIC.length + 4;
-  if (headerStart + headerLen > buf.length) {
-    throw new StasisSnapshotError('truncated', 'snapshot header extends past end of input');
-  }
-  let header;
-  try {
-    header = JSON.parse(buf.subarray(headerStart, headerStart + headerLen).toString('utf8'));
-  } catch {
-    throw new StasisSnapshotError('bad-header', 'snapshot header is not valid JSON');
-  }
-  if (header.formatVersion !== 1 && header.formatVersion !== FORMAT_VERSION) {
-    throw new StasisSnapshotError('unsupported-version', `unsupported snapshot format version ${header.formatVersion}`);
-  }
-  const payload = buf.subarray(headerStart + headerLen);
+  const header = decodeHeader(buf);
+  const expected = expectedPayloadSize(header);
+  const payload = buf.subarray(MAGIC.length + 4 + buf.readUInt32LE(MAGIC.length));
   if (sha256Hex(payload) !== header.payloadSha256) {
     throw new StasisSnapshotError('checksum-mismatch', 'snapshot payload checksum mismatch: corrupted or tampered snapshot refused');
   }
   let image;
   try {
-    image = brotliDecompressSync(payload);
+    image = brotliDecompressSync(payload, { maxOutputLength: Math.max(1, expected) });
   } catch {
-    throw new StasisSnapshotError('decompress-failed', 'snapshot payload failed brotli decompression');
+    throw new StasisSnapshotError('decompress-failed', 'snapshot payload failed bounded brotli decompression');
   }
+  if (image.length !== expected)
+    throw new StasisSnapshotError('size-mismatch', 'snapshot payload size does not match header');
   if (header.kind !== 'pagediff') {
     if (image.length !== header.memorySize) {
       throw new StasisSnapshotError('size-mismatch', `snapshot image size ${image.length} does not match header memorySize ${header.memorySize}`);
@@ -302,6 +330,7 @@ export function snapshotId(bytes) {
 export function materializeSnapshot(bytesOrChain) {
   const chain = Array.isArray(bytesOrChain) ? bytesOrChain : [bytesOrChain];
   if (chain.length === 0) throw new StasisSnapshotError('empty-chain', 'snapshot chain is empty');
+  if (chain.length > MAX_CHAIN_ARTIFACTS) throw new StasisSnapshotError('chain-too-deep', 'snapshot chain contains too many artifacts');
   let memory = null;
   let lastHeader = null;
   let lastArtifactId = null;

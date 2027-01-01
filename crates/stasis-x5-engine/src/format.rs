@@ -16,11 +16,15 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
+use std::io::Read;
 
 pub const MAGIC: &[u8; 8] = b"STASIS01";
 pub const FORMAT_VERSION: u32 = 2;
 pub const MAX_CHAIN_DEPTH: u32 = 16;
 pub const PAGE_SIZE: usize = 4096;
+pub const MAX_SNAPSHOT_MEMORY_BYTES: usize = 1usize << 31;
+pub const MAX_SNAPSHOT_HEADER_BYTES: usize = 64 * 1024;
+pub const MAX_CHAIN_ARTIFACTS: usize = MAX_CHAIN_DEPTH as usize + 2;
 pub const REBASE_DIRTY_FRACTION: f64 = 0.25;
 pub const REBASE_PAYLOAD_FRACTION: f64 = 0.6;
 pub const ENGINE_ABI: &str = "guest-wasm-quickjs-2";
@@ -92,10 +96,44 @@ fn compress(bytes: &[u8]) -> Vec<u8> {
     brotli::BrotliCompress(&mut &bytes[..], &mut out, &params).expect("brotli compress");
     out
 }
-fn decompress(bytes: &[u8]) -> Result<Vec<u8>> {
+fn expected_payload_size(header: &Header) -> Result<usize> {
+    if header.format_version != 1 && header.format_version != FORMAT_VERSION {
+        return Err(StasisSnapshotError::new("unsupported-version", "unsupported snapshot format version"));
+    }
+    if header.memory_size > MAX_SNAPSHOT_MEMORY_BYTES {
+        return Err(StasisSnapshotError::new("snapshot-memory-limit", "snapshot memory size exceeds container limits"));
+    }
+    if header.chain_depth > MAX_CHAIN_DEPTH {
+        return Err(StasisSnapshotError::new("chain-too-deep", "snapshot chain depth exceeds limit"));
+    }
+    match header.kind.as_str() {
+        "full" | "base" | "incremental" => Ok(header.memory_size),
+        "pagediff" => {
+            let count = header.dirty_page_count.filter(|n| *n <= header.memory_size.div_ceil(PAGE_SIZE))
+                .ok_or_else(|| StasisSnapshotError::new("bad-page", "invalid dirty page count"))?;
+            if header.page_size != Some(PAGE_SIZE) {
+                return Err(StasisSnapshotError::new("bad-page", "invalid pagediff page size"));
+            }
+            if !header.image_page_hash.as_ref().is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
+                return Err(StasisSnapshotError::new("bad-header", "pagediff requires a resulting image checksum"));
+            }
+            count.checked_mul(4 + PAGE_SIZE).ok_or_else(|| StasisSnapshotError::new("size-mismatch", "pagediff size overflow"))
+        }
+        _ => Err(StasisSnapshotError::new("bad-kind", "unknown snapshot kind")),
+    }
+}
+fn decompress(bytes: &[u8], expected: usize) -> Result<Vec<u8>> {
+    // Read no more than the declared size + one sentinel byte. Never
+    // inflate an attacker-controlled compressed payload without a bound.
     let mut out = Vec::new();
-    brotli::BrotliDecompress(&mut &bytes[..], &mut out)
-        .map_err(|_| StasisSnapshotError::new("decompress-failed", "snapshot payload failed brotli decompression"))?;
+    brotli::Decompressor::new(bytes, 8192).take(expected as u64 + 1).read_to_end(&mut out)
+        .map_err(|_| StasisSnapshotError::new("decompress-failed", "snapshot payload failed bounded brotli decompression"))?;
+    if out.len() > expected {
+        return Err(StasisSnapshotError::new("decompress-failed", "snapshot payload exceeds declared size"));
+    }
+    if out.len() != expected {
+        return Err(StasisSnapshotError::new("size-mismatch", "snapshot payload size does not match header"));
+    }
     Ok(out)
 }
 
@@ -161,10 +199,19 @@ pub fn encode_page_diff(memory: &[u8], base: &[u8], dirty: &[u32]) -> Vec<u8> {
 }
 
 pub fn apply_page_diff(memory: &mut [u8], payload: &[u8], header: &Header, base_index: Option<&[u64]>) -> Result<Vec<u64>> {
-    let page_size = header.page_size.unwrap_or(PAGE_SIZE);
-    let count = header.dirty_page_count.unwrap_or(usize::MAX);
-    if payload.len() != count * (4 + page_size) {
-        return Err(StasisSnapshotError::new("size-mismatch", "pagediff payload size does not match header dirtyPageCount"));
+    let page_size = PAGE_SIZE;
+    let expected = expected_payload_size(header)?;
+    if header.kind != "pagediff" || header.memory_size != memory.len() || payload.len() != expected {
+        return Err(StasisSnapshotError::new("size-mismatch", "pagediff shape does not match target memory"));
+    }
+    let count = header.dirty_page_count.unwrap();
+    let mut previous = None;
+    for i in 0..count {
+        let page = u32::from_le_bytes(payload[i*4..i*4+4].try_into().unwrap()) as usize;
+        if previous.is_some_and(|p| page <= p) || page >= memory.len().div_ceil(PAGE_SIZE) {
+            return Err(StasisSnapshotError::new("bad-page", "invalid or duplicate pagediff page"));
+        }
+        previous = Some(page);
     }
     for i in 0..count {
         let page = u32::from_le_bytes(payload[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
@@ -254,6 +301,9 @@ pub fn decode_header(bytes: &[u8]) -> Result<Header> {
         return Err(StasisSnapshotError::new("bad-magic", "not a Stasis snapshot: magic mismatch"));
     }
     let header_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if header_len > MAX_SNAPSHOT_HEADER_BYTES {
+        return Err(StasisSnapshotError::new("bad-header", "snapshot header exceeds size limit"));
+    }
     if 12 + header_len > bytes.len() {
         return Err(StasisSnapshotError::new("truncated", "snapshot header extends past end of input"));
     }
@@ -263,23 +313,19 @@ pub fn decode_header(bytes: &[u8]) -> Result<Header> {
 
 pub fn decode_snapshot(bytes: &[u8]) -> Result<(Header, Vec<u8>)> {
     let header = decode_header(bytes)?;
-    if header.format_version != 1 && header.format_version != FORMAT_VERSION {
-        return Err(StasisSnapshotError::new("unsupported-version", format!("unsupported snapshot format version {}", header.format_version)));
-    }
+    let expected = expected_payload_size(&header)?;
     let header_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let payload = &bytes[12 + header_len..];
     if sha256_hex(payload) != header.payload_sha256 {
         return Err(StasisSnapshotError::new("checksum-mismatch", "snapshot payload checksum mismatch: corrupted or tampered snapshot refused"));
     }
-    let image = decompress(payload)?;
+    let image = decompress(payload, expected)?;
     if header.kind != "pagediff" {
         if image.len() != header.memory_size {
             return Err(StasisSnapshotError::new("size-mismatch", format!("snapshot image size {} does not match header memorySize {}", image.len(), header.memory_size)));
         }
-        if let Some(expected) = &header.memory_sha256 {
-            if sha256_hex(&image) != *expected {
-                return Err(StasisSnapshotError::new("checksum-mismatch", "snapshot image checksum mismatch: corrupted snapshot refused"));
-            }
+        if header.memory_sha256.as_deref() != Some(sha256_hex(&image).as_str()) {
+            return Err(StasisSnapshotError::new("checksum-mismatch", "snapshot image checksum mismatch: corrupted snapshot refused"));
         }
     }
     Ok((header, image))
@@ -290,6 +336,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<(Header, Vec<u8>)> {
 pub fn materialize_snapshot(chain: &[&[u8]]) -> Result<(Header, Vec<u8>)> {
     if chain.is_empty() {
         return Err(StasisSnapshotError::new("empty-chain", "snapshot chain is empty"));
+    }
+    if chain.len() > MAX_CHAIN_ARTIFACTS {
+        return Err(StasisSnapshotError::new("chain-too-deep", "snapshot chain contains too many artifacts"));
     }
     let mut memory: Option<Vec<u8>> = None;
     let mut last_header: Option<Header> = None;

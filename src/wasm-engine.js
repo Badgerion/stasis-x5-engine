@@ -18,7 +18,7 @@ import {
   StasisSnapshotError, encodeSnapshot, decodeSnapshot, decodeHeader,
   materializeSnapshot, sha256Hex, snapshotId, pageHashIndex, pageIndexHash,
   encodePageDiff, scanDirtyPages, applyPageDiff, PAGE_SIZE, MAX_CHAIN_DEPTH,
-  REBASE_DIRTY_FRACTION, REBASE_PAYLOAD_FRACTION,
+  REBASE_DIRTY_FRACTION, REBASE_PAYLOAD_FRACTION, MAX_CHAIN_ARTIFACTS, MAX_SNAPSHOT_MEMORY_BYTES,
 } from './format.js';
 
 export { StasisSnapshotError, materializeSnapshot, decodeSnapshot, decodeHeader };
@@ -167,7 +167,7 @@ async function makeInstance(slot, options = {}) {
   // Same reserved host name, ID and registration order as native Rust.
   register('__stasisNativeLayout', -1);
   register('__stasisRandomBytes', -2);
-  return { instance, memory, ex, fingerprint: guestFingerprint(options), wasmBytes: guestWasmBytes(options) };
+  return { instance, memory, ex, fingerprint: guestFingerprint(options), wasmBytes: guestWasmBytes(options), clearHostCache: () => { cache = null; } };
 }
 
 const baseCache = new Map();
@@ -438,14 +438,21 @@ export function compactChain(bytesOrChain, { host = {} } = {}) {
 
 function checkHeaders(chain, host, fingerprint = guestFingerprint()) {
   if (!chain.length) throw new StasisSnapshotError('empty-chain', 'snapshot chain is empty');
+  if (chain.length > MAX_CHAIN_ARTIFACTS) throw new StasisSnapshotError('chain-too-deep', 'snapshot chain contains too many artifacts');
   for (const bytes of chain) {
     const h = decodeHeader(bytes);
     if (h.engineAbi !== ENGINE_ABI) throw new StasisSnapshotError('engine-abi-mismatch', 'snapshot ABI does not match this host');
     if (h.guestImageSha256 !== fingerprint) throw new StasisSnapshotError('guest-image-mismatch', 'snapshot guest binary or bootstrap does not match this host');
     if (h.hostTableVersion !== HOST_TABLE_VERSION || h.hostTableHash !== hostTableHash(host))
       throw new StasisSnapshotError('host-table-mismatch', 'snapshot host table does not match the supplied host functions: restore refused');
+    if (!Number.isSafeInteger(h.memorySize) || h.memorySize < MEMORY_BYTES ||
+        h.memorySize > MAX_SNAPSHOT_MEMORY_BYTES || h.memorySize % 65536)
+      throw new StasisSnapshotError('size-mismatch', 'invalid declared guest Wasm memory size');
   }
-  return { first: decodeHeader(chain[0]), last: decodeHeader(chain.at(-1)) };
+  const first=decodeHeader(chain[0]), last=decodeHeader(chain.at(-1));
+  if (first.kind==='base' && chain.slice(1).some(bytes=>decodeHeader(bytes).baseVersion!==first.baseVersion))
+    throw new StasisSnapshotError('base-version-mismatch', 'pagediff base version does not match supplied base');
+  return { first, last };
 }
 
 export async function restoreEngine(bytesOrChain, { host = {}, clock = () => Date.now(), base = null, pool, ...options } = {}) {
@@ -514,10 +521,13 @@ function percentile(samples, q) {
 export class StasisPool {
   constructor({ size = 4, host = {}, clock = () => Date.now(), base = null,
     idleTimeoutMs = 0, maxMemoryBytes = null, memoryBytes = MEMORY_BYTES } = {}) {
+    if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(memoryBytes) || memoryBytes < MEMORY_BYTES ||
+      (maxMemoryBytes !== null && (!Number.isSafeInteger(maxMemoryBytes) || maxMemoryBytes < 0)) ||
+      !Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 0) throw new RangeError('invalid pool capacity');
     this.size = size; this.host = host; this.clock = clock; this.base = base;
     this.idleTimeoutMs = idleTimeoutMs; this.memoryBytes = memoryBytes;
     this.maxMemoryBytes = maxMemoryBytes;
-    this._cap = maxMemoryBytes ? Math.max(0, Math.min(size, Math.floor(maxMemoryBytes / memoryBytes))) : size;
+    this._cap = maxMemoryBytes !== null ? Math.min(size, Math.floor(maxMemoryBytes / memoryBytes)) : size;
     this._buckets = new Map(); this._checkedOut = new Set(); this._total = 0; this._disposed = false;
     this._stats = { hits: 0, misses: 0, fallbacks: 0, checkouts: 0, checkins: 0,
       created: 0, evicted: 0, disposedInstances: 0, restores: 0, pooledRestores: 0,
@@ -525,39 +535,60 @@ export class StasisPool {
   }
   _key(host, options, size = MEMORY_BYTES) { return hostTableHash(host) + ":" + guestFingerprint(options) + ":" + size; }
   _idleCount() { return [...this._buckets.values()].reduce((a, b) => a + b.length, 0); }
+  _assertOpen() { if (this._disposed) throw new Error('pool disposed'); }
+  _reserve(size) {
+    if (this._disposed || size !== this.memoryBytes || this._total >= this._cap) return false;
+    this._total++;
+    return true;
+  }
+  _sample(samples, value) {
+    samples.push(value);
+    if (samples.length > 1024) samples.shift();
+  }
+  _clearTenant(record) {
+    record.slot.host = {};
+    record.slot.clock = () => Date.now();
+    record.slot.layoutProvider = null;
+    record.slot.defaultLayoutProvider = null;
+    record.inst.clearHostCache();
+  }
   async _checkout(host, clock, options, size) {
+    this._assertOpen();
     const started = performance.now();
     const key = this._key(host, options, size);
     const bucket = this._buckets.get(key) || [];
     this._stats.checkouts++;
     let record;
     if (bucket.length) {
-      record = bucket.pop(); this._stats.hits++;
+      record = bucket.pop(); if (!bucket.length) this._buckets.delete(key); this._stats.hits++;
       if (record.timer) clearTimeout(record.timer);
       if (record.used) this._stats.evicted++; // dirty heap overwritten at restore
       record.slot.host = host; record.slot.clock = clock; record.slot.layoutProvider = options.layoutProvider || null;
     } else {
       this._stats.misses++;
       const slot = { host, clock, layoutProvider: options.layoutProvider || null };
-      const inst = await makeInstance(slot, options);
+      const reserved = this._reserve(size);
+      let inst;
+      try { inst = await makeInstance(slot, options); this._assertOpen(); }
+      catch (error) { if (reserved) this._total--; throw error; }
       this._stats.created++;
-      record = { inst, slot, key, used: false, ephemeral: this._total >= this._cap };
-      if (record.ephemeral) this._stats.fallbacks++; else this._total++;
+      record = { inst, slot, key, used: false, ephemeral: !reserved };
+      if (record.ephemeral) this._stats.fallbacks++;
     }
     record.used = true;
     this._checkedOut.add(record);
-    this._stats.checkoutSamplesMs.push(performance.now() - started);
+    this._sample(this._stats.checkoutSamplesMs, performance.now() - started);
     return record;
   }
   _discard(record) {
-    record.slot.defaultLayoutProvider = null;
+    this._clearTenant(record);
     this._checkedOut.delete(record);
     if (record.timer) clearTimeout(record.timer);
     if (!record.ephemeral) this._total = Math.max(0, this._total - 1);
     this._stats.disposedInstances++;
   }
   _checkin(record) {
-    record.slot.defaultLayoutProvider = null;
+    this._clearTenant(record);
     this._stats.checkins++;
     this._checkedOut.delete(record);
     if (record.inst.memory.buffer.byteLength !== this.memoryBytes) { if (!record.ephemeral) this._total--; this._stats.disposedInstances++; return; }
@@ -571,22 +602,29 @@ export class StasisPool {
       record.timer = setTimeout(() => {
         const b = this._buckets.get(record.key) || [];
         const i = b.indexOf(record);
-        if (i >= 0) { b.splice(i, 1); this._total--; this._stats.evicted++; this._stats.disposedInstances++; }
+        if (i >= 0) { b.splice(i, 1); if (!b.length) this._buckets.delete(record.key); this._total--; this._stats.evicted++; this._stats.disposedInstances++; }
       }, this.idleTimeoutMs);
       if (record.timer.unref) record.timer.unref();
     }
     bucket.push(record); this._buckets.set(record.key, bucket);
   }
   async _createFresh({ host, clock, options }) {
-    // Fresh engines never reuse a dirty heap: bootstrap needs pristine.
+    this._assertOpen();
+    // Reserve before awaiting compilation so concurrent callers cannot
+    // oversubscribe the retained-pool capacity.
     const slot = { host, clock, layoutProvider: options.layoutProvider || null };
-    const inst = await makeInstance(slot, options);
+    let reserved = this._reserve(MEMORY_BYTES);
+    let inst;
+    try { inst = await makeInstance(slot, options); this._assertOpen(); }
+    catch (error) { if (reserved) this._total--; throw error; }
+    if (reserved && inst.memory.buffer.byteLength !== this.memoryBytes) { this._total--; reserved = false; }
     this._stats.created++;
-    const record = { inst, slot, key: this._key(host, options, inst.memory.buffer.byteLength), used: true, ephemeral: this._total >= this._cap };
-    if (record.ephemeral) this._stats.fallbacks++; else this._total++;
+    const record = { inst, slot, key: this._key(host, options, inst.memory.buffer.byteLength), used: true, ephemeral: !reserved };
+    if (record.ephemeral) this._stats.fallbacks++;
     this._checkedOut.add(record);
     const engine = new Engine({ inst, slot, poolRecord: { pool: this, record } });
-    engine.eval(bootstrapCode());
+    try { engine.eval(bootstrapCode()); }
+    catch (error) { engine.dispose(); throw error; }
     return engine;
   }
   async _restore({ host, clock, memory, base, options }) {
@@ -597,24 +635,31 @@ export class StasisPool {
       overwrite(record.inst, memory, record.slot);
       authorizeNestedWasmRestore(record.inst,options);
     } catch(error) {this._discard(record);throw error;}
-    this._stats.restoreSamplesMs.push(performance.now() - started);
+    this._sample(this._stats.restoreSamplesMs, performance.now() - started);
     return new Engine({ inst: record.inst, slot: record.slot, base, poolRecord: { pool: this, record } });
   }
   async warmup(count = this.size, options = {}) {
+    this._assertOpen();
+    if (!Number.isSafeInteger(count) || count < 0) throw new RangeError('invalid warmup count');
     const host = options.host || this.host; const clock = options.clock || this.clock;
     const n = Math.min(count, this._cap);
     for (let i = this._idleCount(); i < n; i++) {
+      if (!this._reserve(MEMORY_BYTES)) break;
       const slot = { host, clock, layoutProvider: options.layoutProvider || null };
-      const inst = await makeInstance(slot, options);
-      this._stats.created++; this._total++;
+      let inst;
+      try { inst = await makeInstance(slot, options); this._assertOpen(); }
+      catch (error) { this._total--; throw error; }
+      if (inst.memory.buffer.byteLength !== this.memoryBytes) { this._total--; break; }
+      this._stats.created++;
       const key = this._key(host, options, inst.memory.buffer.byteLength);
       const bucket = this._buckets.get(key) || [];
       const record = { inst, slot, key, used: false, ephemeral: false };
+      this._clearTenant(record);
       if (this.idleTimeoutMs > 0) {
         record.timer = setTimeout(() => {
           const b = this._buckets.get(key) || [];
           const i = b.indexOf(record);
-          if (i >= 0) { b.splice(i, 1); this._total--; this._stats.evicted++; this._stats.disposedInstances++; }
+          if (i >= 0) { b.splice(i, 1); if (!b.length) this._buckets.delete(record.key); this._total--; this._stats.evicted++; this._stats.disposedInstances++; }
         }, this.idleTimeoutMs);
         if (record.timer.unref) record.timer.unref();
       }
@@ -658,6 +703,7 @@ export class StasisPool {
       for (const record of bucket) { if (record.timer) clearTimeout(record.timer); this._total--; this._stats.disposedInstances++; }
       bucket.length = 0;
     }
+    this._buckets.clear();
   }
 }
 export function createPool(options) { return new StasisPool(options); }
