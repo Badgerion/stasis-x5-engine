@@ -30,7 +30,7 @@ typedef struct WorkerState {
     JSContext *realm;
     char *url; /* Immutable normalized URL, guest malloc allocation. */
     JSValue code; /* Immutable entry source string, retained until reap. */
-    int module, started, ready, closed, prefer_timer;
+    int module, frame, started, ready, closed, prefer_timer;
     WorkerQueue inbox, outbox;
 } WorkerState;
 
@@ -455,7 +455,7 @@ static JSValue worker_main_network_alive(JSContext *c,JSValueConst this_val,int 
     uint32_t id;
     if(c!=ctx||argc!=1||JS_ToUint32(c,&id,argv[0]))return JS_ThrowTypeError(c,"invalid worker id");
     WorkerState *w=worker_find(id);
-    return JS_NewBool(c,w&&w->realm&&!w->closed);
+    return JS_NewBool(c,w&&w->realm&&!w->closed&&!w->frame);
 }
 
 static JSValue worker_main_network_complete(JSContext *c,JSValueConst this_val,int argc,JSValueConst *argv)
@@ -469,7 +469,7 @@ static JSValue worker_main_network_complete(JSContext *c,JSValueConst this_val,i
         worker_clear_exception(c);return JS_ThrowTypeError(c,"invalid worker network delivery");
     }
     WorkerState *w=worker_find(id);
-    if(!w||!w->realm||w->closed)return JS_FALSE;
+    if(!w||!w->realm||w->closed||w->frame)return JS_FALSE;
     JSContext *child=w->realm;
     JSValue args[2]={JS_NewInt64(child,seq),JS_DupValue(child,argv[2])};
     worker_active++;
@@ -489,7 +489,7 @@ static void worker_def(JSContext *c, JSValue global, const char *name, JSCFuncti
     JS_DefinePropertyValueStr(c,global,name,JS_NewCFunction(c,fn,name,argc),0);
 }
 
-static JSValue worker_main_create(JSContext *c, JSValueConst t,int argc,JSValueConst *argv)
+static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSValueConst *argv,int frame)
 {
     (void)t;
     if(c!=ctx || worker_active) return JS_ThrowTypeError(c,"reentrant worker creation");
@@ -504,7 +504,7 @@ static JSValue worker_main_create(JSContext *c, JSValueConst t,int argc,JSValueC
     const char *code=JS_ToCStringLen(c,&code_len,argv[1]);
     const char *boot=JS_ToCStringLen(c,&boot_len,argv[2]);
     if(!url || !code || !boot || !url_len || url_len>8192 || memchr(url,0,url_len) ||
-       code_len>WORKER_SOURCE_MAX || boot_len>WORKER_BOOTSTRAP_MAX) {
+       code_len>WORKER_SOURCE_MAX || boot_len>(frame?1024u*1024u:WORKER_BOOTSTRAP_MAX)) {
         if(url)JS_FreeCString(c,url); if(code)JS_FreeCString(c,code); if(boot)JS_FreeCString(c,boot);
         worker_clear_exception(c);
         return JS_ThrowRangeError(c,"worker source exceeds limits or URL is invalid");
@@ -512,7 +512,7 @@ static JSValue worker_main_create(JSContext *c, JSValueConst t,int argc,JSValueC
     w->url=malloc(url_len+1);
     if(!w->url) { JS_FreeCString(c,url);JS_FreeCString(c,code);JS_FreeCString(c,boot);return JS_ThrowOutOfMemory(c); }
     memcpy(w->url,url,url_len+1);
-    w->id=++worker_seq; w->module=JS_ToBool(c,argv[3]);
+    w->id=++worker_seq; w->frame=frame; w->module=frame?0:JS_ToBool(c,argv[3]);
     w->realm=JS_NewContext(rt);
     JS_FreeCString(c,url); JS_FreeCString(c,code);
     if(!w->realm) { free(w->url);memset(w,0,sizeof(*w));JS_FreeCString(c,boot);return JS_ThrowOutOfMemory(c); }
@@ -528,8 +528,9 @@ static JSValue worker_main_create(JSContext *c, JSValueConst t,int argc,JSValueC
     worker_def(child,g,"__stasisNativeClone",worker_clone,2);
     worker_def(child,g,"__stasisWorkerPost",worker_child_send,2);
     worker_def(child,g,"__stasisWorkerReady",worker_child_ready,0);
-    worker_def(child,g,"__stasisWorkerClose",worker_child_close,0);
     worker_def(child,g,"__stasisWorkerFail",worker_child_error,2);
+    if (!frame) {
+    worker_def(child,g,"__stasisWorkerClose",worker_child_close,0);
     worker_def(child,g,"__stasisWorkerNetworkSubmit",worker_network_submit,1);
     worker_def(child,g,"__stasisWorkerNetworkCancel",worker_network_cancel,1);
     JS_DefinePropertyValueStr(child,g,"__stasisWorkerResolve",
@@ -538,6 +539,17 @@ static JSValue worker_main_create(JSContext *c, JSValueConst t,int argc,JSValueC
         JS_NewCFunctionMagic(child,worker_resolver,"__stasisWorkerRead",1,JS_CFUNC_generic_magic,1),0);
     JS_DefinePropertyValueStr(child,g,"__stasisWorkerEntryURL",JS_NewString(child,w->url),0);
     JS_DefinePropertyValueStr(child,g,"__stasisWorkerIsModule",JS_NewBool(child,w->module),0);
+    } else {
+        /* Pure reserved layout only; never copy an application host callback. */
+        JSValue parent_global=JS_GetGlobalObject(ctx);
+        JSValue layout=JS_GetPropertyStr(ctx,parent_global,"__stasisNativeLayout");
+        if(JS_IsFunction(ctx,layout)) {
+            JSValue layout_id=JS_NewInt32(child,-1);
+            JS_DefinePropertyValueStr(child,g,"__stasisNativeLayout",JS_NewCFunctionData(child,host_fn,3,0,1,&layout_id),0);
+            JS_FreeValue(child,layout_id);
+        }
+        JS_FreeValue(ctx,layout);JS_FreeValue(ctx,parent_global);
+    }
     /* Reserved entropy capability only (no ordinary host functions). */
     JSValue entropy_id=JS_NewInt32(child,-2);
     JS_DefinePropertyValueStr(child,g,"__stasisRandomBytes",JS_NewCFunctionData(child,host_fn,1,0,1,&entropy_id),0);
@@ -554,6 +566,9 @@ static JSValue worker_main_create(JSContext *c, JSValueConst t,int argc,JSValueC
     JS_FreeValue(child,init);
     return JS_NewUint32(c,w->id);
 }
+
+static JSValue worker_main_create(JSContext *c, JSValueConst t,int argc,JSValueConst *argv) {return worker_main_create_impl(c,t,argc,argv,0);}
+static JSValue frame_main_create(JSContext *c, JSValueConst t,int argc,JSValueConst *argv) {return worker_main_create_impl(c,t,argc,argv,1);}
 
 static JSValue worker_main_step(JSContext *c, JSValueConst t,int argc,JSValueConst *argv)
 {
@@ -650,6 +665,7 @@ static void install_worker_main_api(JSContext *c, JSValue global)
     worker_def(c,global,"__stasisNativeCloneClass",worker_native_class,1);
     worker_def(c,global,"__stasisNativeClone",worker_clone,2);
     worker_def(c,global,"__stasisNativeWorkerCreate",worker_main_create,4);
+    worker_def(c,global,"__stasisNativeFrameCreate",frame_main_create,4);
     worker_def(c,global,"__stasisNativeWorkerSend",worker_main_send,3);
     worker_def(c,global,"__stasisNativeWorkerStep",worker_main_step,1);
     worker_def(c,global,"__stasisNativeWorkerTake",worker_main_take,1);

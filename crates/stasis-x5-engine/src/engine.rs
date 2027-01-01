@@ -112,6 +112,7 @@ struct Instance {
     store: Store<HostState>,
     memory: Memory,
     eval_fn: TypedFunc<(i32, i32), i32>,
+    eval_frame_fn: TypedFunc<(i32, i32, i32), i32>,
     alloc_fn: TypedFunc<i32, i32>,
     free_fn: TypedFunc<i32, ()>,
     result_ptr_fn: TypedFunc<(), i32>,
@@ -209,6 +210,7 @@ fn make_instance(host: HostTable, clock: Clock) -> Result<Instance> {
     let memory = instance.get_memory(&mut store, "memory").ok_or_else(|| StasisSnapshotError::new("bad-guest", "guest has no memory export"))?;
     let init_fn: TypedFunc<(), i32> = instance.get_typed_func(&mut store, "stasis_init").map_err(wrap_err)?;
     let eval_fn: TypedFunc<(i32, i32), i32> = instance.get_typed_func(&mut store, "stasis_eval").map_err(wrap_err)?;
+    let eval_frame_fn: TypedFunc<(i32, i32, i32), i32> = instance.get_typed_func(&mut store, "stasis_eval_frame").map_err(wrap_err)?;
     let alloc_fn: TypedFunc<i32, i32> = instance.get_typed_func(&mut store, "stasis_alloc").map_err(wrap_err)?;
     let free_fn: TypedFunc<i32, ()> = instance.get_typed_func(&mut store, "stasis_free").map_err(wrap_err)?;
     let result_ptr_fn: TypedFunc<(), i32> = instance.get_typed_func(&mut store, "stasis_result_ptr").map_err(wrap_err)?;
@@ -217,7 +219,7 @@ fn make_instance(host: HostTable, clock: Clock) -> Result<Instance> {
     if init_fn.call(&mut store, ()).map_err(wrap_err)? != 0 {
         return Err(StasisSnapshotError::new("guest-init", "guest initialization failed"));
     }
-    let mut inst = Instance { store, memory, eval_fn, alloc_fn, free_fn, result_ptr_fn, result_len_fn, register_fn };
+    let mut inst = Instance { store, memory, eval_fn, eval_frame_fn, alloc_fn, free_fn, result_ptr_fn, result_len_fn, register_fn };
     register_host(&mut inst)?;
     Ok(inst)
 }
@@ -246,7 +248,7 @@ fn register_host(inst: &mut Instance) -> Result<()> {
 }
 
 fn bootstrap_code() -> String {
-    GUEST_BOOTSTRAP
+    let main=GUEST_BOOTSTRAP
         .lines()
         .chain(include_str!("../../../assets/network.js").lines())
         .chain(include_str!("../../../assets/crypto.js").lines())
@@ -262,7 +264,16 @@ fn bootstrap_code() -> String {
         .filter(|line| !line.trim_start().starts_with("//"))
         .map(|line| line.trim_start())
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    let frame=GUEST_BOOTSTRAP.lines()
+        .chain(include_str!("../../../assets/crypto.js").lines())
+        .chain(include_str!("../../../assets/timing.js").lines())
+        .chain(include_str!("../../../assets/regexp-legacy.js").lines())
+        .chain(include_str!("../../../assets/canvas.js").lines())
+        .chain(include_str!("../../../assets/input.js").lines())
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .map(|line| line.trim_start()).collect::<Vec<_>>().join("\n");
+    format!("{main}\n;globalThis.__stasisInstallFrames({});", serde_json::to_string(&frame).expect("frame bootstrap JSON"))
 }
 
 /// Raw guest memory contains compiled function and native table references.
@@ -352,7 +363,16 @@ impl Engine {
     pub fn poisoned(&self) -> bool { self.inst.is_none() }
 
     pub fn eval(&mut self, code: &str) -> Result<Value> {
-        let result = self.eval_inner(code);
+        self.eval_target(code,None)
+    }
+    /// Trusted embedding operation: evaluate in a live opaque inline frame.
+    /// This function is not exposed as a page/iframe JavaScript capability.
+    pub fn eval_frame(&mut self,id:u32, code:&str)->Result<Value>{
+        if id==0 {return Err(StasisSnapshotError::new("guest-error","invalid frame id"));}
+        self.eval_target(code,Some(id))
+    }
+    fn eval_target(&mut self,code:&str,frame:Option<u32>)->Result<Value>{
+        let result = self.eval_inner(code,frame);
         if result.as_ref().err().is_some_and(|e| e.code == "guest-trap") {
             // Wasm may have aborted before unwinding its C stack. Its
             // globals are not restored by overwriting linear memory.
@@ -365,7 +385,7 @@ impl Engine {
         result
     }
 
-    fn eval_inner(&mut self, code: &str) -> Result<Value> {
+    fn eval_inner(&mut self, code: &str, frame: Option<u32>) -> Result<Value> {
         fn trap(error: impl std::fmt::Display) -> StasisSnapshotError {
             StasisSnapshotError::new("guest-trap", format!("guest trapped; instance discarded: {error}"))
         }
@@ -379,7 +399,10 @@ impl Engine {
         }
         let mut buf = code.as_bytes().to_vec(); buf.push(0);
         inst.memory.write(&mut inst.store, ptr as usize, &buf).map_err(trap)?;
-        let status = inst.eval_fn.call(&mut inst.store, (ptr, len)).map_err(trap)?;
+        let status=match frame {
+            Some(id)=>inst.eval_frame_fn.call(&mut inst.store,(id as i32,ptr,len)),
+            None=>inst.eval_fn.call(&mut inst.store,(ptr,len)),
+        }.map_err(trap)?;
         inst.free_fn.call(&mut inst.store, ptr).map_err(trap)?;
         let rptr = inst.result_ptr_fn.call(&mut inst.store, ()).map_err(trap)?;
         let rlen = inst.result_len_fn.call(&mut inst.store, ()).map_err(trap)?;

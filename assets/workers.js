@@ -350,4 +350,175 @@
   Object.defineProperty(globalThis,'__stasisPumpWorkers',{value:pump});
   const runTimers=globalThis.__stasisRunTimers;
   globalThis.__stasisRunTimers=function(){return runTimers()+pump();};
+  // Sandboxed inline browsing contexts. They deliberately use the same
+  // bounded native data-only queues as dedicated workers, but the native
+  // frame constructor supplies an independent DOM realm, not worker I/O.
+  function installFrames(frameDOMSource) {
+    if(typeof frameDOMSource!=='string'||globalThis.__stasisFrameWindow)throw new TypeError('invalid iframe bootstrap');
+    const frameCreate=globalThis.__stasisNativeFrameCreate;
+    const frames=new Map();
+    const maxFrames=8;
+    const origin=()=>{try{return new URL(location.href).origin;}catch(_){return 'null';}};
+    function supported(el) {return el.isConnected && el.ownerDocument===document &&
+      el.hasAttribute('srcdoc') && el.hasAttribute('sandbox') &&
+      !el.getAttribute('sandbox').split(/\s+/).includes('allow-same-origin');}
+    function signature(el) {return JSON.stringify([el.getAttribute('srcdoc'),el.getAttribute('sandbox')]);}
+    function retire(el) {const f=frames.get(el);if(!f)return;frames.delete(el);if(f.id)terminate(f.id);}
+    function targetMatches(value,target,defaultOrigin) {
+      if(value&&typeof value==='object')value=value.targetOrigin??'/';
+      const t=String(value??'/');
+      if(t==='*')return true;
+      if(t==='/')return defaultOrigin!=='null'&&defaultOrigin===target;
+      let u;try{u=new URLCtor(t);if(u.origin==='null')throw new Error();}catch(_){throw new DOMException('Invalid target origin','SyntaxError');}
+      return u.origin===target&&target!=='null';
+    }
+    function frameRealmBootstrap(makeCodec,html,scriptAllowed,parentOrigin) {
+      const codec=makeCodec(), post=globalThis.__stasisWorkerPost;
+      const report=globalThis.__stasisWorkerFail, unhandled=globalThis.__stasisTakeUnhandledRejections;
+      // No native resolver, broker or host functions (other than pure layout
+      // and entropy) are installed in a frame. This proxy is realm-local.
+      function accepts(value) {
+        if(value&&typeof value==='object')value=value.targetOrigin??'/';
+        const t=String(value??'/');
+        if(t==='*')return true;
+        if(t==='/')return false; // The child has an opaque origin.
+        let u;try{u=new URL(t);if(u.origin==='null')throw new Error();}catch(_){throw new DOMException('Invalid target origin','SyntaxError');}
+        return parentOrigin!=='null'&&u.origin===parentOrigin;
+      }
+      const parentProxy=Object.freeze(Object.assign(Object.create(null),{
+        postMessage(value,target='/',transfer=undefined) {
+          if(accepts(target))codec.send(post,[],value,typeof target==='object'?target:transfer);
+        }
+      }));
+      Object.defineProperties(globalThis,{
+        parent:{value:parentProxy},top:{value:parentProxy},frameElement:{value:null},origin:{value:'null'}
+      });
+      Object.assign(location,{href:'about:srcdoc',protocol:'about:',pathname:'srcdoc',origin:'null'});
+      const deny=()=>{throw new DOMException('This sandboxed inline frame has no external I/O','SecurityError');};
+      location.assign=location.replace=location.reload=deny;
+      // A distinct, opaque-origin storage namespace must not accidentally
+      // grant same-origin storage (even within its own isolated DOM).
+      Object.defineProperties(globalThis,{
+        localStorage:{get:deny,configurable:false},sessionStorage:{get:deny,configurable:false},
+        fetch:{value:()=>Promise.reject(new DOMException('Frame network disabled','SecurityError'))},
+        XMLHttpRequest:{value:class{constructor(){deny();}}},Worker:{value:class{constructor(){deny();}}},
+        SharedWorker:{value:class{constructor(){deny();}}},WebSocket:{value:class{constructor(){deny();}}}
+      });
+      Object.defineProperty(document,'cookie',{get:deny,set:deny});
+      const selfDelivery=value=>globalThis.dispatchEvent(new MessageEvent('message',{data:value,origin:'null',source:globalThis}));
+      globalThis.postMessage=(value,target='/',transfer=undefined)=>{
+        if(target==='*'||target?.targetOrigin==='*'){const copy=codec.clone(value,typeof target==='object'?target:transfer);setTimeout(()=>selfDelivery(copy),0);}
+      };
+      globalThis.structuredClone=codec.clone;
+      class MessageEvent extends Event {
+        constructor(type,options={}){super(type,options);this.data=Object.prototype.hasOwnProperty.call(options,'data')?options.data:null;this.origin=options.origin||'';this.source=options.source||null;this.ports=[];this.lastEventId='';}
+      }
+      globalThis.MessageEvent=MessageEvent;
+      Object.defineProperty(globalThis,'onmessage',{configurable:true,get(){return globalThis._onHandlers?.message||null;},set(fn){setHandlerImpl(globalThis,'message',fn);}});
+      globalThis.CustomElementRegistry=class CustomElementRegistry {};
+      const registry=globalThis.customElements;
+      for(const key of ['define','get','whenDefined']) {
+        globalThis.CustomElementRegistry.prototype[key]=registry[key];delete registry[key];
+      }
+      Object.setPrototypeOf(registry,globalThis.CustomElementRegistry.prototype);
+      for(const name of ['clear','trace','dir','assert','group','groupCollapsed','groupEnd','table','time','timeEnd','timeLog','count','countReset'])
+        if(typeof console[name]!=='function')console[name]=()=>{};
+      Object.defineProperties(globalThis,{
+        __stasisWorkerDeliver:{value:graph=>{
+          let data;try{data=codec.decode(graph);}catch(_){dispatchEvent(new MessageEvent('messageerror'));return;}
+          dispatchEvent(new MessageEvent('message',{data,origin:parentOrigin,source:parentProxy}));
+        }},
+        __stasisWorkerTick:{value:()=>{
+          for(const item of unhandled().rejections){
+            const e=new Event('unhandledrejection',{cancelable:true});e.reason=item.reason;e.promise=item.promise;
+            if(dispatchEvent(e))report(String(item.reason),false);
+          }
+          return __stasisRunTimers()>0;
+        }},
+        __stasisFrameStart:{value:()=>{
+          // Parser-produced scripts do not execute on arbitrary DOM insert;
+          // initial inline classic scripts run only when sandbox permits.
+          const roots=parseHTML(html,document,null),htmlEl=roots.find(n=>n.localName==='html');
+          document.readyState='loading';
+          if(htmlEl) {
+            document.replaceChild(htmlEl,document.documentElement);
+            document.documentElement=htmlEl;
+            document.head=htmlEl.children.find(n=>n.localName==='head')||document.createElement('head');
+            if(!document.head.parentNode)htmlEl.prepend(document.head);
+            document.body=htmlEl.children.find(n=>n.localName==='body')||document.createElement('body');
+            if(!document.body.parentNode)htmlEl.appendChild(document.body);
+            document.activeElement=document.body;
+          } else {
+            document.body.textContent='';
+            for(const n of roots)document.body.appendChild(n);
+          }
+          const hasCsp=Array.from(document.querySelectorAll('meta[http-equiv]')).some(n=>n.getAttribute('http-equiv').toLowerCase()==='content-security-policy');
+          if(scriptAllowed&&!hasCsp)for(const script of document.scripts.slice()){
+            const type=(script.getAttribute('type')||'').trim().toLowerCase();
+            if(script.hasAttribute('src')||!['','text/javascript','application/javascript'].includes(type))continue;
+            try{__stasisEvalClassicSource(script.textContent,'about:srcdoc',script);}
+            catch(error){report(String(error?.stack||error),false);}
+          }
+          document.readyState='interactive';document.dispatchEvent(new Event('DOMContentLoaded',{bubbles:true}));document.readyState='complete';
+          dispatchEvent(new Event('load'));
+        }}
+      });
+    }
+    function start(el) {
+      const html=el.getAttribute('srcdoc');
+      if(html.length>512*1024)throw new DOMException('Inline frame exceeds source limit','QuotaExceededError');
+      const hasScript=el.getAttribute('sandbox').split(/\s+/).includes('allow-scripts');
+      const boot=frameDOMSource+'\n;('+frameRealmBootstrap.toString()+')('+makeCloneCodec.toString()+','+JSON.stringify(html)+','+JSON.stringify(hasScript)+','+JSON.stringify(origin())+');';
+      // Native bootstrap limit includes srcdoc contents. The child receives
+      // no main globals or function objects.
+      const id=frameCreate('about:srcdoc','__stasisFrameStart()',boot,false);
+      const frame={id,sig:signature(el),loaded:false};
+      frame.proxy=Object.freeze(Object.assign(Object.create(null),{
+        postMessage(value,target='/',transfer=undefined) {
+          if(frames.get(el)!==frame||!supported(el)||frame.sig!==signature(el))return;
+          if(targetMatches(target,'null',origin()))codec.send(send,[id],value,typeof target==='object'?target:transfer);
+        }
+      }));
+      frames.set(el,frame);
+      return frame;
+    }
+    Object.defineProperties(globalThis,{
+      __stasisFrameWindow:{value:el=>{const f=frames.get(el);return f&&supported(el)&&f.sig===signature(el)?f.proxy:null;}},
+      // IDs, not content or a general realm evaluator. Trusted host
+      // embedders can inspect/evaluate a live frame through a WASM export.
+      __stasisFrameIds:{value:()=>Array.from(frames,([el,f])=>({id:f.id,title:el.getAttribute('title'),loaded:f.loaded})).filter(f=>f.id)},
+      __stasisFrameMutation:{value:record=>{
+        if(record.type==='attributes'&&frames.has(record.target)&&['srcdoc','sandbox','src'].includes(record.attributeName))retire(record.target);
+        if(record.type==='childList'&&record.removedNodes.length&&frames.size)
+          for(const [el] of frames)if(record.removedNodes.some(n=>n===el||n.contains?.(el)))retire(el);
+      }}
+    });
+    function pumpFrames(){
+      let fired=0;
+      for(const [el,f] of frames)if(!supported(el)||f.sig!==signature(el)||f.id&&!exists(f.id))retire(el);
+      for(const el of document.querySelectorAll('iframe[srcdoc][sandbox]')){
+        if(!supported(el)||frames.has(el)||frames.size>=maxFrames)continue;
+        try{start(el);}catch(error){frames.set(el,{id:0,sig:signature(el),proxy:null,loaded:false});el.dispatchEvent(new Event('error'));console.error('iframe bootstrap failed:',String(error));}
+      }
+      for(const [el,f] of [...frames]){
+        if(!f.id||frames.get(el)!==f)continue;
+        fired+=step(f.id);
+        if(!f.loaded&&exists(f.id)){f.loaded=true;el.dispatchEvent(new Event('load'));}
+        if(frames.get(el)!==f)continue;
+        const item=take(f.id);
+        if(item){fired++;
+          if(item.kind===1){el.dispatchEvent(new Event('error'));console.error('iframe execution failed:',item.data);}
+          else{
+            let data;try{data=codec.decode(item.data);}catch(_){continue;}
+            const ev=new MessageEvent('message',{data,origin:'null'});
+            ev.source=f.proxy;globalThis.dispatchEvent(ev);
+          }
+        }
+      }
+      return fired;
+    }
+    const run=globalThis.__stasisRunTimers;
+    globalThis.__stasisRunTimers=()=>run()+pumpFrames();
+  }
+  Object.defineProperty(globalThis,'__stasisInstallFrames',{value:installFrames});
 })();

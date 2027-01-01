@@ -81,3 +81,31 @@ separate external limits. The next gate is successful real search and broader co
 application resumption (including editor/canvas), bounded external resources
 and a conventional-browser comparison. Keep Hollow's existing fallback for
 unproven sites.
+
+## Current alpha checkpoint
+
+The original three functional-alpha gates now have concrete evidence:
+bounded/recoverable runtime execution, real React/Vue/Svelte application
+interaction, and complex cold resumption (Worker/IndexedDB, Breakout,
+Excalidraw, and the deployed Desmos graph). The stricter Desmos gate waits
+for its genuine math evaluator and samples mathematically expected
+painted curve coordinates before and after a fresh process restore; it
+is not a claim of pixel-perfect visual equality with Chromium.
+
+Opaque inline sandbox frames now execute in a distinct resumable realm,
+with data-only postMessage, no implicit external I/O, and a trusted host
+inspection API. The deployed Svelte playground's actual srcdoc handshake
+is preserved. A separately compiled real Svelte component fixture verifies
+reactive input/clicks and recompiled mounting inside the frame after cold
+restore. The deployed site's own compiler remains an open gate: public
+npm metadata and package tarballs load using the bounded gzip stream path,
+but the bundler invokes its wasm-bindgen parser through WebAssembly.
+Nested WebAssembly is not yet implemented, and no injected compilation
+result substitutes for this missing feature.
+
+Production hardening should proceed independently of full Chromium parity:
+validate the opt-in Hollow perceive/act integration, enforce exact
+snapshot build compatibility and safe rejection of old heaps, measure
+tenant isolation and per-session resource ceilings, expand real-site
+regressions, and preserve the existing fallback. Do not treat this
+alpha coverage as a production-wide browser replacement.

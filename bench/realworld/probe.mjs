@@ -6,6 +6,10 @@ const [name,phase='freeze']=process.argv.slice(2),dir=path.resolve('realworld-re
 const out={name,phase,url:m.url,pid:process.pid,scriptAssets:m.entries.filter(e=>e.src).length,omittedThirdParty:m.omittedCrossOrigin,modules:[],network:[],steps:[]};
 const policy=new NetworkPolicy(docurl,'realworld-'+name);
 if(name==='svelte'||name==='desmos')policy.allowWorkerNetwork?.();
+const compileSvelte=name==='svelte'&&process.env.STASIS_SVELTE_COMPILE==='1';
+const compilerOrigins=['https://data.jsdelivr.com','https://registry.npmjs.org','https://pkg.svelte.dev'];
+if(compileSvelte)for(const origin of compilerOrigins)policy.allowCorsOrigin(origin);
+
 let e;
 let tracedLayoutCalls=0;
 const layoutProvider=process.env.STASIS_REALWORLD_TRACE_LAYOUT==='1'?((tree,viewport,extras)=>{
@@ -18,10 +22,21 @@ const layoutProvider=process.env.STASIS_REALWORLD_TRACE_LAYOUT==='1'?((tree,view
 }):undefined;
 function step(label,fn){if(process.env.STASIS_REALWORLD_TRACE==='1')console.error(name,phase,'begin',label);let t=performance.now();try{let v=fn();out.steps.push({label,ms:Math.round(performance.now()-t)});if(process.env.STASIS_REALWORLD_TRACE==='1')console.error(name,phase,'done',label,Math.round(performance.now()-t)+'ms');return v}catch(err){out.steps.push({label,ms:Math.round(performance.now()-t),error:String(err).slice(0,500)});return null}}
 function allowed(s){try{let u=new URL(s);return u.origin===url.origin&&u.protocol==='https:'&&!u.username&&!u.password}catch{return false}}
+// Only the deployed playground's public package version and tarball reads.
+// The same-origin module source gateway above is deliberately unchanged.
+function allowedNetwork(s){
+ if(allowed(s))return true;
+ if(!compileSvelte)return false;
+ try{let u=new URL(s);if(u.protocol!=='https:'||u.username||u.password)return false;
+  return (u.origin==='https://data.jsdelivr.com'&&u.pathname.startsWith('/v1/packages/npm/')&&u.pathname.endsWith('/resolved'))||
+   (u.origin==='https://registry.npmjs.org'&&u.pathname.includes('/-/')&&u.pathname.endsWith('.tgz'))||
+   (u.origin==='https://pkg.svelte.dev'&&u.pathname.startsWith('/svelte/'));
+ }catch{return false;}
+}
 const srcs=new Map(m.entries.filter(x=>x.src&&x.code).map(x=>[x.src,x.code]));
 const host=moduleResolverHostEntry(u=>{if(!allowed(u)||out.modules.length>=120){out.modules.push({url:u,status:'blocked'});return null}if(srcs.has(u))return srcs.get(u);let f=path.join(dir,createHash('sha256').update(u).digest('hex')),b=fs.existsSync(f)?fs.readFileSync(f):null;if(!b&&phase==='freeze'){let p=spawnSync('curl',['--proto','=https','--max-time','10','--max-filesize','8388608','-fsS',u],{maxBuffer:8400000,timeout:13000});if(p.status===0&&p.stdout.length){b=p.stdout;fs.writeFileSync(f,b)}}out.modules.push({url:u,status:b?'ok':'unavailable',bytes:b?.length??0});if(!b)return null;let s=b.toString();srcs.set(u,s);return s});
 function inspect(){return e.eval("({title:document.title,nodes:document.querySelectorAll('*').length,buttons:Array.from(document.querySelectorAll('button')).slice(0,18).map(b=>({text:b.textContent.trim().slice(0,70),label:b.getAttribute('aria-label'),title:b.getAttribute('title')})),inputs:Array.from(document.querySelectorAll('input,textarea,[contenteditable=true]')).slice(0,12).map(b=>({placeholder:b.getAttribute('placeholder'),class:b.className,aria:b.getAttribute('aria-label')})),canvas:document.querySelectorAll('canvas').length,text:document.body.textContent.replace(/\\s+/g,' ').slice(0,500),scripts:globalThis.__stasisScriptResults||[],logs:globalThis.__probeLogs||[]})")}
-function pump(rounds=3){for(let i=0;i<rounds;i++){Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);step('tick',()=>e.tick());let batch=step('drain',()=>e.drainNetwork(policy));if(!batch?.requests?.length)continue;for(let r of batch.requests){let res={url:r.url,method:r.method,sequence:r.sequence};try{if(r.method!=='GET'||!allowed(r.url)||out.network.length>=12){res.status='denied';e.completeNetwork(policy,r.sequence,'denied')}else{let hdr=path.join(dir,'headers.tmp');let p=spawnSync('curl',['--proto','=https','--max-time','10','--max-filesize','4194304','-sS','-D',hdr,r.url],{maxBuffer:4205000,timeout:13000});let hs=fs.existsSync(hdr)?fs.readFileSync(hdr,'utf8'):'',last=hs.trim().split(/\r?\n\r?\n/).at(-1).split(/\r?\n/),match=last.shift()?.match(/^HTTP\/\S+\s+(\d+)\s*(.*)/);if(p.status!==0||!match){res.status='transport-error';e.completeNetwork(policy,r.sequence,'transport-error')}else{let h=last.map(l=>{let j=l.indexOf(':');return j>0?[l.slice(0,j).trim(),l.slice(j+1).trim()]:null}).filter(Boolean);res.status=+match[1];res.bytes=p.stdout.length;e.completeNetwork(policy,r.sequence,{status:+match[1],statusText:match[2],headers:h,body:p.stdout,url:r.url,redirected:false})}}}catch(err){res.error=String(err).slice(0,180);try{e.completeNetwork(policy,r.sequence,'transport-error')}catch{}}out.network.push(res)}}}
+function pump(rounds=3){for(let i=0;i<rounds;i++){Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25);step('tick',()=>e.tick());let batch=step('drain',()=>e.drainNetwork(policy));if(!batch?.requests?.length)continue;for(let r of batch.requests){let res={url:r.url,method:r.method,sequence:r.sequence};try{if(r.method!=='GET'||!allowedNetwork(r.url)||out.network.length>=(compileSvelte?96:12)){res.status='denied';e.completeNetwork(policy,r.sequence,'denied')}else{let hdr=path.join(dir,'headers.tmp');const cache=path.join(dir,'network-'+createHash('sha256').update(r.url).digest('hex'));let p,hs; if(compileSvelte&&process.env.STASIS_REALWORLD_REUSE_CACHE==='1'&&fs.existsSync(cache+'.body')&&fs.existsSync(cache+'.headers')){p={status:0,stdout:fs.readFileSync(cache+'.body')};hs=fs.readFileSync(cache+'.headers','utf8')}else{p=spawnSync('curl',['--proto','=https','--max-time','15','--max-filesize','4194304','-sS','-H','Origin: '+url.origin,'-D',hdr,r.url],{maxBuffer:4205000,timeout:18000});hs=fs.existsSync(hdr)?fs.readFileSync(hdr,'utf8'):'';if(compileSvelte&&p.status===0){fs.writeFileSync(cache+'.body',p.stdout);fs.writeFileSync(cache+'.headers',hs)}}let last=hs.trim().split(/\r?\n\r?\n/).at(-1).split(/\r?\n/),match=last.shift()?.match(/^HTTP\/\S+\s+(\d+)\s*(.*)/);if(p.status!==0||!match){res.status='transport-error';e.completeNetwork(policy,r.sequence,'transport-error')}else{let h=last.map(l=>{let j=l.indexOf(':');return j>0?[l.slice(0,j).trim(),l.slice(j+1).trim()]:null}).filter(Boolean);res.status=+match[1];res.bytes=p.stdout.length;e.completeNetwork(policy,r.sequence,{status:+match[1],statusText:match[2],headers:h,body:p.stdout,url:r.url,redirected:false})}}}catch(err){res.error=String(err).slice(0,180);try{e.completeNetwork(policy,r.sequence,'transport-error')}catch{}}out.network.push(res)}}}
 function action(second){
  if(name==='desmos')return e.eval(`(()=>{const c=globalThis.Calc;
   if(!c||typeof c.setExpression!=='function'||typeof c.getExpressions!=='function')return {why:'actual calculator API unavailable'};
@@ -76,7 +91,7 @@ try{
   e.eval("globalThis.__probeLogs=[]; for(const k of ['error','warn'])console[k]=(...a)=>{if(__probeLogs.length<30)__probeLogs.push(k+': '+a.map(v=>String(v)+(v?.stack?' '+String(v.stack):'')).join(' ').slice(0,1800))}; document.readyState='loading'");
   step('run actual page scripts',()=>e.runScripts(m.entries,docurl));
   step('browser lifecycle',()=>e.eval("document.readyState='interactive';document.dispatchEvent(new Event('DOMContentLoaded',{bubbles:true}));document.readyState='complete';window.dispatchEvent(new Event('load'))"));
-  pump(5);out.before=step('inspect',inspect);out.action=step('page interaction',()=>action(false));pump(3);out.after=step('post action',inspect);out.appState=step('app state',appState);
+  pump(compileSvelte?28:5);out.before=step('inspect',inspect);out.action=step('page interaction',()=>action(false));pump(3);out.after=step('post action',inspect);out.appState=step('app state',appState);
   if(name==='desmos')e.eval('globalThis.__probeCalculator=globalThis.Calc');
   e.eval("globalThis.__probeOriginal=document.querySelector('button')||document.querySelector('input')||document.body");
   out.geom=step('geometry',geom);

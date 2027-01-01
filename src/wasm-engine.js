@@ -39,9 +39,12 @@ function guestWasmBytes(options = {}) {
 }
 function bootstrapCode() {
   if (!cachedBootstrap) {
-    cachedBootstrap = ['guest.js', 'network.js', 'crypto.js', 'timing.js', 'blob.js', 'regexp-legacy.js', 'canvas.js', 'input.js', 'workers.js', 'indexeddb.js', 'intl-data.js', 'intl.js'].flatMap(name =>
+    const joined=names=>names.flatMap(name=>
       readFileSync(join(here, '..', 'assets', name), 'utf8').replace(/\r?\n$/, '').split(/\r?\n/))
       .filter(l => !l.trimStart().startsWith('//')).map(l => l.trimStart()).join('\n');
+    cachedBootstrap=joined(['guest.js','network.js','crypto.js','timing.js','blob.js','regexp-legacy.js','canvas.js','input.js','workers.js','indexeddb.js','intl-data.js','intl.js']);
+    const frame=joined(['guest.js','crypto.js','timing.js','regexp-legacy.js','canvas.js','input.js']);
+    cachedBootstrap+='\n;globalThis.__stasisInstallFrames('+JSON.stringify(frame)+');';
   }
   return cachedBootstrap;
 }
@@ -182,7 +185,13 @@ class Engine {
     }
     this._inst = null;
   }
-  eval(code) {
+  eval(code) { return this._eval(code); }
+  // Privileged embedding operation, never installed in the JS page realm.
+  evalFrame(id,code) {
+    if(!Number.isInteger(id)||id<=0||id>0xffffffff)throw new RangeError('invalid frame id');
+    return this._eval(code,id);
+  }
+  _eval(code,frameId=undefined) {
     this._assertUsable();
     const { ex, memory } = this._inst;
     const bytes = Buffer.from(String(code), 'utf8');
@@ -195,7 +204,7 @@ class Engine {
       const heap = new Uint8Array(memory.buffer);
       if (ptr < 0 || ptr + bytes.length + 1 > heap.length) throw new Error('invalid guest allocation');
       heap.set(bytes, ptr); heap[ptr + bytes.length] = 0;
-      status = ex.stasis_eval(ptr, bytes.length);
+      status = frameId===undefined?ex.stasis_eval(ptr,bytes.length):ex.stasis_eval_frame(frameId,ptr,bytes.length);
       ex.stasis_free(ptr);
       const rptr = ex.stasis_result_ptr(); const rlen = ex.stasis_result_len();
       if (rptr <= 0 || rlen < 0 || rptr + rlen > memory.buffer.byteLength) throw new Error('invalid guest result');

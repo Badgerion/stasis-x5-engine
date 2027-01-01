@@ -426,45 +426,62 @@ static int run_jobs(void) {
   return 0;
 }
 
-__attribute__((export_name("stasis_eval")))
-int stasis_eval(const char *code, int len) {
+static int eval_context(JSContext *c, const char *code, int len) {
   /* Each host call begins with a fresh, bounded execution allowance.
      Recompute the stack top at the outer entry so restored guests never
      rely on an active stack pointer from a prior host. */
   JS_UpdateStackTop(rt);
   interrupt_polls = STASIS_INTERRUPT_POLLS;
-  JSValue v = JS_Eval(ctx, code, len, "<eval>", JS_EVAL_TYPE_GLOBAL);
+  JSValue v = JS_Eval(c, code, len, "<eval>", JS_EVAL_TYPE_GLOBAL);
   if (JS_IsException(v)) {
-    set_exception_result(ctx);
+    set_exception_result(c);
     /* A failed turn returns its error without running arbitrary additional
        guest work. Its queued jobs remain pending for the next checkpoint. */
     return 1;
   }
   if (run_jobs() < 0) {
-    JS_FreeValue(ctx, v);
+    JS_FreeValue(c, v);
     return 1;
   }
-  if (JS_IsUndefined(v)) { set_result("{\"u\":1}", 7); JS_FreeValue(ctx, v); return result_buf ? 0 : 1; }
-  JSValue wrap = JS_NewObject(ctx);
-  JS_SetPropertyStr(ctx, wrap, "v", JS_DupValue(ctx, v));
-  JSValue json = JS_JSONStringify(ctx, wrap, JS_UNDEFINED, JS_UNDEFINED);
-  JS_FreeValue(ctx, wrap);
+  if (JS_IsUndefined(v)) { set_result("{\"u\":1}", 7); JS_FreeValue(c, v); return result_buf ? 0 : 1; }
+  JSValue wrap = JS_NewObject(c);
+  JS_SetPropertyStr(c, wrap, "v", JS_DupValue(c, v));
+  JSValue json = JS_JSONStringify(c, wrap, JS_UNDEFINED, JS_UNDEFINED);
+  JS_FreeValue(c, wrap);
   if (JS_IsException(json)) {
     if (interrupt_polls == 0) {
-      set_exception_result(ctx);
-      JS_FreeValue(ctx, v);
+      set_exception_result(c);
+      JS_FreeValue(c, v);
       return 1;
     }
-    JSValue ex = JS_GetException(ctx); JS_FreeValue(ctx, ex);
+    JSValue ex = JS_GetException(c); JS_FreeValue(c, ex);
     set_result("{\"u\":1}", 7);
   } else {
-    const char *s = JS_ToCString(ctx, json);
+    const char *s = JS_ToCString(c, json);
     set_result(s ? s : "{\"u\":1}", s ? (int)strlen(s) : 7);
-    if (s) JS_FreeCString(ctx, s);
+    if (s) JS_FreeCString(c, s);
   }
-  JS_FreeValue(ctx, json);
-  JS_FreeValue(ctx, v);
+  JS_FreeValue(c, json);
+  JS_FreeValue(c, v);
   return result_buf ? 0 : 1;
+}
+
+__attribute__((export_name("stasis_eval")))
+int stasis_eval(const char *code, int len) { return eval_context(ctx,code,len); }
+
+/* Trusted embedding entry only. No page or frame JS receives this function.
+   Restrict context IDs to actual live frames, not dedicated workers. */
+__attribute__((export_name("stasis_eval_frame")))
+int stasis_eval_frame(uint32_t id, const char *code, int len) {
+    WorkerState *w=worker_find(id);
+    if(!w||!w->realm||!w->frame||w->closed||!w->started||worker_active) {
+        const char msg[]="{\"e\":\"iframe context is unavailable\"}";
+        set_result(msg,sizeof(msg)-1);return 1;
+    }
+    JSContext *child=JS_DupContext(w->realm);
+    int status=eval_context(child,code,len);
+    JS_FreeContext(child);
+    return status;
 }
 
 __attribute__((export_name("stasis_result_ptr"))) int stasis_result_ptr(void) { return (int)(size_t)(result_buf ? result_buf : result_oom); }

@@ -3,6 +3,20 @@ const sites = process.argv.slice(2);
 let incomplete = false;
 for (const name of sites) {
  const read = phase => { try{return JSON.parse(readFileSync('realworld-results/'+name+'/'+phase+'.json'));}catch{return null} };
+ if(name==='desmos'){
+  const gf=read('graph-meta'),gr=read('graph-restore');
+  if(gf||gr){
+    const a=gf?.proof?.state,b=gr?.restored,c=gr?.resumed?.state;
+    const red=s=>s?.firstAnalysis?.graphable===true&&!s.firstAnalysis.error&&s.red>100&&s.redHits?.filter(Boolean).length>=6;
+    const green=s=>s?.secondAnalysis?.graphable===true&&!s.secondAnalysis.error&&s.green>100&&s.greenHits?.filter(Boolean).length>=6;
+    const pass=!!(gf&&gr&&gf.pid!==gr.pid&&gr.identity&&gr.resolverReads===0&&gr.result==='GRAPH_RENDER_PASS'&&
+      red(a)&&red(c)&&green(c)&&JSON.stringify(a)===JSON.stringify(b)&&a.hash!==gf.initial?.state?.hash&&a.hash!==c.hash);
+    console.log(JSON.stringify({name,bytes:gf?.bytes,freezeMs:gf?.freezeMs,restoreMs:gr?.restoreMs,freezeState:a,restoredState:b,afterRestore:c,
+      rejections:gf?.diagnostics,feature:gr?.result,result:pass?'FEATURE_PASS':'GRAPH_RENDER_NOT_PROVEN'}));
+    if(!pass)incomplete=true;
+    continue;
+  }
+ }
  const f=read('freeze'),r=read('restore');
  const outcome={name,bytes:f?.snapshotBytes,freezeMs:f?.freezeMs,restoreMs:r?.restoreMs,freezeAction:f?.action,restoreAction:r?.action,freezeState:f?.appState,restoredState:r?.preActionState,afterRestore:r?.appState,errors:[...(f?.steps??[]),...(r?.steps??[])].filter(x=>x.error).map(x=>x.error),scriptErrors:f?.before?.scripts?.filter(x=>x.status==='error').map(x=>({src:x.src,error:x.error})),rejections:f?.rejections?.rejections?.map(x=>x.reason),fatal:f?.fatal||r?.fatal};
  let pass=false;

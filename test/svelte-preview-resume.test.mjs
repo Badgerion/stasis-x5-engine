@@ -1,0 +1,42 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createEngine} from '../src/index.js';
+import {bundlePreview,frameSource} from './fixtures-svelte-preview.mjs';
+const previewState="({heading:document.querySelector('h1')?.textContent,button:document.querySelector('button')?.textContent,input:document.querySelector('input')?.value})";
+test('actual compiled Svelte component reacts in isolated frame and resumes across process',async()=>{
+ const e=await createEngine({pool:false}),dir=mkdtempSync(join(tmpdir(),'stasis-svelte-preview-'));
+ try{
+   e.runScripts([],'https://preview.example/');
+   e.eval(`globalThis.messages=[];globalThis.frame=document.createElement('iframe');frame.setAttribute('sandbox','allow-scripts');frame.srcdoc=${JSON.stringify(frameSource)};document.body.append(frame);addEventListener('message',e=>{if(e.source===frame.contentWindow)messages.push(e.data)});`);
+   e.tick();const id=e.eval('__stasisFrameIds()[0].id');
+   e.eval("frame.contentWindow.postMessage({action:'compile',bundle:"+JSON.stringify(await bundlePreview('world'))+"},'*')");
+   for(let i=0;i<4;i++)e.tick();
+   assert.deepEqual(e.eval('messages'),[{action:'compiled'}]);
+   assert.deepEqual(e.evalFrame(id,previewState),{heading:'Greetings world',button:'Pressed 0',input:'world'});
+   e.evalFrame(id,"globalThis.preserved=document.querySelector('button');preserved.click();const input=document.querySelector('input');input.value='live';input.dispatchEvent(new InputEvent('input',{bubbles:true}));true");
+   assert.deepEqual(e.evalFrame(id,previewState),{heading:'Greetings live',button:'Pressed 1',input:'live'});
+   const box=e.evalFrame(id,"document.querySelector('h1').getBoundingClientRect().toJSON()");
+   assert.ok(box.width>0&&box.height>0,'compiled heading has no native layout');
+   const file=join(dir,'preview.bin');writeFileSync(file,e.snapshotFull());
+   const script=`import fs from 'node:fs';import assert from 'node:assert/strict';
+     import {restoreEngine} from ${JSON.stringify(new URL('../src/index.js',import.meta.url).href)};
+     import {bundlePreview} from ${JSON.stringify(new URL('./fixtures-svelte-preview.mjs',import.meta.url).href)};
+     const e=await restoreEngine(fs.readFileSync(${JSON.stringify(file)}),{pool:false});const id=${id}, state=${JSON.stringify(previewState)};
+     assert.deepEqual(e.evalFrame(id,state),{heading:'Greetings live',button:'Pressed 1',input:'live'});
+     assert.equal(e.evalFrame(id,"preserved===document.querySelector('button')"),true);
+     e.evalFrame(id,"preserved.click();true");assert.equal(e.evalFrame(id,state).button,'Pressed 2');
+     e.eval("frame.contentWindow.postMessage({action:'compile',bundle:"+JSON.stringify(await bundlePreview('restored'))+"},'*')");
+     for(let i=0;i<4;i++)e.tick();
+     assert.deepEqual(e.eval('messages'),[{action:'compiled'},{action:'compiled'}]);
+     assert.deepEqual(e.evalFrame(id,state),{heading:'Greetings restored',button:'Pressed 0',input:'restored'});
+     assert.equal(e.evalFrame(id,"preserved===document.querySelector('button')"),false);
+     e.evalFrame(id,"document.querySelector('button').click();true");assert.equal(e.evalFrame(id,state).button,'Pressed 1');
+     e.dispose();`;
+   const child=spawnSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8',timeout:30000});
+   assert.equal(child.status,0,child.stderr);
+ }finally{e.dispose();rmSync(dir,{recursive:true,force:true});}
+});
