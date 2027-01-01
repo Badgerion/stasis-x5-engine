@@ -9,6 +9,7 @@
 // so a memory image belongs to the guest binary, not to whichever
 // host (Rust/wasmtime or JS/V8) froze it.
 import { networkMethods } from './network.js';
+import { websocketMethods } from './websocket.js';
 import { readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { createNativeLayoutProvider, nativeLayout } from './native-layout.js';
@@ -71,7 +72,7 @@ function bootstrapCode(options={}) {
     const joined=names=>names.flatMap(name=>
       readFileSync(join(here, '..', 'assets', name), 'utf8').replace(/\r?\n$/, '').split(/\r?\n/))
       .filter(l => !l.trimStart().startsWith('//')).map(l => l.trimStart()).join('\n');
-    const before=joined(['guest.js','network.js','fonts.js','crypto.js','timing.js','image.js','blob.js','regexp-legacy.js','canvas.js','svg-raster.js','input.js','nested-wasm.js']);
+    const before=joined(['guest.js','network.js','fonts.js','crypto.js','timing.js','image.js','blob.js','websocket.js','regexp-legacy.js','canvas.js','svg-raster.js','input.js','nested-wasm.js']);
     const after=joined(['workers.js','indexeddb.js','intl-data.js','intl.js']);
     const trace=options.experimentalSoftwareWebGL2Trace===true;
     const graphics=options.experimentalSoftwareWebGL2?(trace?'globalThis.__stasisGraphicsTraceEnabled=true;\n':'')+joined(['software-shader-stage.js','software-webgl2.js'])+'\n;__stasisInstallSoftwareWebGL2();':null;
@@ -468,7 +469,7 @@ class Engine {
   }
 }
 
-Object.assign(Engine.prototype, networkMethods);
+Object.assign(Engine.prototype, networkMethods, websocketMethods);
 
 export function moduleResolverHostEntry(resolver) {
   if (typeof resolver !== "function") throw new TypeError("resolver must be a function");

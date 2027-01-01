@@ -228,3 +228,108 @@ as did all 48 official class-field guard variants.
 This is a scoped actual packaged guest pass of the 399 compatible runnable
 variants, not 100% Test262 conformance and not a waiver of the one
 incompatible official result.
+
+## Compiler binding-index addendum: pre-optimizer baseline
+
+The original milestone and class addendum remain unchanged. The separately
+versioned `lexical-v1` selection (38 official files, 56 variants) targets
+the compiler's global/module name-index optimization rather than unrelated
+new language features.
+
+The initial exact integrated baseline ran 55 passes and one **harness-error**:
+`instn-iee-err-circular-as.js`'s actual upstream fixture reexports from
+the named sibling `instn-iee-err-circular.js`, rather than a file with the
+usual `_FIXTURE` suffix. The strict local resolver had denied that path.
+A harness-only correction pins the single named sibling by path and
+SHA256 in that manifest row. The rerun then reached native circular
+resolution and threw the exact expected guest SyntaxError, with no
+refused fixture or rejection. The original upstream test bodies and
+selection were not changed. No arbitrary named test/module authority
+was added.
+
+Corrected lexical manifest SHA256
+`3e7f4179cf67435f45729843c47151bf37b4947e9e385b1639e79e3af9029a9e`.
+On the exact integrated pre-optimizer guest
+`9656dc99b3b57ca2537c6c176ef8826058175468af0f23d42b5796b1619c871b`,
+the complete corrected baseline passed **56/56** in 41.149s
+(three bounded isolated concurrent children):
+
+| Compiler guard group | Pass |
+|---|---:|
+| Direct eval bindings and strictness | 22/22 |
+| Global declarations and cross-script redeclarations | 24/24 |
+| Module binding aliases, live imports and cyclic re-exports | 10/10 |
+
+Zero failures, skips, harness errors, pending or process timeouts.
+Full local JSON report SHA256
+`9598faa5b563bd34b4445fad08d2b0740c8fdbab861d11e00999aefae4c64eca`.
+The exact optimized guest must preserve these outcomes.
+
+## Exact stage1-rebased compiler optimization candidate
+
+The large-module compiler name-index optimization was rebuilt on exact
+stage1 main `26ab01f2472366d75923959f5dc7f36139c32628` (optimizer source
+HEAD `abd060b06cb18aa1ba1404ac6302576382b3b398`). The actual frozen
+packaged candidate guest SHA256:
+`ed43358e5f7f1ee56f5eda45f9ea86c7ad46013614b3aa11f98670b99a1d05e9`.
+Guest JS bootstrap and layout hashes equal the earlier exact stage1:
+`06981e31050aba73d336702b484437f5d2581d1f123b2e3bca8244ec2934e5b4`
+and `59ee8f73efe2202e3babca09b6d746d59688ea42c2e0e3c2eaf6296f95ae9dab`.
+
+The corrected lexical-v1 manifest was run unchanged:
+
+| Compiler guard group | Pass |
+|---|---:|
+| Direct eval bindings and strictness | 22/22 |
+| Global declarations and cross-script redeclarations | 24/24 |
+| Module binding aliases, live imports and cyclic re-exports | 10/10 |
+| **Total** | **56/56** |
+
+No failures, skips, harness errors or timeouts (46.301s). Local JSON
+report SHA256 `f7915868dae3b3be897799b183d7d2bb70786384064a4793a11c3223a091c4fd`.
+The candidate preserved every exact pre-optimizer outcome.
+
+The earlier milestone's focused native module and asynchronous groups also
+ran on the same candidate, with these outcomes:
+
+| Group | Pass | Other | JSON report SHA256 |
+|---|---:|---:|---|
+| Modules (positive/negative) | 10/10 | 0 | `30a77baf18d585c1c3c6005160a73f5be767b30dcf15a2fc3e2d739060e96d2b` |
+| Top-level await | 8/8 | 0 | `9040379320c04f45e05ded3cb992aa714d23ee06f1a5cc88a49b6353ba3e1f5a` |
+| Import attributes | 3/4 | 1 known host-prerequisite mismatch | `cd4feec886c8d99a67e33f1aff10f75d81cad4edc24d67ca320c4b823b9aee9c` |
+
+The sole official import-attribute nonpass again observed the intentionally
+unsupported arbitrary Test262-host attribute as TypeError. The separate
+Stasis-owned host policy test passed with unauthorized code not evaluated,
+four unknown attributes denied, and zero unhandled rejections. This is
+focused independent compiler regression evidence, not a rerun of all 408
+milestone variants on the new optimized artifact.
+
+## Separate sparse source-position candidate
+
+The compiler's subsequent sparse source-position representation was
+tested on a frozen actual packaged candidate independent of the earlier
+name-index tests. Exact guest SHA256
+`17fc2d6b3fb26da1f7b2c303c2a36e5aa484c1eabea26adc9ad7c2efa9abd061`;
+guest JS `06981e31050aba73d336702b484437f5d2581d1f123b2e3bca8244ec2934e5b4`,
+layout `59ee8f73efe2202e3babca09b6d746d59688ea42c2e0e3c2eaf6296f95ae9dab`.
+The same corrected lexical-v1 selection and earlier module/async groups
+ran on that exact independently frozen artifact, with no new failures:
+
+| Guard group | Pass | Other | Local JSON SHA256 |
+|---|---:|---:|---|
+| Lexical/direct eval/global/module binding optimization (lexical-v1) | 56/56 | 0 | `4085b666d50ab8881ff2d7d9bd3c613b507f5c875ae57e503f60f0d148fcf530` |
+| Native modules | 10/10 | 0 | `a582d5045e29d91f56b08ef7ff6ea2f9b6b98169d7f31db3d273ea8dbd9d2c71` |
+| Top-level await | 8/8 | 0 | `044aca836d502a7a9afc4375b940e8284c9eb3d6effcc115b71b10aa09a33cc0` |
+| Import attributes | 3/4 | 1 known host-prerequisite mismatch | `037b7fc788b1cf1f40c2a616a975e0df2bfceca2b1ff21336ca468f3a7cb4e5e` |
+
+The 56 lexical passes break down into 22 direct-eval, 24 global declaration
+and 10 module binding alias cases (54.581s). No harness, pending or process
+timeout, or extra official test failure. The one unchanged official
+arbitrary Test262-host capability prerequisite still reports failure with
+the intentional TypeError; the independent Stasis host policy gate passed
+with four denied unknown attributes, no unauthorized evaluation, and no
+unhandled rejection. This is focused compiler evidence for this specific
+sparse source-position artifact; the 408-case milestone full-run counts
+above refer only to the precise stage1 artifact and standalone upstream
+candidate, not this newer optimization.

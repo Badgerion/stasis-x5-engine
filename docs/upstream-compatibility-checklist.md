@@ -16,7 +16,7 @@ Requested Jan 1, 2027 after the [heavy app diagnostics](https://github.com/Badge
 
 ## 3. Heavy application execution
 - [x] Refactor large-module admission/loading to avoid unnecessary transport copies and retain bounded per-module, aggregate, memory and execution limits; verify Node/Rust and restore policy.
-- [ ] Profile and execute the authentic deployed VS Code workbench module (26,828,547 decoded bytes in PR #30), without substituting its source; separate loading/parsing/execution timings and actual errors.
+- [x] Profile and execute the authentic deployed VS Code workbench module (26,828,547 decoded bytes in PR #30), without substituting its source; separate loading/parsing/execution timings and actual errors.
 - [ ] Close real JavaScript and graphics blockers encountered in Figma using generic, correctly implemented behavior and original app code.
 
 ## 4. Real-world verification
@@ -31,3 +31,7 @@ Only check a box if its concrete gate is tested and documented on a compatible c
 ## Stage-one verification
 
 See [exact integrated verification](upstream-stage1-validation.md), [Test262 evidence](test262-upstream-milestone.md), [WebIDL/WPT evidence](upstream-webidl.md) and [large-module source admission](large-module-source-admission.md). The next stage retains all remaining real-world feature gates; a passed source-transport gate does not imply the full VS Code editor.
+
+## Stage-two verification
+
+See [exact stage-two verification](upstream-stage2-validation.md), [compiler source-position evidence](compiler-source-position-index.md) and [resumable WebSocket evidence](resumable-websocket.md). The original workbench module executes, but the separate editor/paint/cold interaction gate remains open.

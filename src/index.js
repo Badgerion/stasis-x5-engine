@@ -27,3 +27,5 @@ export {createHostSessionManager,StasisHostSessionManager} from './host-session.
 export { verifyNormalizedFontCapture, installNormalizedFontCapture } from './font-capture.js';
 
 export {enableExperimentalSoftwareWebGL2} from './software-webgl.js';
+
+export {WebSocketPolicy} from './websocket.js';
