@@ -59,3 +59,46 @@ Original cached source SHA-256 values:
 | Both channels | page2.html | `f8e9997c79225df8718da0bdec9b751989633b00180540eb87be53402972e5e2` |
 | Both channels | style.css | `b1dea280bdbd55aa35d2dc935866a07c32905b82377048b57cdb408b291940ec` |
 | External channel | page2.html.headers | `6bf7d99b1b4abd562d1a730c41103b8014410ce46cbd93c04389df5627132c89` |
+
+## Actual Desmos plotted pixels and cold continuation: GRAPH_RENDER_PASS
+
+The exact same original Desmos capture as the prior graph gate was used:
+HTML + serialized entry scripts + styles combined SHA-256
+`8704dfa4112edfcc4e1a749a33a9ee0437e0ed906fd5b47c3640c9b243091f16`.
+Raw captured HTML SHA-256
+`cc623ca53a2cebe838c5966cd9a56a9b360f442b135cdcdd3f066bc3ba1b6f0c`.
+The two local captured module-file content hashes are
+`d0f7b0d20d98610791c756265a0885f80b58e83936c338f85dd743dbae44bc9b`
+and `ed463e9b73b22f8f70d50e448f04ffccd0203e0cdda306f23e9a08eb58204581`.
+No application script substitution or HTTP fetch; the ordinary bundled
+host module resolver supplied only the original authorized captured
+same-origin resource. Each phase ran in a separate Node process with a
+600 s outer bound, and the existing bounded strict graph probe was
+unchanged.
+
+The genuine calculator initially painted its 864×754 grid with bitmap
+hash 544794517, no red or green pixels. Its actual
+`Calc.setExpression` and arithmetic worker computed the red
+`y=x^2` in 15 cooperative ticks. The actual Canvas 2D bitmap contained
+2,066 red pixels, no green pixels, hash 2896695567, and hits in all
+seven mathematically expected parabola neighborhoods; the expression
+analysis was graphable and error-free. Freeze PID 8, 20,525,966
+serialized bytes, 106,102,784 guest linear-memory bytes, 19,133 ms
+snapshot compression under shared load, one captured source resolver
+read, zero blocked requests and no unhandled rejections. Full snapshot
+SHA-256
+`115bd0a8da646792c9716c78502bafdaec7aad33bab1b024580fb56c7263e86f`.
+
+Fresh PID 17 restored in 3,695 ms. Before advancing any clock, loading
+scripts, ticking, or editing, the complete graph state and pixel hash
+matched the freeze state exactly; original calculator, canvas and
+context object identities remained identical. The original public
+calculator interaction then added green `y=x+1`; after seven bounded
+cooperative ticks the actual bitmap contained 2,049 red and 2,262
+green pixels, hash 607881684, with all seven red parabola and all seven
+green line mathematical neighborhoods hit. Both original expression
+IDs, colors, and analyses matched, and no error or unhandled rejection,
+new source resolution, or blocked network request occurred. The exact
+result was `GRAPH_RENDER_PASS`, identical pixel hashes to the
+previous exact-capture proof. This is real plot painting and cold
+continuation, not a full browser or universal startup-time claim.

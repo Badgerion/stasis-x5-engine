@@ -2,6 +2,8 @@
 // All compiled ASTs, texture resources and framebuffer bytes live in the guest.
 (()=>{
 'use strict';
+const nativeSampleColor=globalThis.__stasisNativeWebGLSampleColor;delete globalThis.__stasisNativeWebGLSampleColor;
+const nativeTrace=globalThis.__stasisGraphicsTraceEnabled===true;let nativeTraceCount=0;
 const MAX_SOURCE=8192,MAX_TOKENS=2048,MAX_AST=512,MAX_VARS=64,MAX_DEPTH=32;
 const MAX_STAGES=4;let liveStages=0;
 const MAX_SIDE=2048,MAX_PIXELS=1024*1024,MAX_TEXTURE_BYTES=8*1024*1024,MAX_TEXTURES=32,MAX_PROGRAMS=16,MAX_VERTICES=16384,MAX_WORK=16*1024*1024;
@@ -197,6 +199,37 @@ function buildExecutor(compiled){
 }
 function checkedValue(t,value){if(t==='float'){if(typeof value!=='number'||!Number.isFinite(value))fail('invalid scalar shader result');return value;}const n=widths[t];if(!Array.isArray(value)||value.length!==n)fail('invalid vector shader result');for(let i=0;i<n;i++)if(typeof value[i]!=='number'||!Number.isFinite(value[i]))fail('invalid vector shader result');return value;}
 function run(compiled,env,consume,sample,plan){return compiled.executor.execute(env,consume,sample,plan);}
+// Recognize a complete, validated fragment expression, never an application
+// name or shader source string. Every branch writes one local from a constant
+// index of the same sampler array and UV input. The sole final output is that
+// sample multiplied componentwise by the same immutable RGBA varying.
+function samplerColorPlan(f){
+ const stmts=f.stmts;if(stmts.length!==3||!stmts[0].declare)return null;
+ const local=stmts[0].declare,last=stmts[2],mul=last.a;
+ if(last.name!==f.result||last.ix||mul?.k!=='binary'||mul.op!=='*'||mul.t!=='vec4'||mul.a.k!=='variable'||mul.a.name!==local||mul.b.k!=='variable'||f.inputs[mul.b.name]!=='vec4')return null;
+ const thresholds=[],indices=[];let name=null,uv=null,sampler=null,inclusive=false,cursor=stmts[1];
+ const sampleIndex=body=>{if(body.length!==1)return false;const s=body[0],expr=s.a;if(s.name!==local||s.ix||expr?.k!=='sample')return false;
+  const [tex,coord]=expr.args;if(tex.k!=='index'||tex.a.k!=='variable'||!samplerArrayLength(f.uniforms[tex.a.name])||coord.k!=='variable'||f.inputs[coord.name]!=='vec2')return false;
+  if(sampler===null){sampler=tex.a.name;uv=coord.name;}if(sampler!==tex.a.name||uv!==coord.name)return false;indices.push(tex.index);return true;};
+ for(;;){const cond=cursor?.condition;if(!cond||cond.k!=='binary'||!['<','<='].includes(cond.op)||cond.a.k!=='variable'||f.inputs[cond.a.name]!=='float'||cond.b.k!=='literal')return null;
+  if(name===null){name=cond.a.name;inclusive=cond.op==='<=';}if(name!==cond.a.name||inclusive!==(cond.op==='<=')||thresholds.length&&cond.b.v<=thresholds.at(-1)||thresholds.length>=15||!sampleIndex(cursor.body))return null;
+  thresholds.push(cond.b.v);if(cursor.otherwise.length===1&&cursor.otherwise[0].condition)cursor=cursor.otherwise[0];else{if(!sampleIndex(cursor.otherwise))return null;break;}
+ }
+ return {name,uv,color:mul.b.name,sampler,inclusive,thresholds,indices};
+}
+const nativeBlendCodes=['zero','one','src-alpha','one-minus-src-alpha','dst-alpha','one-minus-dst-alpha','src-color','one-minus-src-color','dst-color','one-minus-dst-color'];
+function drawNativeSampleColor(plan,points,fe,target,next,W,H,viewport,scissor,state,remainingWork){
+ if(typeof nativeSampleColor!=='function'||!plan||state.stencil||state.depth)return false;
+ const blend=state.blend?state.blend.map(x=>nativeBlendCodes.indexOf(x)):[-1,-1,-1,-1];if(state.blend&&blend.some(x=>x<0))return false;
+ const tex=fe[plan.sampler];if(!Array.isArray(tex)||tex.some(t=>t===target))return false;
+ const colorMask=Array.from({length:4},(_,i)=>state.colorMask?.[i]!==false?1<<i:0).reduce((a,b)=>a|b,0);
+ const descriptors=[],buffers=[];for(const t of tex){const filter=['nearest','linear'].indexOf(t.options.filter),ws=['clamp','repeat','mirror'].indexOf(t.options.wrapS),wt=['clamp','repeat','mirror'].indexOf(t.options.wrapT);if(filter<0||ws<0||wt<0)return false;descriptors.push(t.w,t.h,filter,ws,wt,t.data.byteOffset);buffers.push(t.data.buffer);}
+ const vertex=new Float64Array(points.length*10);for(let i=0;i<points.length;i++){const p=points[i],uv=p.varying[plan.uv],c=p.varying[plan.color];vertex.set([p.x,p.y,p.z,uv[0],uv[1],c[0],c[1],c[2],c[3],p.varying[plan.name]],i*10);}
+ const meta=new Float64Array([W,H,...viewport,...scissor,state.opaque?1:0,colorMask,...blend,plan.inclusive?1:0,plan.thresholds.length,tex.length,remainingWork,...plan.thresholds,...plan.indices,...descriptors]);
+ const rendered=nativeSampleColor(meta.buffer,next.buffer,vertex.buffer,buffers)===true;
+ if(rendered&&nativeTrace&&nativeTraceCount++<12){const message={name:'native sampler-color raster',detail:String(points.length)+' vertices '+W+'x'+H};try{if(typeof globalThis.WorkerGlobalScope==='function'&&globalThis instanceof WorkerGlobalScope)globalThis.postMessage({__stasisGraphicsTrace:message});else{const log=globalThis.__stasisGraphicsTraceLog??=[];if(log.length<200)log.push(message);}}catch(_){}}
+ return rendered;
+}
 function create(width,height){
  width=bound(width,0,MAX_SIDE);height=bound(height,0,MAX_SIDE);if(width*height>MAX_PIXELS)quota('shader framebuffer pixels');if(liveStages>=MAX_STAGES)quota('shader stage count');
  let disposed=false,pixels=new Uint8Array(width*height*4),textureBytes=0;const textures=new Map(),programs=new Map();
@@ -206,7 +239,7 @@ function create(width,height){
  const sanitizeOptions=o=>{const filter=o?.filter??'nearest',wrapS=o?.wrapS??'clamp',wrapT=o?.wrapT??'clamp';if(!['nearest','linear'].includes(filter)||!['clamp','repeat','mirror'].includes(wrapS)||!['clamp','repeat','mirror'].includes(wrapT))fail('texture sample parameters');return {filter,wrapS,wrapT};};
  const api={
   resize(w,h,apply=true){w=bound(w,0,MAX_SIDE);h=bound(h,0,MAX_SIDE);if(w*h>MAX_PIXELS)quota('shader framebuffer pixels');if(apply){width=w;height=h;pixels=new Uint8Array(w*h*4);}},
-  compile(vertex,fragment){if(programs.size>=MAX_PROGRAMS)quota('shader program count');const v=compile(vertex,'vertex'),f=compile(fragment,'fragment');for(const [name,type] of Object.entries(f.inputs))if(v.outputs[name]!==type)fail('varying link '+name);for(const [name,type] of Object.entries(f.uniforms))if(has(v.uniforms,name)&&v.uniforms[name]!==type)fail('uniform link '+name);v.executor=buildExecutor(v);f.executor=buildExecutor(f);const id=Object.freeze({});programs.set(id,{v,f});return id;},
+  compile(vertex,fragment){if(programs.size>=MAX_PROGRAMS)quota('shader program count');const v=compile(vertex,'vertex'),f=compile(fragment,'fragment');for(const [name,type] of Object.entries(f.inputs))if(v.outputs[name]!==type)fail('varying link '+name);for(const [name,type] of Object.entries(f.uniforms))if(has(v.uniforms,name)&&v.uniforms[name]!==type)fail('uniform link '+name);v.executor=buildExecutor(v);f.executor=buildExecutor(f);f.nativePlan=samplerColorPlan(f);const id=Object.freeze({});programs.set(id,{v,f});return id;},
   deleteProgram(id){own(programs,id);programs.delete(id);},
   uploadRGBA(w,h,data,options){w=bound(w,1,MAX_SIDE);h=bound(h,1,MAX_SIDE);const len=w*h*4;if(textures.size>=MAX_TEXTURES||textureBytes+len>MAX_TEXTURE_BYTES)quota('shader texture quota');if(!(data instanceof Uint8Array)||data.length!==len)throw new TypeError('expected exact RGBA byte view');const id=Object.freeze({});textures.set(id,{w,h,data:data.slice(),options:sanitizeOptions(options)});textureBytes+=len;return id;},
   updateRGBA(id,data){const t=own(textures,id);if(!(data instanceof Uint8Array)||data.length!==t.data.length)throw new TypeError('expected exact RGBA byte view');t.data=data.slice();},
@@ -236,6 +269,7 @@ function create(width,height){
    count=bound(count??0,0,MAX_VERTICES);if(count%3)fail('triangle vertex count');
    const points=[];for(let i=0;i<count;i++){const env={...ve};for(const [name,t] of vertexInputs){const offset=i*widths[t],a=data[name];env[name]=numeric(t,t==='float'?a[offset]:a.subarray(offset,offset+widths[t]));}const p=run(v,env,consume,sample);if(p[3]!==1||Math.abs(p[2])>1||Math.abs(p[0])>16||Math.abs(p[1])>16)fail('only bounded affine clip coordinates, w=1 and in-volume z');const varying=Object.create(null);for(const [name] of fragmentInputs)varying[name]=env[name];points.push({x:viewport[0]+(p[0]+1)*viewport[2]/2,y:viewport[1]+(p[1]+1)*viewport[3]/2,z:(p[2]+1)/2,varying});}
    const next=target.data.slice(),stencil=state.stencil,depthState=state.depth;
+   if(drawNativeSampleColor(f.nativePlan,points,fe,target,next,W,H,viewport,scissor,state,budget)){if(state.target===undefined||state.target===null)pixels=next;else target.data=next;return;}
    if(stencil&&(!(stencil.bytes instanceof Uint8Array)||stencil.bytes.length!==W*H))fail('stencil attachment');if(depthState&&(!(depthState.bytes instanceof Uint32Array)||depthState.bytes.length!==W*H))fail('depth attachment');
    const nextStencil=stencil?.bytes.slice(),nextDepth=depthState?.bytes.slice();
    const compare=(func,a,b)=>func==='always'?true:func==='never'?false:func==='equal'?a===b:func==='not-equal'?a!==b:func==='less'?a<b:func==='less-equal'?a<=b:func==='greater'?a>b:func==='greater-equal'?a>=b:fail('comparison function');

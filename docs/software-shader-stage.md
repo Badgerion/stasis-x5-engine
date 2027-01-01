@@ -360,3 +360,121 @@ previous real texture remains drawable. Both worker graphics tests
 passed on the exact Eighth canonical guest. The final visible pixels,
 real directional update and fresh cold continuation still require the
 actual original game gate.
+
+## Eighth-generation actual first rendered frame and execution budget
+
+The typed AST now builds bounded execution closures once, with explicit
+logical expression-work charges and binary search for strictly ordered
+comparisons of immutable scalar inputs. Raster coverage preserves the
+original edge arithmetic, top-left tie rule and barycentric multiplication
+order; the inner loop reuses temporary vectors and fragment environments,
+clears all potentially written locals before each fragment and avoids
+creating per-sample wrap/texel closures. No guest interrupt budget was
+increased. The exact raster differential verifies 18 combinations of
+nearest/linear sampling, wrap, coverage, blend, stencil and depth; the
+conditional undefined-output case still fails atomically.
+
+The 576×576 representative 4×4 tile benchmark replays the exact actual
+captured 16-sampler Pixi shader pair (synthetic geometry and textures,
+not a gameplay claim). It rendered 331,776 nontransparent pixels,
+1,327,104 bytes and FNV-1a hash 3426540997 with the same output as the
+previous implementation. Observed wall times on the shared test host
+were 47.5 s before optimization, 33.7 s with typed closures, and 15.0 s
+combined; these are not a controlled performance benchmark.
+
+The original unchanged public Modern2048 application subsequently
+completed 18/18 SVG transfers, compiled the actual batch GLSL and
+completed its genuine first 102-vertex indexed draw. Its presented
+576×576 framebuffer contained 302,776 nontransparent pixels and 124
+observed colors (FNV-1a 226658381). The worker emitted its actual
+initialization response, ready and FPS, and removed the initial hidden
+canvas class. A real ArrowLeft key also changed the original game's
+localStorage save length from 2171 to 2455 and triggered its actual
+worker update. The directional framebuffer change and fresh-process
+cold gameplay continuation are a separate remaining verification gate.
+This evidence is scoped to the explicit experimental provider, not
+default WebGL2 conformance or production performance.
+
+## Native bounded sampler-color raster on the Ninth core
+
+The subsequent third real batch draw after a directional input still
+exceeded the fixed JavaScript interrupt budget. The renderer therefore
+uses a guest-owned C/Wasm raster kernel for one structurally validated
+fragment subset. The matcher inspects the already typed AST, not the
+application name or original shader string: a complete ordered
+`if/else-if/else` chain compares one immutable float input using strictly
+increasing literal boundaries, each arm assigns the same declared local
+from one constant-index sampler-array texture call with a shared vec2
+varying, and the sole result is that local sampled RGBA multiplied by an
+immutable vec4 varying. All vertex shader work is still performed by the
+typed executor. Nonmatching shaders, unsupported state, and active
+depth/stencil continue through the existing portable executor.
+
+The C interface takes bounded raw ArrayBuffers and flat numerical
+metadata only, no GLSL text, code generator, host import or app-specific
+output. It independently validates dimensions, finite values, texture
+byte limits, nonaliasing feedback, viewport/scissor and blend/mask state;
+retains the original candidate-fragment and logical AST-work caps; and
+stages writes atomically. Its f64 edge/coverage/interpolation, texture
+sampling/wrap and blend arithmetic preserves the portable operation
+order, with no floating-point contraction and exact nonnegative
+Math.round tie semantics. The native callback is captured and removed
+during explicit opt-in bootstrap; default main and dedicated-worker
+realms expose no callback or WebGL2 capability. The native guest artifact
+was built from the exact Ninth core's unchanged native sources plus the
+three raster files (guest SHA256
+`1843ac9a6db36a7ecc688080448f1bd2697c0c20bdfdc576d626ce40739cff90`).
+
+Nine focused graphics tests passed, including 36 byte-for-byte matching
+native/portable rendering cases over nearest and bilinear sampling,
+clamp/repeat/mirror, clipping, varying colors/threshold boundaries,
+blend/mask and opaque output, exact restored second draws, explicit
+non-monotonic/stencil fallback, default main/worker callback privacy and
+existing worker/offscreen/canvas proof. The same representative
+576×576 captured shader profile ran through the traced native path in
+702 ms, retaining the exact 331,776-pixel count, 1,327,104 bytes and
+FNV-1a hash 3426540997. This is an uncontrolled local comparison, not a
+production GPU throughput claim.
+
+On the exact Ninth core, the unchanged anonymous original Modern2048
+app reached real ready, all 18/18 SVG transfers, actual captured shader
+compilation and genuine native 102-vertex first draw. It presented
+302,776 nontransparent pixels in a 576×576 byte framebuffer. Actual
+ArrowLeft input then changed the original saved model SHA256 from
+`8b104dee6321491557d50671a3954136666a9e44731c2930dad41cfcad12d225`
+to `1857be7e0a5dbd3f7cf1f6272a31131dfa1af5f6ec635c8d0cd76e9f57ab09c8`
+(2167→2455 bytes) and the full framebuffer SHA256 from
+`e15fd95ec9086fab3911cba272f84d5fe3a5cef42e50a961550dd87190b02d0c`
+to `1b9cfc4608989a1d278e232f7000107c0b1d9b6d5bd8b9c123eb4ff82a6cf650`
+(124→338 observed colors), with preserved canvas identity, visible
+canvas, traced native 138-vertex actual draws and no instruction
+interruption. The runner wrote the actual advanced full checkpoint
+(8.6 MiB), SHA256
+`ca783c4d194270954132f3871a4137e1f4789f9bd01174f2b5d3514661504dda`.
+The fresh separate-process identity and post-restore directional
+verification are not inferred from this first-input result.
+
+### Actual original Modern2048 cold continuation: passed
+
+A separate Node process restored the exact 9,016,697-byte advanced
+checkpoint. Before sending any input, the runner asserted that the
+original DOM canvas object identity, visible class, saved model SHA256
+and entire bitmap SHA256 were exactly those saved by the preceding
+process. The original game then accepted a different real directional
+key, ArrowDown. After six cooperative ticks the actual model changed
+to SHA256 `900909daa1703116396ef343ad38927211fd4f1bdc1e53828b449e6c7fee211a`
+(2811 bytes), the visible 576×576 framebuffer changed to SHA256
+`a9f5e6651139a268dd60bb022d671a71303b02c9b1f920a3cc586eb63bbb4511`
+(205 observed colors, FNV-1a 2446666529, 302,776 nontransparent
+pixels), and the original visible score changed from 0 to 4. The same
+canvas object remained visible, real native raster activity continued,
+and there were no worker errors or unhandled rejections. Both original
+boot and independent cold process exited successfully.
+
+Result: `ACTUAL_RENDERED_GAME_COLD_CONTINUATION_PASS` on the final
+Ninth core with the explicit experimental software WebGL2 variant.
+The test covered the original captured public app's actual code,
+resources, worker renderer and two directional inputs, not a surrogate.
+It is a scoped real-app rendering/resumption gate, not a claim of
+general hardware-backed WebGL2, arbitrary GLSL, WebGL conformance,
+native browser speed, or production parity for all games.

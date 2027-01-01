@@ -113,3 +113,44 @@ test('CSS font source-list syntax and network authority remain bounded',async()=
   assert.equal(e.eval("new FontFace('x',\"url('/skipped.woff') format('woff'), url('/valid.woff2') format('woff2')\").status"),'unloaded');
  }finally{e.dispose()}
 });
+
+test('font declaration count is independent of actual load budget; failed declarations remain charged',async()=>{
+ const e=await createEngine({pool:false});try{
+  e.runScripts([],'https://font.example/');
+  assert.deepEqual(e.eval(`(()=>{globalThis.declared=[];for(let i=0;i<255;i++)declared.push(new FontFace('Declared '+i,'url(/font'+i+'.woff2) format("woff2")'));
+    let bad=null,over=null;try{new FontFace('Invalid','local("system")')}catch(e){bad=e.name}
+    try{new FontFace('Overflow','url(/ok.woff2)')}catch(e){over=e.name}
+    return [declared.length,declared.every(f=>f.status==='unloaded'),bad,over]})()`),[255,true,'NotSupportedError','QuotaExceededError']);
+  assert.equal(e.eval('document.fonts.size'),0);
+ }finally{e.dispose()}
+});
+
+test('canonical source descriptor text ceiling is cumulative and not controlled by page TextEncoder',async()=>{
+ const e=await createEngine({pool:false});try{
+  e.runScripts([],'https://font.example/');
+  const values=e.eval(`(()=>{globalThis.TextEncoder=function(){this.encode=()=>new Uint8Array(0)};
+    let n=0,error=null;for(let i=0;i<100;i++){try{const list=[0,1,2].map(j=>'url(https://font.example/'+i+'/'+j+'/'+'a'.repeat(3900)+'.woff2)').join(', ');new FontFace('Face '+i,list);n++;}catch(e){error=e.name;break;}}return [n,error]})()`);
+  assert.ok(values[0]>=20&&values[0]<=23,JSON.stringify(values));assert.equal(values[1],'QuotaExceededError');
+ }finally{e.dispose()}
+});
+
+test('64 actual failed font load attempts exhaust authority and remain exhausted after restore',async()=>{
+ const {restoreEngine,NetworkPolicy}=await import('../src/index.js');
+ const e=await createEngine({pool:false,clock:()=>0}),base='https://font.example/',policy=new NetworkPolicy(base,'font-load-quota');
+ try{
+  e.runScripts([],base);e.configureNetwork(policy);
+  let count=0;
+  for(let i=0;i<64;i++){
+    e.eval(`globalThis.f=new FontFace('Attempt'+${i},'url(/font'+${i}+'.woff2)');f.load().catch(()=>{});`);
+    for(let j=0;j<4;j++){e.tick();for(const r of e.drainNetwork(policy).requests){count++;e.completeNetwork(policy,r.sequence,'denied');}}
+    assert.equal(e.eval('f.status'),'error');
+  }
+  assert.equal(count,64);
+  const image=e.snapshotFull(),r=await restoreEngine(image,{pool:false,clock:()=>0});
+  try{
+    r.eval("globalThis.limitError=null;globalThis.over=new FontFace('Over','url(/never.woff2)');over.load().catch(e=>limitError=e.name)");
+    for(let i=0;i<4;i++)r.tick();assert.deepEqual(r.eval('[over.status,limitError]'),['error','QuotaExceededError']);
+    assert.deepEqual(r.drainNetwork(policy).requests,[]);
+  }finally{r.dispose()}
+ }finally{e.dispose()}
+});

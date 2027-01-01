@@ -696,7 +696,7 @@
   }
   return pump;
   }
-  const pump=installDedicatedWorkers(codec,bootstrapCode+experimentalGraphicsBootstrap,canonical,docAddress,url=>sameOrigin(url,docAddress()),sourceGateway,()=>true,traceGraphics);
+  const pump=installDedicatedWorkers(codec,bootstrapCode+experimentalGraphicsBootstrap+'\n;delete globalThis.__stasisNativeWebGLSampleColor;',canonical,docAddress,url=>sameOrigin(url,docAddress()),sourceGateway,()=>true,traceGraphics);
   Object.defineProperty(globalThis,'__stasisPumpWorkers',{value:()=>pump()});
   // No timer flood and no concurrent callbacks: host only invokes this
   // through a fresh eval/checkpoint when native queues are under pressure.

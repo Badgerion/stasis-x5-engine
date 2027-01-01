@@ -76,7 +76,7 @@ function bootstrapCode(options={}) {
     bootstrap+='\n;globalThis.__stasisNativeInstallIntlSource('+JSON.stringify(intl)+');delete globalThis.__stasisNativeInstallIntlSource;';
     const frame=joined(['guest.js','fonts.js','crypto.js','timing.js','image.js','regexp-legacy.js','canvas.js','svg-raster.js','input.js']);
     bootstrap+='\n;globalThis.__stasisInstallFrames('+JSON.stringify(frame)+');';
-    if(trace)cachedGraphicsTraceBootstrap=bootstrap+'\n;'+graphics;else if(graphics)cachedGraphicsBootstrap=bootstrap+'\n;'+graphics;else cachedBootstrap=bootstrap;
+    if(trace)cachedGraphicsTraceBootstrap=bootstrap+'\n;'+graphics;else if(graphics)cachedGraphicsBootstrap=bootstrap+'\n;'+graphics;else cachedBootstrap=bootstrap+'\n;delete globalThis.__stasisNativeWebGLSampleColor;';
   }
   return options.experimentalSoftwareWebGL2Trace?cachedGraphicsTraceBootstrap:options.experimentalSoftwareWebGL2?cachedGraphicsBootstrap:cachedBootstrap;
 }
