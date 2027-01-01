@@ -933,6 +933,7 @@ version = "0.6.0"
 dependencies = [
  "brotli",
  "getrandom",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

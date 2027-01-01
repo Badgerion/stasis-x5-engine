@@ -189,3 +189,25 @@ fn captured_document_and_worker_source_aggregate_admission(){
         assert!((resolver.1)(&[json!(CHILD)]).is_err());
     }
 }
+
+#[test]
+fn bounded_large_public_frame_capture_checks_encoded_aggregate_first() {
+    let url="https://cdn.example/large.bin";
+    let second="https://cdn.example/second.bin";
+    for (body_len,duplicate,accepted) in [
+        (813333usize,false,true), // 2,439,999 decoded bytes
+        (1398102usize,false,false), // above 4 MiB
+        (1000000usize,true,true), // 8,000,000 encoded bytes, within budget
+        (1100000usize,true,false), // 8,800,000 encoded bytes exceeds aggregate
+    ]{
+        let body="AAAA".repeat(body_len);
+        let resolver=frame_resolver_host_entry(&[CHILD.into()],Arc::new(move|u|{
+            let data=|key|json!({"url":key,"status":200,"headers":[["access-control-allow-origin","*"]],"bodyBase64":body});
+            let mut response_resources=json!({(url):data(url)});
+            if duplicate{response_resources[second]=data(second);}
+            Some(json!({"url":u,"status":200,"headers":[["content-type","text/html"]],"html":"<p>ok</p>","responseResources":response_resources}))
+        })).unwrap();
+        let response=(resolver.1)(&[json!(CHILD)]);
+        assert_eq!(response.is_ok(),accepted,"body units {body_len}, duplicate {duplicate}");
+    }
+}

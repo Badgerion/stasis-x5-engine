@@ -203,3 +203,36 @@ exact supervisor review passed 11/11 Node process tests, 50/50 Rust unit
 tests and 4/4 Rust deadline integration tests. The native compiled cache is
 trusted executable data and requires an embedder-controlled private cache
 location; disable disk caching if that assumption cannot be guaranteed.
+
+Unix compiled-cache admission verifies absolute directory components using
+non-following opened directory descriptors, including the default
+`HOME/.cache/stasis-x5` location and any custom cache directory. A trusted
+sticky ancestor such as `/tmp` is permitted; arbitrary group/world writable
+ancestors, symlinks, foreign-owned directories, and a non-private leaf are
+not. The opened artifact must be regular, current effective-user-owned,
+private, and single-link. Its byte size is bounded at 128 MiB. A versioned envelope verifies the
+exact serialized payload length, expected guest plus Wasmtime engine
+configuration compatibility key, and SHA-256 before unsafe deserialization
+of the actual verified bytes. Old/raw and corrupt artifacts are compiled
+fresh; this detects accidental corruption but cannot authenticate against
+a malicious trusted same-effective-user writer. Writes
+publish complete entries atomically relative to the admitted directory fd.
+Uncertain admission disables disk-cache use (non-Unix hosts also compile
+in memory). New cache directories/files use `0700`/`0600` subject to a
+stricter process umask. An older cache directory with mode `0755` is ignored
+until the trusted embedder secures it. This protects cache admission against
+untrusted *other* Unix users under normal filesystem semantics; it does not
+authenticate executable data against the same effective user or privileged
+host, and those actors must remain trusted.
+
+The exact private-cache/envelope regression passed 53/53 Rust unit tests,
+2/2 fresh-process CLI cache tests, and 4/4 native deadline integration
+tests. The CLI tests execute the real guest and produce `42` after
+corrupting an expected cache payload, its envelope header, and substituting
+old raw bytes; each time fresh compilation publishes a valid envelope.
+A custom inaccessible/non-private cache, symbolic-link path and explicit
+cache disable also execute correctly without modifying those cache paths.
+A separate healthy custom absolute private-directory check produced a
+9,722,296-byte mode-`0600` cache entry, then reused the same file inode and
+modification time in a second fresh CLI process with exact payload SHA-256
+and length verified. No untrusted artifact was executed in these tests.

@@ -360,3 +360,5 @@ fn run(mut ctx:impl AsContextMut<Data=State>,f:wasmi::Func,args:&[Value],out:&mu
         else{let c=&mut *caller.cast::<Caller<'_,State>>();let g=c.get_export(name).and_then(|e|e.into_global()).ok_or_else(||Error::new("not a global export"))?;access(c,g,write,&mut *value)}
     })();match result{Ok(())=>0,Err(e)=>error(e)}
 }
+
+mod font;

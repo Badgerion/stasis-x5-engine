@@ -1,0 +1,15 @@
+{
+  "schema": "stasis-normalized-woff2-v1",
+  "url": "https://font.example/triangle.woff2",
+  "sourceSha256": "af81706ff2d663e6e1e65b8f63b976bc486ef612d7ab6f4d1024685e8e91981b",
+  "sourceBytes": 468,
+  "normalizedSha256": "6007898da95a470e11a24606d2d9a0a118f7932401fc4f47ee7b4f93ad57dfbd",
+  "normalizedBytes": 1032,
+  "weight": 600,
+  "glyphs": 2,
+  "outlinePoints": 3,
+  "decomposedComposites": 0,
+  "unitsPerEm": 1000,
+  "family": "Original Variable Triangle",
+  "digitMetrics": {}
+}

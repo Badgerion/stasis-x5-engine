@@ -71,6 +71,22 @@ function rasterizeSVG(text){
   const array=()=>new Uint8ClampedArray(bytes);
   function blend(a,b,op='normal',k=[0,0,0,0]){
     charge();const out=array();
+    const aw=new Uint32Array(a.buffer,a.byteOffset,a.byteLength/4),bw=new Uint32Array(b.buffer,b.byteOffset,b.byteLength/4),ow=new Uint32Array(out.buffer);
+    if(op==='normal'){
+      for(let i=0,p=0;i<bytes;i+=4,p++){
+        const saByte=a[i+3],daByte=b[i+3];
+        if(saByte===255||!daByte&&saByte){ow[p]=aw[p];continue;}
+        if(!saByte){if(daByte)ow[p]=bw[p];continue;}
+        const sa=saByte/255,da=daByte/255,g=1-sa,alpha=clamp(sa+da*g);
+        for(let j=0;j<3;j++)out[i+j]=(a[i+j]*sa+b[i+j]*da*g)/alpha;
+        out[i+3]=alpha*255;
+      }return out;
+    }
+    if(op==='out'||op==='in'){
+      for(let i=0;i<bytes;i+=4){const sa=a[i+3]/255,da=b[i+3]/255,alpha=clamp(sa*(op==='out'?1-da:da));
+        if(alpha){out[i]=a[i];out[i+1]=a[i+1];out[i+2]=a[i+2];}out[i+3]=alpha*255;
+      }return out;
+    }
     for(let i=0;i<bytes;i+=4){
       const sa=a[i+3]/255,da=b[i+3]/255;
       let alpha,f=1,g=1-sa;
@@ -78,7 +94,7 @@ function rasterizeSVG(text){
       else if(op==='in')f=da,g=0;
       else if(op==='arithmetic'){
         alpha=clamp(k[0]*sa*da+k[1]*sa+k[2]*da+k[3]);
-        if(alpha)for(let j=0;j<3;j++){const s=a[i+j]/255*sa,d=b[i+j]/255*da;out[i+j]=Math.min(alpha,clamp(k[0]*s*d+k[1]*s+k[2]*d+k[3]))/alpha*255;}
+        if(alpha&&(k[3]!==0||a[i]||a[i+1]||a[i+2]||b[i]||b[i+1]||b[i+2]))for(let j=0;j<3;j++){const s=a[i+j]/255*sa,d=b[i+j]/255*da;out[i+j]=Math.min(alpha,clamp(k[0]*s*d+k[1]*s+k[2]*d+k[3]))/alpha*255;}
         out[i+3]=alpha*255;continue;
       }else if(op!=='normal')fail('Unsupported SVG composite');
       alpha=clamp(sa*f+da*g);if(alpha)for(let j=0;j<3;j++)out[i+j]=(a[i+j]*sa*f+b[i+j]*da*g)/alpha;out[i+3]=alpha*255;
@@ -111,10 +127,16 @@ function rasterizeSVG(text){
     for(const node of d.children){
       if(node.children.length)fail('Nested SVG filter primitive');const a=node.a,first=input(a.in,prev);let out;
       charge();
-      if(node.name==='feFlood'){out=array();const c=color(a['flood-color']||'black');c[3]*=clamp(num(a['flood-opacity'],1));const pixel=c.map(x=>x*255);for(let i=0;i<bytes;i+=4)out.set(pixel,i);}
+      if(node.name==='feFlood'){out=array();const c=color(a['flood-color']||'black');c[3]*=clamp(num(a['flood-opacity'],1));const pixel=new Uint8ClampedArray(c.map(x=>x*255));new Uint32Array(out.buffer).fill(new Uint32Array(pixel.buffer)[0]);}
       else if(node.name==='feColorMatrix'){
         if(a.type!=='matrix')fail('Unsupported SVG color matrix');const v=list(a.values,20);out=array();
-        for(let i=0;i<bytes;i+=4){const r=first[i]/255,g=first[i+1]/255,b=first[i+2]/255,a=first[i+3]/255;const aa=clamp(v[15]*r+v[16]*g+v[17]*b+v[18]*a+v[19]);if(aa)for(let j=0;j<3;j++){const k=j*5;out[i+j]=clamp(v[k]*r+v[k+1]*g+v[k+2]*b+v[k+3]*a+v[k+4])*255;}out[i+3]=aa*255;}
+        // The common exported shadow matrix writes constant RGB and
+        // scales/biases only source alpha. Same equations and clamp,
+        // without loading or multiplying irrelevant color channels.
+        if([0,1,2,3,5,6,7,8,10,11,12,13,15,16,17].every(i=>v[i]===0)){
+          const rgb=new Uint8ClampedArray([clamp(v[4])*255,clamp(v[9])*255,clamp(v[14])*255]);
+          for(let i=0;i<bytes;i+=4){const aa=clamp(v[18]*(first[i+3]/255)+v[19]);if(aa){out[i]=rgb[0];out[i+1]=rgb[1];out[i+2]=rgb[2];}out[i+3]=aa*255;}
+        }else for(let i=0;i<bytes;i+=4){const r=first[i]/255,g=first[i+1]/255,b=first[i+2]/255,a=first[i+3]/255;const aa=clamp(v[15]*r+v[16]*g+v[17]*b+v[18]*a+v[19]);if(aa)for(let j=0;j<3;j++){const k=j*5;out[i+j]=clamp(v[k]*r+v[k+1]*g+v[k+2]*b+v[k+3]*a+v[k+4])*255;}out[i+3]=aa*255;}
       }else if(node.name==='feOffset'){
         const dx=Math.round(num(a.dx)*sx),dy=Math.round(num(a.dy)*sy);out=array();
         for(let y=Math.max(0,-dy);y<Math.min(h,h-dy);y++){const l=Math.max(0,-dx),r=Math.min(w,w-dx);if(r>l)out.set(first.subarray((y*w+l)*4,(y*w+r)*4),((y+dy)*w+l+dx)*4);}

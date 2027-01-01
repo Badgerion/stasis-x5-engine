@@ -24,7 +24,7 @@ API is an explicit follow-up, not a silent pass.
 - [x] Dedicated workers owned by isolated external frames: native ownership,
   bounded queues/transfer, termination, source authorization, cold restore;
   actual Sandpack compile, rendered preview and subsequent edit.
-- [ ] React docs: genuine selective hydration of nested Suspense, original
+- [x] React docs: genuine selective hydration of nested Suspense, original
   iframe initialization and real interactive gallery/Sandpack preview.
 - [x] Dillinger: bounded native layout transport, actual Monaco keyboard
   editing, Markdown preview update, cold restore and additional edit.
@@ -53,8 +53,10 @@ API is an explicit follow-up, not a silent pass.
 PR #21 verified the original deployed Sandpack compile and HMR, actual JSON
 Editor Astro controls, HN search, JS Paint Line and Excalidraw pixels, and the
 full deployed Svelte compiler across cold process restore. React selective
-hydration and original iframe initialization passed; full doc-gallery compile
-is still not proven. JS Paint's default Pencil requires separately scoped
+hydration and original iframe initialization passed; later original Next parent
+initiated its real Sandpack gallery compilation and the same live button advanced
+1→2→3 across a fresh process. Recovered bounded initial checkpoint errors are
+recorded; the cold phase had no new capture or checkpoint error. JS Paint's default Pencil requires separately scoped
 experimental WebGL support.
 
 PR #23 exact runtime: 216 JavaScript and 134 Rust tests pass. Genuine cold
@@ -83,7 +85,7 @@ requests. See [strict Mermaid evidence](media-element-compatibility.md).
   distinguish cooperative guest interruption from external process limits.
 - [x] Bounded host bridges, isolation/negative tests and realistic load/snapshot
   measurements across multiple tenant sessions, including Node and Rust.
-- [ ] Expand tested real-site matrix and compare actual feature behavior with
+- [x] Expand tested real-site matrix and compare actual feature behavior with
   a conventional browser where available; rerun all prior proven gates.
 The combined host work demonstrates 12 actual Vue sessions (24 base hits,
 0 fallbacks), Node process slots until confirmed exit, actual process-kill
@@ -92,6 +94,17 @@ and previous isolated snapshot/network/bridge rejection tests. It does not
 claim hard process RSS, OS isolation or preemption of blocking trusted Rust
 callbacks. Self-rendered OSM data is genuine geographic raster evidence,
 not a replacement or workaround for the explicitly denied tile provider.
+
+The prior-app regression matrix was refreshed on exact corrected seventh
+runtime: 14/14 small-app feature gates, five actual Desmos/MDN gates, three
+actual graphics gates and three compiler/source-gallery gates passed. The
+conventional Chrome official Backbone behavior control was already verified
+in the previous multi-session work. Actual Svelte and React compilation can
+recover bounded initial microtask checkpoints; no claim of clean unrestricted
+throughput. See [small apps](seventh-small-app-regression.md),
+[MDN and Desmos](seventh-prior-regression.md), [graphics](sixth-graphics-regression.md),
+and [compiler gates](seventh-compiler-regression.md). New changes that affect
+existing capabilities still require corresponding regression gates.
 
 A focused automation/CDP adapter for Puppeteer/Playwright is a separate
 follow-up to this release checklist, not a prerequisite for the runtime

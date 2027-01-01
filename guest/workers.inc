@@ -1051,6 +1051,7 @@ static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSV
             return JS_ThrowTypeError(c,"frame worker source initialization failed");
         }
     }
+    install_font_api(child,g);
     worker_def(child,g,"__stasisNow",now_fn,0);
     if(w->frame)worker_def(child,g,"__stasisNativeCheckpoint",checkpoint_fn,0);
     worker_def(child,g,"__stasisEvalClassic",eval_classic,2);

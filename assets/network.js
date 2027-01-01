@@ -665,8 +665,9 @@ function __stasisInstallNetworkRealm(workerRealm,isolatedRealm,capturedLookup) {
       if(req.method!=='GET'||req.credentials==='include'||req._bytes!==null||Array.from(req.headers).length)deny();
       const value=capturedLookup(req.url,req.mode);
       if(!value)deny();
+      if(typeof value.bodyBase64!=='string'||value.bodyBase64.length>Math.ceil(MAX_RESPONSE/3)*4)deny();
       const binary=atob(value.bodyBase64);
-      if(binary.length>MAX_BODY)deny();
+      if(binary.length>MAX_RESPONSE)deny();
       const bytes=new Uint8Array(binary.length);
       for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);
       // Capture stores decoded bytes. Each Response receives an independent
