@@ -1,0 +1,181 @@
+//! Numeric Wasm embedding bridge compiled into Stasis's own linear memory.
+//! Only a synchronous outer guest checkpoint can snapshot this interpreter.
+use std::{collections::BTreeSet, ffi::CString, slice};
+use serde_json::json;
+use wasmi::{AsContextMut, Caller, Config, EnforcedLimits, Engine, Error, ExternType, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Val, ValType};
+
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MEMORY: usize = 16 * 1024 * 1024;
+const MAX_FUEL: u64 = 500_000_000;
+const MAX_ARGS: usize = 64;
+const MAX_RESULTS: usize = 16;
+const MAX_EXPORTS: usize = 1024;
+const MAX_IMPORTS: usize = 128;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Value { tag: u32, _padding: u32, bits: u64 }
+#[repr(C)]
+pub struct Signature { argc: u32, results: u32, args: [u8; MAX_ARGS], result: [u8; MAX_RESULTS] }
+#[repr(C)]
+pub struct MemoryView { ptr: *mut u8, len: usize }
+
+extern "C" {
+    fn stasis_nested_js_import(owner: usize, index: usize, caller: *mut std::ffi::c_void,
+        args: *const Value, argc: usize, results: *mut Value, result_count: usize) -> i32;
+}
+
+thread_local! { static LAST_ERROR: std::cell::RefCell<CString> =
+    std::cell::RefCell::new(CString::new("nested WebAssembly error").unwrap()); }
+fn error(e: impl std::fmt::Display) -> i32 {
+    let mut msg=e.to_string(); msg.truncate(msg.char_indices().take_while(|(i,_)|*i<1024).last().map(|(i,c)|i+c.len_utf8()).unwrap_or(0));
+    LAST_ERROR.with(|v|*v.borrow_mut()=CString::new(msg.replace('\0'," ")).unwrap());
+    -1
+}
+#[no_mangle] pub extern "C" fn sn_error() -> *const std::ffi::c_char { LAST_ERROR.with(|v|v.borrow().as_ptr()) }
+
+fn tag(t: ValType) -> Option<u8> { match t { ValType::I32=>Some(1),ValType::I64=>Some(2),ValType::F32=>Some(3),ValType::F64=>Some(4),_=>None } }
+fn to_abi(v:&Val)->Result<Value,Error>{
+    let (tag,bits)=match *v{Val::I32(n)=>(1,n as u32 as u64),Val::I64(n)=>(2,n as u64),Val::F32(n)=>(3,n.to_bits() as u64),Val::F64(n)=>(4,n.to_bits()),_=>return Err(Error::new("non-numeric JS boundary value"))};
+    Ok(Value{tag,_padding:0,bits})
+}
+fn from_abi(v:&Value,ty:ValType)->Result<Val,Error>{
+    if tag(ty).map(u32::from)!=Some(v.tag){return Err(Error::new("nested Wasm value type mismatch"))}
+    Ok(match ty{ValType::I32=>Val::I32(v.bits as i32),ValType::I64=>Val::I64(v.bits as i64),ValType::F32=>Val::F32(f32::from_bits(v.bits as u32).into()),ValType::F64=>Val::F64(f64::from_bits(v.bits).into()),_=>return Err(Error::new("unsupported Wasm value"))})
+}
+fn kind(t:&ExternType)->&'static str{match t {ExternType::Func(_)=>"function",ExternType::Memory(_)=>"memory",ExternType::Global(_)=>"global",ExternType::Table(_)=>"table"}}
+pub struct Compiled { engine:Engine, module:Module, names:Vec<String>, meta:CString, memory_name:Option<String> }
+struct State { owner:usize, limits:StoreLimits, memory_name:Option<String> }
+pub struct Live { store:Store<State>, instance:Instance, names:Vec<String>, memory:Option<Memory> }
+
+#[no_mangle] pub unsafe extern "C" fn sn_compile(bytes:*const u8,len:usize)->*mut Compiled {
+    let result=(|| -> Result<Compiled,Error>{
+        if bytes.is_null()||len>MAX_BYTES{return Err(Error::new("nested WebAssembly module exceeds 2 MiB"))}
+        let mut config=Config::default();
+        config.enforced_limits(EnforcedLimits::strict());
+        config.consume_fuel(true).set_max_recursion_depth(512).set_max_stack_height(512*1024).set_max_cached_stacks(0);
+        let engine=Engine::new(&config);
+        let module=Module::new(&engine,slice::from_raw_parts(bytes,len))?;
+        let mut imports=Vec::new();let mut exports=Vec::new();let mut names=Vec::new();let mut memory_name=None;
+        for i in module.imports(){
+            if imports.len()>=MAX_IMPORTS{return Err(Error::new("nested Wasm import limit"))}
+            imports.push(json!({"module":i.module(),"name":i.name(),"kind":kind(i.ty())}));
+        }
+        for e in module.exports(){
+            if exports.len()>=MAX_EXPORTS{return Err(Error::new("nested Wasm export limit"))}
+            if memory_name.is_none()&&matches!(e.ty(),ExternType::Memory(_)){memory_name=Some(e.name().to_owned())}
+            names.push(e.name().to_owned());
+            exports.push(json!({"name":e.name(),"kind":kind(e.ty())}));
+        }
+        let meta=CString::new(json!({"imports":imports,"exports":exports}).to_string()).map_err(|_|Error::new("invalid module metadata"))?;
+        Ok(Compiled{engine,module,names,meta,memory_name})
+    })();
+    match result{Ok(m)=>Box::into_raw(Box::new(m)),Err(e)=>{error(e);std::ptr::null_mut()}}
+}
+#[no_mangle] pub unsafe extern "C" fn sn_meta(m:*const Compiled)->*const std::ffi::c_char { (*m).meta.as_ptr() }
+#[no_mangle] pub unsafe extern "C" fn sn_module_free(m:*mut Compiled){if !m.is_null(){drop(Box::from_raw(m));}}
+
+#[no_mangle] pub unsafe extern "C" fn sn_instantiate(m:*const Compiled,owner:usize,budget:*mut u64)->*mut Live{
+    let m=&*m;
+    let result=(||->Result<Live,Error>{
+        let mut store=Store::new(&m.engine,State{owner,limits:StoreLimitsBuilder::new().memory_size(MAX_MEMORY).table_elements(16384).instances(1).memories(1).tables(2).build(),memory_name:m.memory_name.clone()});
+        store.limiter(|s|&mut s.limits);let fuel=(*budget).min(MAX_FUEL);*budget-=fuel;store.set_fuel(fuel)?;
+        let mut linker=Linker::<State>::new(&m.engine);let mut seen=BTreeSet::new();
+        for (index,i) in m.module.imports().enumerate(){
+            let ty=match i.ty(){ExternType::Func(t)=>t.clone(),_=>return Err(Error::new("only numeric function imports are supported"))};
+            let params=ty.params();let returns=ty.results();
+            if params.len()>MAX_ARGS||returns.len()>MAX_RESULTS||params.iter().chain(returns).any(|t|tag(*t).is_none()){return Err(Error::new("unsupported nested Wasm import signature"))}
+            if !seen.insert((i.module().to_owned(),i.name().to_owned())){continue}
+            let result_types=returns.to_vec();
+            linker.func_new(i.module(),i.name(),ty,move|mut caller,args,results|{
+                let owner=caller.data().owner;
+                let args=args.iter().map(to_abi).collect::<Result<Vec<_>,_>>()?;
+                let mut out=result_types.iter().map(|t|Value{tag:tag(*t).unwrap() as u32,_padding:0,bits:0}).collect::<Vec<_>>();
+                // Caller remains stack-live during the synchronous callback. C
+                // may invoke another export through that exact borrowed caller.
+                let ptr=(&mut caller as *mut Caller<'_,State>).cast();
+                let rc=unsafe{stasis_nested_js_import(owner,index,ptr,args.as_ptr(),args.len(),out.as_mut_ptr(),out.len())};
+                if rc!=0{return Err(Error::new("nested Wasm import threw"))}
+                for ((value,ty),result) in out.iter().zip(&result_types).zip(results){*result=from_abi(value,*ty)?;}
+                Ok(())
+            }).map_err(|e|Error::new(e.to_string()))?;
+        }
+        let instantiated=linker.instantiate_and_start(&mut store,&m.module);*budget+=store.get_fuel().unwrap_or(0);let instance=instantiated?;
+        let memory=m.memory_name.as_ref().and_then(|name|instance.get_memory(&store,name));
+        Ok(Live{store,instance,names:m.names.clone(),memory})
+    })();
+    match result{Ok(v)=>Box::into_raw(Box::new(v)),Err(e)=>{error(e);std::ptr::null_mut()}}
+}
+#[no_mangle] pub unsafe extern "C" fn sn_instance_free(v:*mut Live){if !v.is_null(){drop(Box::from_raw(v));}}
+
+fn signature(ty:wasmi::FuncType,out:&mut Signature)->Result<(),Error>{
+    let p=ty.params();let r=ty.results();if p.len()>MAX_ARGS||r.len()>MAX_RESULTS{return Err(Error::new("nested Wasm export signature limit"))}
+    out.argc=p.len() as u32;out.results=r.len() as u32;
+    for (i,t) in p.iter().enumerate(){out.args[i]=tag(*t).ok_or_else(||Error::new("non-numeric Wasm export parameter"))?}
+    for (i,t) in r.iter().enumerate(){out.result[i]=tag(*t).ok_or_else(||Error::new("non-numeric Wasm export result"))?}
+    Ok(())
+}
+#[no_mangle] pub unsafe extern "C" fn sn_signature(v:*mut Live,index:usize,caller:*mut std::ffi::c_void,out:*mut Signature)->i32{
+    if v.is_null(){return error("Wasm export unavailable during start")}
+    let names=&(*v).names;let Some(name)=names.get(index)else{return error("invalid Wasm export index")};
+    let ty=if caller.is_null(){let v=&*v;let Some(f)=v.instance.get_func(&v.store,name)else{return error("not a Wasm function")};f.ty(&v.store)}
+    else{let c=&*caller.cast::<Caller<'_,State>>();let Some(f)=c.get_export(name).and_then(|e|e.into_func())else{return error("not a Wasm function")};f.ty(c)};
+    match signature(ty,&mut *out){Ok(())=>0,Err(e)=>error(e)}
+}
+
+fn run(mut ctx:impl AsContextMut<Data=State>,f:wasmi::Func,args:&[Value],out:&mut [Value])->Result<(),Error>{
+    let ty=f.ty(ctx.as_context());if args.len()!=ty.params().len()||out.len()!=ty.results().len(){return Err(Error::new("Wasm function arity mismatch"))}
+    let vals=args.iter().zip(ty.params()).map(|(v,t)|from_abi(v,*t)).collect::<Result<Vec<_>,_>>()?;
+    let mut results=ty.results().iter().map(|t|Val::default_for_ty(*t)).collect::<Vec<_>>();
+    f.call(ctx.as_context_mut(),&vals,&mut results)?;
+    for (o,r) in out.iter_mut().zip(results.iter()){*o=to_abi(r)?;}
+    Ok(())
+}
+#[no_mangle] pub unsafe extern "C" fn sn_call(v:*mut Live,index:usize,caller:*mut std::ffi::c_void,args:*const Value,argc:usize,out:*mut Value,result_count:usize,budget:*mut u64)->i32{
+    let result=(||->Result<(),Error>{
+        if v.is_null()||argc>MAX_ARGS||result_count>MAX_RESULTS{return Err(Error::new("invalid nested Wasm call"))}
+        // Do not borrow the Store while a host import owns its Caller.
+        let args=slice::from_raw_parts(args,argc);let out=slice::from_raw_parts_mut(out,result_count);
+        if caller.is_null(){
+            let name=(&(*v).names).get(index).ok_or_else(||Error::new("invalid export index"))?;
+            let instance=(*v).instance;let store=&mut *std::ptr::addr_of_mut!((*v).store);
+            let f=instance.get_func(&*store,name).ok_or_else(||Error::new("not an exported function"))?;
+            let fuel=(*budget).min(MAX_FUEL);*budget-=fuel;store.set_fuel(fuel)?;
+            let result=run(&mut *store,f,args,out);*budget+=store.get_fuel().unwrap_or(0);result
+        }else{
+            let names=&(*v).names;let name=names.get(index).ok_or_else(||Error::new("invalid export index"))?;
+            let caller=&mut *caller.cast::<Caller<'_,State>>();
+            let f=caller.get_export(name).and_then(|e|e.into_func()).ok_or_else(||Error::new("not an exported function"))?;
+            run(caller,f,args,out)
+        }
+    })();match result{Ok(())=>0,Err(e)=>error(e)}
+}
+#[no_mangle] pub unsafe extern "C" fn sn_memory(v:*mut Live,caller:*mut std::ffi::c_void,out:*mut MemoryView)->i32{
+    let view=if caller.is_null(){
+        if v.is_null(){return 0} let v=&*v;
+        v.memory.map(|m|MemoryView{ptr:m.data_ptr(&v.store),len:m.data_size(&v.store)})
+    }else{
+        let c=&*caller.cast::<Caller<'_,State>>();
+        c.data().memory_name.as_ref().and_then(|name|c.get_export(name)).and_then(|m|m.into_memory()).map(|m|MemoryView{ptr:m.data_ptr(c),len:m.data_size(c)})
+    };
+    if let Some(view)=view{*out=view;1}else{*out=MemoryView{ptr:std::ptr::null_mut(),len:0};0}
+}
+#[no_mangle] pub unsafe extern "C" fn sn_grow(v:*mut Live,caller:*mut std::ffi::c_void,pages:u32)->i32{
+    let result=if caller.is_null(){
+        let v=&mut *v;match v.memory{Some(m)=>m.grow(&mut v.store,pages as u64),None=>return error("no exported memory")}
+    }else{
+        let c=&mut *caller.cast::<Caller<'_,State>>();let m=c.data().memory_name.as_ref().and_then(|name|c.get_export(name)).and_then(|e|e.into_memory());
+        match m{Some(m)=>m.grow(c,pages as u64),None=>return error("no exported memory")}
+    };
+    match result{Ok(n)=>n as i32,Err(e)=>error(e)}
+}
+#[no_mangle] pub unsafe extern "C" fn sn_global(v:*mut Live,index:usize,caller:*mut std::ffi::c_void,write:i32,value:*mut Value)->i32{
+    let result=(||->Result<(),Error>{
+        let name=(&(*v).names).get(index).ok_or_else(||Error::new("invalid global index"))?;
+        fn access(mut ctx:impl AsContextMut<Data=State>,g:wasmi::Global,write:i32,value:&mut Value)->Result<(),Error>{
+            if write!=0{let current=g.get(ctx.as_context());g.set(ctx.as_context_mut(),from_abi(value,current.ty())?).map_err(|e|Error::new(e.to_string()))?;}else{*value=to_abi(&g.get(ctx.as_context()))?}Ok(())
+        }
+        if caller.is_null(){let v=&mut *v;let g=v.instance.get_global(&v.store,name).ok_or_else(||Error::new("not a global export"))?;access(&mut v.store,g,write,&mut *value)}
+        else{let c=&mut *caller.cast::<Caller<'_,State>>();let g=c.get_export(name).and_then(|e|e.into_global()).ok_or_else(||Error::new("not a global export"))?;access(c,g,write,&mut *value)}
+    })();match result{Ok(())=>0,Err(e)=>error(e)}
+}

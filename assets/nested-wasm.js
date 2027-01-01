@@ -1,0 +1,73 @@
+// The interpreter itself is linked into the snapshotable outer guest WASM.
+// This realm-local JS binding never delegates execution to a host VM.
+function __stasisInstallNestedWasmRealm() {
+  const compileNative=globalThis.__stasisWasmCompile,metadataNative=globalThis.__stasisWasmMetadata,instantiateNative=globalThis.__stasisWasmInstantiate;
+  const call=globalThis.__stasisWasmCall,buffer=globalThis.__stasisWasmBuffer,grow=globalThis.__stasisWasmGrow,globalValue=globalThis.__stasisWasmGlobal;
+  if(typeof compileNative!=='function')return;
+  const modules=new WeakMap(),instances=new WeakMap(),memoryHandles=new WeakMap(),globalHandles=new WeakMap(),token={};
+  class CompileError extends Error {constructor(m){super(m);this.name='CompileError';}}
+  class LinkError extends Error {constructor(m){super(m);this.name='LinkError';}}
+  class RuntimeError extends Error {constructor(m){super(m);this.name='RuntimeError';}}
+  const errorClass={CompileError,LinkError,RuntimeError};
+  function translateError(e){const c=errorClass[e?.name];return c&&!(e instanceof c)?new c(String(e.message)):e;}
+  function bytes(input){
+    if(input instanceof ArrayBuffer)return input.slice(0);
+    if(ArrayBuffer.isView(input))return input.buffer.slice(input.byteOffset,input.byteOffset+input.byteLength);
+    throw new TypeError('Expected WebAssembly bytes');
+  }
+  function moduleState(m){const state=modules.get(m);if(!state)throw new TypeError('Expected WebAssembly.Module');return state;}
+  class Module {
+    constructor(source){try{const native=compileNative(bytes(source)),meta=metadataNative(native);modules.set(this,{native,meta});}catch(e){throw translateError(e);}}
+    static imports(m){return moduleState(m).meta.imports.map(x=>({...x}));}
+    static exports(m){return moduleState(m).meta.exports.map(x=>({...x}));}
+  }
+  class Memory {
+    constructor(secret,handle){if(secret!==token)throw new TypeError('Only exported instance memory is supported');memoryHandles.set(this,handle);}
+    get buffer(){const h=memoryHandles.get(this);if(!h)throw new TypeError('Illegal invocation');return buffer(h);}
+    grow(pages){const h=memoryHandles.get(this);if(!h)throw new TypeError('Illegal invocation');if(!Number.isInteger(Number(pages))||Number(pages)<0||Number(pages)>0xffffffff)throw new RangeError('Invalid Wasm page count');return grow(h,Number(pages));}
+  }
+  class Global {
+    constructor(secret,handle,index){if(secret!==token)throw new TypeError('Only exported globals are supported');globalHandles.set(this,{handle,index});}
+    get value(){const s=globalHandles.get(this);if(!s)throw new TypeError('Illegal invocation');try{return globalValue(s.handle,s.index);}catch(e){throw translateError(e);}}
+    set value(v){const s=globalHandles.get(this);if(!s)throw new TypeError('Illegal invocation');try{globalValue(s.handle,s.index,v);}catch(e){throw translateError(e);}}
+    valueOf(){return this.value;}
+  }
+  class Instance {
+    constructor(module,imports={}){
+      const s=moduleState(module),fns=[];
+      for(const desc of s.meta.imports){
+        if(desc.kind!=='function')throw new LinkError('Only numeric function imports are supported');
+        const f=imports?.[desc.module]?.[desc.name];
+        if(typeof f!=='function')throw new LinkError('Missing Wasm function import '+desc.module+'.'+desc.name);
+        fns.push(f);
+      }
+      let handle;try{handle=instantiateNative(s.native,fns);}catch(e){throw translateError(e);}
+      const exports=Object.create(null);
+      for(let i=0;i<s.meta.exports.length;i++){
+        const e=s.meta.exports[i];let v;
+        if(e.kind==='function')v=function(...args){try{return call(handle,i,args);}catch(err){throw translateError(err);}};
+        else if(e.kind==='memory')v=new Memory(token,handle);
+        else if(e.kind==='global')v=new Global(token,handle,i);
+        else throw new LinkError('Exported tables or non-numeric references are not supported yet');
+        Object.defineProperty(exports,e.name,{value:v,enumerable:true});
+      }
+      instances.set(this,Object.freeze(exports));
+    }
+    get exports(){const ex=instances.get(this);if(!ex)throw new TypeError('Illegal invocation');return ex;}
+  }
+  async function compile(source){return new Module(source);}
+  async function instantiate(source,imports){if(modules.has(source))return new Instance(source,imports);const module=new Module(source);return {module,instance:new Instance(module,imports)};}
+  async function responseBytes(response){
+    const r=await response;if(!(r instanceof Response)||!r.ok)throw new TypeError('WebAssembly streaming requires a successful Response');
+    // The standard streaming entry point is backed by the bounded buffered
+    // Response implementation in this engine, not network access of its own.
+    if((r.headers.get('content-type')||'').split(';')[0].trim().toLowerCase()!=='application/wasm')throw new TypeError('Expected application/wasm');
+    return r.arrayBuffer();
+  }
+  async function compileStreaming(response){return compile(await responseBytes(response));}
+  async function instantiateStreaming(response,imports){return instantiate(await responseBytes(response),imports);}
+  function validate(source){try{new Module(source);return true;}catch(_){return false;}}
+  const api={Module,Instance,Memory,Global,CompileError,LinkError,RuntimeError,compile,instantiate,compileStreaming,instantiateStreaming,validate};
+  Object.defineProperty(globalThis,'WebAssembly',{value:api,writable:true,configurable:true});
+}
+__stasisInstallNestedWasmRealm();

@@ -74,6 +74,11 @@ fn wasm_engine() -> &'static WasmEngine {
     static ENGINE: OnceLock<WasmEngine> = OnceLock::new();
     ENGINE.get_or_init(|| {
         let mut config = wasmtime::Config::new();
+        // Leave native Wasm frames enough room for the guest's own 256 KiB
+        // checked linear C stack; the native ceiling remains below the
+        // ordinary 2 MiB Rust thread stack. Guest recursion must throw,
+        // not trap the outer Wasm instance before its guard fires.
+        config.max_wasm_stack(1024 * 1024);
         WasmEngine::new(&config).expect("wasmtime engine")
     })
 }
@@ -186,6 +191,9 @@ fn make_instance(host: HostTable, clock: Clock) -> Result<Instance> {
         .map_err(wrap_err)?;
     // Minimal WASI stubs: the guest only needs these four imports.
     linker.func_wrap("wasi_snapshot_preview1", "fd_write", |_: Caller<'_, HostState>, _: i32, _: i32, _: i32, _: i32| -> i32 { 0 }).map_err(wrap_err)?;
+    // No preopened filesystem directories are provided to the nested interpreter.
+    linker.func_wrap("wasi_snapshot_preview1", "fd_prestat_get", |_: Caller<'_, HostState>, _: i32, _: i32| -> i32 { 8 }).map_err(wrap_err)?;
+    linker.func_wrap("wasi_snapshot_preview1", "fd_prestat_dir_name", |_: Caller<'_, HostState>, _: i32, _: i32, _: i32| -> i32 { 8 }).map_err(wrap_err)?;
     linker.func_wrap("wasi_snapshot_preview1", "fd_close", |_: Caller<'_, HostState>, _: i32| -> i32 { 0 }).map_err(wrap_err)?;
     linker.func_wrap("wasi_snapshot_preview1", "fd_seek", |_: Caller<'_, HostState>, _: i32, _: i64, _: i32, _: i32| -> i32 { 0 }).map_err(wrap_err)?;
     linker.func_wrap("wasi_snapshot_preview1", "clock_time_get", |_: Caller<'_, HostState>, _: i32, _: i64, _: i32| -> i32 { 0 }).map_err(wrap_err)?;
@@ -257,6 +265,7 @@ fn bootstrap_code() -> String {
         .chain(include_str!("../../../assets/regexp-legacy.js").lines())
         .chain(include_str!("../../../assets/canvas.js").lines())
         .chain(include_str!("../../../assets/input.js").lines())
+        .chain(include_str!("../../../assets/nested-wasm.js").lines())
         .chain(include_str!("../../../assets/workers.js").lines())
         .chain(include_str!("../../../assets/indexeddb.js").lines())
         .chain(include_str!("../../../assets/intl-data.js").lines())

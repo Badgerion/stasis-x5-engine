@@ -2,6 +2,8 @@ import fs from 'node:fs';import path from 'node:path';import {spawnSync} from 'n
 import {createEngine,restoreEngine,moduleResolverHostEntry,NetworkPolicy} from '../../src/index.js';
 import {createNativeLayoutProvider} from '../../src/native-layout.js';
 const traceNativeLayout=createNativeLayoutProvider();
+const nativeHelper=process.env.STASIS_REALWORLD_NATIVE_LAYOUT_HELPER;
+function nativeReference(tree,viewport,extras){const q=spawnSync(nativeHelper,[],{input:JSON.stringify([tree,viewport,extras]),maxBuffer:64*1024*1024,timeout:20000});if(q.status!==0)throw new Error('native layout reference failed: '+String(q.stderr));const d=JSON.parse(q.stdout);if(d.e)throw new Error(d.e);return d.v;}
 const [name,phase='freeze']=process.argv.slice(2),dir=path.resolve('realworld-results',name),m=JSON.parse(fs.readFileSync(path.join(dir,'input.json'),'utf8')),url=new URL(m.url),docurl=url.href.split('#')[0];
 const out={name,phase,url:m.url,pid:process.pid,scriptAssets:m.entries.filter(e=>e.src).length,omittedThirdParty:m.omittedCrossOrigin,modules:[],network:[],steps:[]};
 const policy=new NetworkPolicy(docurl,'realworld-'+name);
@@ -12,11 +14,11 @@ if(compileSvelte)for(const origin of compilerOrigins)policy.allowCorsOrigin(orig
 
 let e;
 let tracedLayoutCalls=0;
-const layoutProvider=process.env.STASIS_REALWORLD_TRACE_LAYOUT==='1'?((tree,viewport,extras)=>{
+const layoutProvider=process.env.STASIS_REALWORLD_TRACE_LAYOUT==='1'||nativeHelper?((tree,viewport,extras)=>{
  const id=++tracedLayoutCalls, start=performance.now();
  if(process.env.STASIS_REALWORLD_CAPTURE_LAYOUT==='1' && (id<=8||id%20===0))fs.writeFileSync(path.join(dir,'layout-input-'+id+'.json'),JSON.stringify([tree,viewport,extras]));
  if(process.env.STASIS_REALWORLD_TRACE==='1')console.error('native layout begin',id,typeof tree==='string'?'HTML':'live DOM');
- try{return traceNativeLayout(tree,viewport,extras)}
+ try{return nativeHelper?nativeReference(tree,viewport,extras):traceNativeLayout(tree,viewport,extras)}
  catch(error){fs.writeFileSync(path.join(dir,'failed-layout.json'),JSON.stringify([tree,viewport,extras]));console.error('native layout failure',error?.stack||error);throw error;}
  finally{if(process.env.STASIS_REALWORLD_TRACE==='1')console.error('native layout end',id,Math.round(performance.now()-start)+'ms')}
 }):undefined;
@@ -25,7 +27,11 @@ function allowed(s){try{let u=new URL(s);return u.origin===url.origin&&u.protoco
 // Only the deployed playground's public package version and tarball reads.
 // The same-origin module source gateway above is deliberately unchanged.
 function allowedNetwork(s){
- if(allowed(s))return true;
+ if(allowed(s)){
+  // The compiler gate does not require the separate docs-search corpus.
+  if(compileSvelte&&new URL(s).pathname==='/content.json')return false;
+  return true;
+ }
  if(!compileSvelte)return false;
  try{let u=new URL(s);if(u.protocol!=='https:'||u.username||u.password)return false;
   return (u.origin==='https://data.jsdelivr.com'&&u.pathname.startsWith('/v1/packages/npm/')&&u.pathname.endsWith('/resolved'))||
