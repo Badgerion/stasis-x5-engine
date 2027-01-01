@@ -42,7 +42,7 @@ function bootstrapCode() {
     const joined=names=>names.flatMap(name=>
       readFileSync(join(here, '..', 'assets', name), 'utf8').replace(/\r?\n$/, '').split(/\r?\n/))
       .filter(l => !l.trimStart().startsWith('//')).map(l => l.trimStart()).join('\n');
-    cachedBootstrap=joined(['guest.js','network.js','crypto.js','timing.js','blob.js','regexp-legacy.js','canvas.js','input.js','workers.js','indexeddb.js','intl-data.js','intl.js']);
+    cachedBootstrap=joined(['guest.js','network.js','crypto.js','timing.js','blob.js','regexp-legacy.js','canvas.js','input.js','nested-wasm.js','workers.js','indexeddb.js','intl-data.js','intl.js']);
     const frame=joined(['guest.js','crypto.js','timing.js','regexp-legacy.js','canvas.js','input.js']);
     cachedBootstrap+='\n;globalThis.__stasisInstallFrames('+JSON.stringify(frame)+');';
   }
@@ -100,7 +100,7 @@ async function makeInstance(slot, options = {}) {
       },
     },
     wasi_snapshot_preview1: {
-      fd_write: () => 0, fd_close: () => 0, fd_seek: () => 0, clock_time_get: () => 0,
+      fd_write: () => 0, fd_close: () => 0, fd_prestat_get: () => 8, fd_prestat_dir_name: () => 8, fd_seek: () => 0, clock_time_get: () => 0,
       environ_get: () => 0,
       environ_sizes_get: (count, size) => {
         const view = new DataView(memory.buffer);

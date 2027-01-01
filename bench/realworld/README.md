@@ -88,3 +88,32 @@ This verifies the original CodeMirror model, not just DOM text. A browser-style
 contenteditable mutation and input event are delivered, the actual document
 model changes, and the same editor view restores and accepts the next edit.
 Caret geometry and iframe preview are separate, unproven features.
+
+## Actual deployed Svelte compiler and nested Wasm parser
+
+```sh
+python3 bench/realworld/prepare.py svelte
+STASIS_SVELTE_COMPILE=1 STASIS_REALWORLD_REUSE_CACHE=1 node bench/realworld/probe.mjs svelte freeze
+node bench/realworld/nested-wasm-parser.mjs freeze
+node bench/realworld/nested-wasm-parser.mjs restore
+STASIS_REALWORLD_REUSE_CACHE=1 node bench/realworld/svelte-compiled.mjs freeze
+STASIS_REALWORLD_REUSE_CACHE=1 node bench/realworld/svelte-compiled.mjs restore
+```
+
+The parser gate compares binary AST output with native V8 WebAssembly from
+the exact public wasm-bindgen binary delivered by the deployed playground.
+The separate compiled preview gate waits for the site's original worker
+compiler/bundler and Result iframe to produce the heading, input and
+counter; it checks a real click, cold-process state identity, another click
+and a real CodeMirror editor change that triggers recompilation. Neither
+gate injects a substitute application bundle. If the live site or its
+resource graph changes, capture fresh inputs; a failed readiness gate is
+not a full feature pass.
+
+Optional comparison/acceleration for local development: build
+`cargo build --release --example native-layout-json -p stasis-x5-engine`
+and set `STASIS_REALWORLD_NATIVE_LAYOUT_HELPER` to that executable on both
+probe and preview phases. This invokes the exact same native Rust layout
+code in an explicitly selected synchronous host provider. It does not
+replace the default packaged layout.wasm or skip any DOM/layout calculation;
+timings using the helper are not Node default-provider timings.

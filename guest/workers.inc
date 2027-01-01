@@ -530,6 +530,7 @@ static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSV
     worker_def(child,g,"__stasisWorkerReady",worker_child_ready,0);
     worker_def(child,g,"__stasisWorkerFail",worker_child_error,2);
     if (!frame) {
+    install_nested_api(child,g);
     worker_def(child,g,"__stasisWorkerClose",worker_child_close,0);
     worker_def(child,g,"__stasisWorkerNetworkSubmit",worker_network_submit,1);
     worker_def(child,g,"__stasisWorkerNetworkCancel",worker_network_cancel,1);

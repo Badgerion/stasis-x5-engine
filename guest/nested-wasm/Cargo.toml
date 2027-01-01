@@ -1,0 +1,21 @@
+[package]
+name = "stasis-nested-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Built into the actual guest WASM; no host-side runtime dependency.
+[workspace]
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+wasmi = { version = "=2.0.6", default-features = false, features = ["stable", "validate", "portable-dispatch", "prefer-btree-collections"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+lto = "thin"
+codegen-units = 1

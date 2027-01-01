@@ -149,7 +149,7 @@
 
   // This function runs in a newly created native JSContext. Its own function
   // declarations/prototypes/closures are distinct from the page's realm.
-  function workerRealmBootstrap(makeCodec,URLCtor,URLSearchParamsCtor,installNetwork) {
+  function workerRealmBootstrap(makeCodec,URLCtor,URLSearchParamsCtor,installNetwork,installWasm) {
     const now=globalThis.__stasisNow, read=globalThis.__stasisWorkerRead, resolve=globalThis.__stasisWorkerResolve;
     const classicEval=globalThis.__stasisEvalClassic, post=globalThis.__stasisWorkerPost;
     const ready=globalThis.__stasisWorkerReady, closeNative=globalThis.__stasisWorkerClose;
@@ -230,6 +230,7 @@
     // No other implicit I/O: socket/nested worker/port APIs refuse explicitly.
     function unsupported(){throw new DOMException('This worker I/O API is not implemented','NotSupportedError');}
     installNetwork(true);
+    installWasm();
     for(const key of ['WebSocket','EventSource','Worker','SharedWorker','MessageChannel','BroadcastChannel'])globalThis[key]=class {constructor(){unsupported();}};
     globalThis.importScripts=(...urls)=>{
       if(isModule)throw new TypeError('importScripts is not available in module workers');
@@ -269,7 +270,7 @@
   const workerList=new Map(), brands=new WeakMap();
   const URLCtor=globalThis.URL;
   const normalizeModule=__stasisModuleURL, addressModule=__stasisModuleAddress;
-  const bootstrapCode='(()=>{'+StasisURLSearchParams.toString()+';'+StasisURL.toString()+';('+workerRealmBootstrap.toString()+')('+makeCloneCodec.toString()+',StasisURL,StasisURLSearchParams,'+__stasisInstallNetworkRealm.toString()+');})()';
+  const bootstrapCode='(()=>{'+StasisURLSearchParams.toString()+';'+StasisURL.toString()+';('+workerRealmBootstrap.toString()+')('+makeCloneCodec.toString()+',StasisURL,StasisURLSearchParams,'+__stasisInstallNetworkRealm.toString()+','+__stasisInstallNestedWasmRealm.toString()+');})()';
   const blobRead=()=>globalThis.__stasisReadBlobWorker;
   function docAddress(){return String(document.baseURI||globalThis.location.href);}
   function getOrigin(url){

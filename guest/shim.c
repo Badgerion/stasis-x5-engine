@@ -18,12 +18,12 @@ static int call_seq;
    per-entry allowance, leaving space for error creation/unwinding, plus
    internal C-library frames. This is a linear-memory safety guard, not a
    claim that every Wasm host's own native stack is the same size. */
-#define STASIS_JS_STACK_BYTES (128 * 1024)
+#define STASIS_JS_STACK_BYTES (256 * 1024)
 /* QuickJS calls the interrupt hook on loop backedges and function calls,
    approximately once per 10,000 polls. Count them, rather than using the
    injectable browser clock which can be paused or constant. */
 #define STASIS_INTERRUPT_POLLS 20000
-#define STASIS_JOB_LIMIT 10000
+#define STASIS_JOB_LIMIT 25000
 static unsigned interrupt_polls;
 static const char result_oom[] = "{\"e\":\"guest result allocation failed\"}";
 
@@ -321,6 +321,7 @@ static JSModuleDef *module_loader(JSContext *c, const char *name, void *opaque, 
   return m;
 }
 
+#include "nested.inc"
 #include "workers.inc"
 
 __attribute__((export_name("stasis_init")))
@@ -328,6 +329,8 @@ int stasis_init(void) {
   if (ctx) return 0;
   rt = JS_NewRuntime();
   if (!rt) return -1;
+  if(nested_init_classes(rt)<0)return -1;
+  nested_reset_budget();
   JS_SetMaxStackSize(rt, STASIS_JS_STACK_BYTES);
   interrupt_polls = STASIS_INTERRUPT_POLLS;
   JS_SetInterruptHandler(rt, interrupt_handler, NULL);
@@ -342,6 +345,7 @@ int stasis_init(void) {
   JS_DefinePropertyValueStr(ctx, global, "__stasisTakeUnhandledRejections",
       JS_NewCFunction(ctx, drain_rejections, "__stasisTakeUnhandledRejections", 0), 0);
   install_worker_main_api(ctx, global);
+  install_nested_api(ctx,global);
   JS_FreeValue(ctx, global);
   return ctx ? 0 : -1;
 }
@@ -432,6 +436,7 @@ static int eval_context(JSContext *c, const char *code, int len) {
      rely on an active stack pointer from a prior host. */
   JS_UpdateStackTop(rt);
   interrupt_polls = STASIS_INTERRUPT_POLLS;
+  nested_reset_budget();
   JSValue v = JS_Eval(c, code, len, "<eval>", JS_EVAL_TYPE_GLOBAL);
   if (JS_IsException(v)) {
     set_exception_result(c);
