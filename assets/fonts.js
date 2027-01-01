@@ -2,7 +2,12 @@
 // WOFF/WOFF2, CFF, composites, shaping or fake loaded status.
 function __stasisInstallFontsRealm() {
   const MAX_BYTES=1024*1024,MAX_GLYPHS=1024,MAX_NATIVE_STATIC_GLYPHS=2048,MAX_POINTS=65536,MAX_REGISTRY_POINTS=262144;
-  const fontsData=new WeakMap(),setData=new WeakMap();const nativeInstance=globalThis.__stasisNativeFontInstance;delete globalThis.__stasisNativeFontInstance;let total=0,faces=0,totalPoints=0;
+  const fontsData=new WeakMap(),setData=new WeakMap();const nativeInstance=globalThis.__stasisNativeFontInstance;delete globalThis.__stasisNativeFontInstance;let total=0,declarations=0,loadAttempts=0,descriptorBytes=0,totalPoints=0;
+  const MAX_DECLARATIONS=256,MAX_LOAD_ATTEMPTS=64,MAX_SOURCE_DESCRIPTOR_BYTES=256*1024;
+  const codeUnit=Function.prototype.call.bind(String.prototype.charCodeAt);
+  function utf8Length(s){let n=0;for(let i=0;i<s.length;i++){const c=codeUnit(s,i),d=i+1<s.length?codeUnit(s,i+1):0;
+    if(c<=127)n++;else if(c<=2047)n+=2;else if(c>=0xd800&&c<=0xdbff&&d>=0xdc00&&d<=0xdfff){n+=4;i++;}else n+=3;
+  }return n;}
   const unsupported=()=>new DOMException('Unsupported bounded TrueType/WOFF2 format, style or source','NotSupportedError');
   const bad=()=>new DOMException('Invalid TrueType font','SyntaxError');
   const quota=()=>new DOMException('Font registry capacity exceeded','QuotaExceededError');
@@ -87,17 +92,31 @@ function __stasisInstallFontsRealm() {
   }
   class FontFace {
     constructor(name,source,descriptors={}){
-      if(++faces>64)throw quota();
+      // Count attempted declarations before parsing; failed declarations
+      // never free admission or grant more load authority.
+      if(declarations>=MAX_DECLARATIONS)throw quota();declarations++;
+
       this.family=String(name);family(name);const w=String(descriptors.weight??'400'),weight=w==='normal'?400:w==='bold'?700:Number(w),style=String(descriptors.style??'normal');
       if(!Number.isInteger(weight)||weight<100||weight>900||weight%100||style!=='normal')throw unsupported();
       let bytes=null,urls=null;
       if(source instanceof ArrayBuffer||ArrayBuffer.isView(source)){const b=source instanceof ArrayBuffer?new Uint8Array(source):new Uint8Array(source.buffer,source.byteOffset,source.byteLength);if(b.length>MAX_BYTES||total+b.length>8*MAX_BYTES)throw quota();bytes=b.slice().buffer;total+=b.length;}
-      else urls=sources(source);
+      else {
+        urls=sources(source);
+        // Charge only canonical source data retained in the isolated heap,
+        // plus delimiters and hint text. UTF-8 bytes, not JS code units.
+        let bytes=0;for(let i=0;i<urls.length;i++){const v=urls[i];bytes+=utf8Length(v.url)+utf8Length(v.hint||'')+2;}
+        if(descriptorBytes+bytes>MAX_SOURCE_DESCRIPTOR_BYTES)throw quota();
+        descriptorBytes+=bytes;
+      }
       let resolve,reject;const loaded=new Promise((a,b)=>{resolve=a;reject=b});loaded.catch(()=>{});
       fontsData.set(this,{name:family(name),weight,bytes,urls,status:'unloaded',loaded,resolve,reject,font:null});
     }
     get weight(){return String(data(this).weight)}get status(){return data(this).status}get loaded(){return data(this).loaded}
-    load(){const s=data(this);if(s.status!=='unloaded')return s.loaded;s.status='loading';
+    load(){const s=data(this);if(s.status!=='unloaded')return s.loaded;
+      // A failed network/decode attempt is still charged. Repeated load() on
+      // an existing face returns its existing promise, not a fresh lease.
+      if(loadAttempts>=MAX_LOAD_ATTEMPTS){s.status='error';s.reject(quota());return s.loaded;}
+      loadAttempts++;s.status='loading';
       Promise.resolve().then(async()=>{
         let parsed;
         if(s.urls){
