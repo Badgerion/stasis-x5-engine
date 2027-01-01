@@ -931,6 +931,32 @@ fn parse_declaration_block(block: &str) -> Vec<Declaration> {
             important = true;
             value = stripped;
         }
+        // Background is a shorthand: a valid single color or 'none'
+        // resets the transferred image/position/size/repeat longhands as
+        // well as specifying color. Expand before cascade so specificity,
+        // declaration ordering, !important and attribute-selector
+        // invalidation apply to each actual longhand. Full layered
+        // background/font-image grammar remains outside this subset.
+        if property == "background" {
+            let lower = value.trim().to_ascii_lowercase();
+            let global = matches!(lower.as_str(), "initial" | "inherit" | "unset" | "revert");
+            let simple_color = lower == "currentcolor" || parse_color(&lower).is_some()
+                && (!lower.starts_with("rgb") || (lower.starts_with("rgb(") || lower.starts_with("rgba("))
+                    && lower.ends_with(')') && split_top_level(&lower, ',').len() == 1);
+            if global || lower == "none" || simple_color {
+                let color = if lower == "none" { "transparent" } else { &lower };
+                for (name, initial) in [
+                    ("background-color", color),
+                    ("background-image", "none"),
+                    ("background-position", "0% 0%"),
+                    ("background-size", "auto"),
+                    ("background-repeat", "repeat"),
+                ] {
+                    declarations.push(Declaration { property: name.to_string(),
+                        value: if global { lower.clone() } else { initial.to_string() }, important });
+                }
+            }
+        }
         // Expand box shorthands the transfer set reads.
         if matches!(property.as_str(), "margin" | "padding" | "border-width" | "border-style" | "border-color" | "inset") {
             let values: Vec<&str> = value.split_whitespace().collect();
@@ -2588,6 +2614,9 @@ fn compute_parsed_styles(
                 style.remove(property);
             }
         }
+        if style.get("background-color").is_some_and(|v|v.eq_ignore_ascii_case("currentcolor")) {
+            if let Some(color)=style.get("color").cloned() { style.insert("background-color".into(),color); }
+        }
         // CSS font-size computes to an absolute length. Inheriting the raw
         // authored percentage or em repeats scaling on every descendant:
         // html{font-size:62.5%} must yield 10px at every inheriting depth,
@@ -2952,6 +2981,25 @@ mod tests {
         assert_eq!(style_for(html, "on")["pointer-events"], "auto");
     }
 
+    #[test]
+    fn background_single_color_shorthand_participates_in_real_cascade() {
+        let style = style_for(
+          "<style>#a {background-color:blue;background-image:url(x);background-repeat:no-repeat;background:red} </style><div id=a></div>",
+          "a");
+        assert_eq!(style["background-color"],"rgb(255, 0, 0)");
+        assert_eq!(style["background-image"],"none");
+        assert_eq!(style["background-repeat"],"repeat");
+        let important = style_for(
+          "<style>[style='background: red;'] {background:white !important} </style><div id=a style='background: red;'></div>",
+          "a");
+        assert_eq!(important["background-color"],"rgb(255, 255, 255)");
+        let later = style_for("<div id=a style='background: red; background-color: green;'></div>","a");
+        assert_eq!(later["background-color"],"rgb(0, 128, 0)");
+        let current = style_for("<div id=a style='color: blue; background: currentColor;'></div>","a");
+        assert_eq!(current["background-color"],"rgb(0, 0, 255)");
+        let none = style_for("<div id=a style='background-color:red; background:none;'></div>","a");
+        assert_eq!(none["background-color"],"rgba(0, 0, 0, 0)");
+    }
     #[test]
     fn media_and_shorthand() {
         let style = style_for(

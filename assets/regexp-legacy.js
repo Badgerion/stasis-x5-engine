@@ -3,7 +3,9 @@
 // Annex B RegExp statics are still used by widely deployed libraries.
 // QuickJS exposes native exec but does not expose these legacy properties.
 const C=globalThis.RegExp;
-if(typeof C.$1==='string')return;
+// A native legacy static getter may throw until a successful match.
+// Probe the descriptor rather than invoking it during bootstrap.
+if(Object.getOwnPropertyDescriptor(C,'$1'))return;
 const nativeExec=C.prototype.exec,apply=Reflect.apply,slice=Array.prototype.slice;
 let input='',matchedInput='',match='',lastParen='',matchIndex=0;
 let captures=[];

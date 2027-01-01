@@ -11,6 +11,9 @@
   if(traceGraphics)globalThis.__stasisGraphicsTraceLog=[];
   function makeCloneCodec(canvasHooks) {
     const cls=globalThis.__stasisNativeCloneClass;
+    const nativeView=globalThis.__stasisNativeCloneView;
+    const byteLength=Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,'byteLength').get;
+    const detached=Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,'detached').get;
     const cloneNative=globalThis.__stasisNativeClone;
     const keys=Object.keys, define=Object.defineProperty;
     const objectClass=cls({}), arrayClass=cls([]);
@@ -101,10 +104,12 @@
         } else if(kind===dateClass) desc=['date',dateTime.call(v)];
         else if(kind===regexClass) desc=['regex',v.source,v.flags];
         else if(kind===bufferClass) {
-          if(v.byteLength>8*1024*1024) throw bad('ArrayBuffer exceeds limit');
+          if(detached.call(v)||byteLength.call(v)>8*1024*1024) throw bad('Detached or oversized ArrayBuffer');
           desc=['buffer',v];
-        } else if(kind===dataViewClass) desc=['view','DataView',ref(v.buffer),v.byteOffset,v.byteLength];
-        else if(typedById.has(kind)) desc=['view',typedById.get(kind),ref(v.buffer),v.byteOffset,v.length];
+        } else if(kind===dataViewClass||typedById.has(kind)) {
+          let info;try{info=nativeView(v);}catch(e){throw bad(String(e?.message||e));}
+          desc=['view',kind===dataViewClass?'DataView':typedById.get(kind),ref(info[0]),info[1],info[2]];
+        }
         else if(kind===mapClass) {
           const pairs=[];
           for(const [k,x] of mapEntries.call(v)) {
@@ -124,6 +129,16 @@
         else if(kind===booleanClass)desc=['boxed',Boolean.prototype.valueOf.call(v)];
         else desc=['boxed',BigInt.prototype.valueOf.call(v)];
         nodes[index]=desc;
+      }
+      // Getters during graph traversal may have detached or resized a buffer.
+      // Revalidate before sending any graph to the native transfer commit.
+      for(const [index,v,kind] of pending) {
+        if(kind===bufferClass&&(detached.call(v)||byteLength.call(v)>8*1024*1024))throw bad('Detached or oversized ArrayBuffer');
+        if(kind===dataViewClass||typedById.has(kind)) {
+          let info;try{info=nativeView(v);}catch(e){throw bad(String(e?.message||e));}
+          const desc=nodes[index];
+          if(refs.get(info[0])!==desc[2][1]||info[1]!==desc[3]||info[2]!==desc[4])throw bad('View changed during structured clone');
+        }
       }
       return [root,nodes,hidden];
     }
@@ -164,7 +179,7 @@
       for(let i=0;i<nodes.length;i++)if(nodes[i][0]==='view') {
         const n=nodes[i], buffer=val(n[2]); if(cls(buffer)!==bufferClass)throw bad('Invalid view buffer');
         const ctor=n[1]==='DataView'?DataView:typedByName.get(n[1]);
-        if(!ctor)throw bad('Invalid typed view');out[i]=new ctor(buffer,n[3],n[4]);
+        if(!ctor)throw bad('Invalid typed view');out[i]=n[4]===undefined?new ctor(buffer,n[3]):new ctor(buffer,n[3],n[4]);
       }
       let properties=0;
       for(let i=0;i<nodes.length;i++) {
@@ -721,13 +736,13 @@
     const maxFrames=8,maxExternalNavigations=128;
     let externalNavigations=0;
     const origin=()=>{try{return new URL(location.href).origin;}catch(_){return 'null';}};
-    function sandbox(el){return el.hasAttribute('sandbox')?el.getAttribute('sandbox').toLowerCase().split(/\s+/):null;}
+    function sandbox(el){return el.hasAttributeNS(null,'sandbox')?el.getAttributeNS(null,'sandbox').toLowerCase().split(/\s+/):null;}
     function supported(el) {
       if(!el.isConnected||el.ownerDocument!==document||navigationOverrides.get(el)?.blank)return false;
-      if(el.hasAttribute('srcdoc'))return el.hasAttribute('sandbox')&&(!sandbox(el).includes('allow-same-origin')||!!resolveInline);
-      return typeof resolveDocument==='function'&&el.hasAttribute('src')&&!!el.getAttribute('src').trim();
+      if(el.hasAttributeNS(null,'srcdoc'))return el.hasAttributeNS(null,'sandbox')&&(!sandbox(el).includes('allow-same-origin')||!!resolveInline);
+      return typeof resolveDocument==='function'&&el.hasAttributeNS(null,'src')&&!!el.getAttributeNS(null,'src').trim();
     }
-    function signature(el) {return JSON.stringify([el.getAttribute('srcdoc'),el.getAttribute('sandbox'),el.getAttribute('src')]);}
+    function signature(el) {return JSON.stringify([el.getAttributeNS(null,'srcdoc'),el.getAttributeNS(null,'sandbox'),el.getAttributeNS(null,'src')]);}
     function retire(el,keepNavigation=false) {
       const f=frames.get(el);if(f){frames.delete(el);if(f.id)terminate(f.id);}
       if(!keepNavigation)navigationOverrides.delete(el);
@@ -945,16 +960,16 @@
         globalThis.__stasisRegisterModules(assets,moduleBase);
         const immediate=[],deferred=[];
         for(const [index,script] of document.scripts.entries()){
-          const type=(script.getAttribute('type')||'').trim().toLowerCase(),module=type==='module';
+          const type=(script.getAttributeNS(null,'type')||'').trim().toLowerCase(),module=type==='module';
           if(!module&&!['','text/javascript','application/javascript','text/ecmascript','application/ecmascript'].includes(type))continue;
           if(!module&&script.noModule)continue;
-          const raw=script.getAttribute('src');
+          const raw=script.getAttributeNS(null,'src');
           let src=null,code=script.textContent;
           if(raw!==null){
-            try{src=__stasisModuleAddress(raw,script.baseURI);code=script.hasAttribute('integrity')?null:source(src);}catch(_){code=null;}
+            try{src=__stasisModuleAddress(raw,script.baseURI);code=script.hasAttributeNS(null,'integrity')?null:source(src);}catch(_){code=null;}
             if(typeof code!=='string'){script.dispatchEvent(new Event('error'));report('iframe external script not captured: '+String(raw),false);continue;}
           }
-          (module||script.hasAttribute('defer')?deferred:immediate).push({index,kind:module?'module':'classic',src,code});
+          (module||script.hasAttributeNS(null,'defer')?deferred:immediate).push({index,kind:module?'module':'classic',src,code});
         }
         immediateResults=globalThis.__stasisRunScripts(immediate);
         document.readyState='interactive';parserResults=globalThis.__stasisRunScripts(deferred);finishExternal();
@@ -999,12 +1014,12 @@
             document.body.textContent='';
             for(const n of roots)document.body.appendChild(n);
           }
-          const hasCsp=Array.from(document.querySelectorAll('meta[http-equiv]')).some(n=>n.getAttribute('http-equiv').toLowerCase()==='content-security-policy');
+          const hasCsp=Array.from(document.querySelectorAll('meta[http-equiv]')).some(n=>(n.getAttributeNS(null,'http-equiv')||'').toLowerCase()==='content-security-policy');
           allowContentScript=scriptAllowed&&!hasCsp;
           if(!allowContentScript)for(const el of document.querySelectorAll('*'))for(const name of el.getAttributeNames())if(name.startsWith('on'))setHandlerImpl(el,name.slice(2),null);
           if(allowContentScript)for(const script of document.scripts.slice()){
-            const type=(script.getAttribute('type')||'').trim().toLowerCase();
-            if(script.hasAttribute('src')||!['','text/javascript','application/javascript'].includes(type))continue;
+            const type=(script.getAttributeNS(null,'type')||'').trim().toLowerCase();
+            if(script.hasAttributeNS(null,'src')||!['','text/javascript','application/javascript'].includes(type))continue;
             try{__stasisEvalClassicSource(script.textContent,'about:srcdoc',script);}
             catch(error){report(String(error?.stack||error),false);}
           }
@@ -1014,8 +1029,8 @@
       });
     }
     function start(el) {
-      const inline=el.hasAttribute('srcdoc'),tokens=sandbox(el);
-      let html=el.getAttribute('srcdoc'),capture=null,workerResources='{"workers":{},"data":{}}' ,frameURL='about:srcdoc',frameOrigin='null',viewport=null;
+      const inline=el.hasAttributeNS(null,'srcdoc'),tokens=sandbox(el);
+      let html=el.getAttributeNS(null,'srcdoc'),capture=null,workerResources='{"workers":{},"data":{}}' ,frameURL='about:srcdoc',frameOrigin='null',viewport=null;
       let hasScript=tokens===null||tokens.includes('allow-scripts');
       if(inline){
         if(html.length>512*1024)throw new DOMException('Inline frame exceeds source limit','QuotaExceededError');
@@ -1033,7 +1048,7 @@
               throw new DOMException('Inline frame capture exceeds source capacity','QuotaExceededError');
             capture={inlineBase:parentURL,resources:{},stylesheets,parentRootClass:sameOrigin&&approved.allowParentRootClass===true};
             hasScript=hasScript&&approved.allowScripts===true;
-            const width=Number(el.offsetWidth)||Number(el.getAttribute('width'))||300,height=Number(el.offsetHeight)||Number(el.getAttribute('height'))||150;
+            const width=Number(el.offsetWidth)||Number(el.getAttributeNS(null,'width'))||300,height=Number(el.offsetHeight)||Number(el.getAttributeNS(null,'height'))||150;
             viewport={width:Math.min(4096,Math.max(1,width)),height:Math.min(4096,Math.max(1,height))};
           }
         }
@@ -1041,7 +1056,7 @@
       }else{
         if(++externalNavigations>maxExternalNavigations)throw new DOMException('External iframe navigation limit exceeded','QuotaExceededError');
         const override=navigationOverrides.get(el);
-        const url=externalURL(override?.url||el.getAttribute('src'),document.baseURI);
+        const url=externalURL(override?.url||el.getAttributeNS(null,'src'),document.baseURI);
         const parsed=new URLCtor(url),fragment=parsed.hash;
         capture=resolveDocument(url);
         if(!capture||typeof capture.html!=='string'||typeof capture.url!=='string'||typeof capture.origin!=='string'||capture.url!==url.replace(/#.*$/,'')||capture.origin!==new URLCtor(capture.url).origin)throw new DOMException('Iframe document not approved','SecurityError');
@@ -1052,7 +1067,7 @@
         // and tuple origin after validating the exact authorized response.
         frameURL=capture.url+fragment;frameOrigin=tokens!==null&&!tokens.includes('allow-same-origin')?'null':capture.origin;
         html=capture.html;hasScript=hasScript&&capture.allowScripts===true;
-        const width=Number(el.offsetWidth)||Number(el.getAttribute('width'))||300,height=Number(el.offsetHeight)||Number(el.getAttribute('height'))||150;
+        const width=Number(el.offsetWidth)||Number(el.getAttributeNS(null,'width'))||300,height=Number(el.offsetHeight)||Number(el.getAttributeNS(null,'height'))||150;
         viewport={width:Math.min(4096,Math.max(1,width)),height:Math.min(4096,Math.max(1,height))};
         // Do not duplicate HTML bytes in the bootstrap source.
         capture={resources:capture.resources||{},stylesheets:capture.stylesheets||{}};
@@ -1123,7 +1138,7 @@
       __stasisFrameDocument:{value:el=>ensureFrame(el)?.documentProxy||null},
       // IDs, not content or a general realm evaluator. Trusted host
       // embedders can inspect/evaluate a live frame through a WASM export.
-      __stasisFrameIds:{value:()=>Array.from(frames,([el,f])=>({id:f.id,title:el.getAttribute('title'),loaded:f.loaded})).filter(f=>f.id)},
+      __stasisFrameIds:{value:()=>Array.from(frames,([el,f])=>({id:f.id,title:el.getAttributeNS(null,'title'),loaded:f.loaded})).filter(f=>f.id)},
       __stasisFrameMutation:{value:record=>{
         if(record.type==='attributes'&&(frames.has(record.target)||navigationOverrides.has(record.target))&&['srcdoc','sandbox','src'].includes(record.attributeName))retire(record.target);
         if(record.type==='childList'&&record.removedNodes.length&&(frames.size||navigationOverrides.size))

@@ -76,3 +76,18 @@ test('stylesheet rule edits do not expose cross-origin resource text and preserv
   assert.equal(e.eval("one.sheet.disabled=true;box.offsetWidth"),50);
  }finally{e.dispose();}
 });
+
+test('single-color background shorthand expands in native cascade and attribute-selector changes survive restore',async()=>{
+ const e=await createEngine({pool:false});let r;
+ try{
+  e.loadNativeDocument('<!doctype html><style>[style="background: red;"]{background:white !important}</style><div id=box style="background:red"></div>');
+  assert.deepEqual(e.eval(`globalThis.bgBox=document.querySelector('#box');globalThis.bgStyle=bgBox.style;
+      [getComputedStyle(bgBox).backgroundColor,bgBox.matches('[style="background:red"]')]`),['rgb(255, 0, 0)',true]);
+  e.eval("bgStyle.cssText='background:red'");
+  assert.deepEqual(e.eval(`[getComputedStyle(bgBox).backgroundColor,bgBox.matches('[style="background: red;"]')]`),['rgb(255, 255, 255)',true]);
+  const snapshot=e.snapshotFull();e.dispose();r=await restoreEngine(snapshot,{pool:false});
+  assert.deepEqual(r.eval(`[bgBox===document.querySelector('#box'),bgStyle===bgBox.style,getComputedStyle(bgBox).backgroundColor]`),[true,true,'rgb(255, 255, 255)']);
+  assert.deepEqual(r.eval(`bgBox.setAttribute('style','color:blue; background:currentColor');[getComputedStyle(bgBox).backgroundColor,getComputedStyle(bgBox).backgroundImage,getComputedStyle(bgBox).backgroundRepeat]`),['rgb(0, 0, 255)','none','repeat']);
+  assert.equal(r.eval("bgStyle.background='none';getComputedStyle(bgBox).backgroundColor"),'rgba(0, 0, 0, 0)');
+ }finally{if(r)r.dispose();else e.dispose();}
+});

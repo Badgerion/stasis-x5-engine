@@ -330,27 +330,136 @@ static int module_check_attrs(JSContext *c, void *opaque, JSValueConst attribute
 static int json_module_init(JSContext *c, JSModuleDef *m) {
   return JS_SetModuleExport(c, m, "default", JS_GetModulePrivateValue(c, m));
 }
+/* Raw top-level module source capability. The host table stores its policy
+   digest as part of the capability name, and registration does not expose
+   that callback on a JavaScript global. The normal loader is unchanged for
+   all other URLs, frames and workers. Retain direct UTF-8 guest bytes once
+   for stable module source identity; no full JSON/JS string conversion. */
+#define RAW_MODULE_PREFIX "__stasisResolveLargeModule_"
+#define RAW_MODULE_LIMIT (32 * 1024 * 1024)
+#define RAW_MODULE_TOTAL (64 * 1024 * 1024)
+#define RAW_MODULE_COUNT 1024
+static int raw_module_host_id=-1;
+static struct RawModuleSource { char *name, *code; size_t size; } raw_modules[RAW_MODULE_COUNT];
+static unsigned raw_module_count;
+static size_t raw_module_bytes;
+
+static struct RawModuleSource *raw_module_find(const char *name) {
+  for (unsigned i=0;i<raw_module_count;i++)
+    if(!strcmp(raw_modules[i].name,name))return &raw_modules[i];
+  return NULL;
+}
+static JSValue raw_module_equals_fn(JSContext *c,JSValueConst self,int argc,JSValueConst *argv) {
+  if(c!=ctx||argc!=2||!JS_IsString(argv[0])||!JS_IsString(argv[1]))return JS_FALSE;
+  const char *name=JS_ToCString(c,argv[0]);
+  if(!name)return JS_EXCEPTION;
+  struct RawModuleSource *entry=raw_module_find(name);
+  JS_FreeCString(c,name);
+  if(!entry)return JS_FALSE;
+  size_t size;
+  const char *code=JS_ToCStringLen(c,&size,argv[1]);
+  if(!code)return JS_EXCEPTION;
+  int equals=size==entry->size&&!memcmp(code,entry->code,size);
+  JS_FreeCString(c,code);
+  return JS_NewBool(c,equals);
+}
+/* 1 = admitted, 0 = absent, -1 = exception. The same sized cache remains
+   owned by the current host call only until the native guest copies it. */
+static int raw_module_load(JSContext *c,const char *name,JSValueConst arg,
+                           const char **code,size_t *size) {
+  struct RawModuleSource *entry=raw_module_find(name);
+  if(entry){*code=entry->code;*size=entry->size;return 1;}
+  JSValue available=module_hook(c,"__stasisRawModuleCapacity",0,NULL);
+  if(JS_IsException(available))return -1;
+  int budget=0;
+  int ok=JS_ToInt32(c,&budget,available);
+  JS_FreeValue(c,available);
+  if(ok<0)return -1;
+  if(raw_module_count>=RAW_MODULE_COUNT||raw_module_bytes>=RAW_MODULE_TOTAL)
+    budget=0;
+  if(budget<0)budget=0;
+  if(budget>RAW_MODULE_LIMIT)budget=RAW_MODULE_LIMIT;
+  if((size_t)budget>RAW_MODULE_TOTAL-raw_module_bytes)
+    budget=(int)(RAW_MODULE_TOTAL-raw_module_bytes);
+  size_t name_len=strlen(name);
+  if(!name_len||name_len>8192)return 0;
+  int seq=++call_seq;
+  // In the private raw protocol a zero output capacity queries length;
+  // out pointer carries the remaining authorized byte budget.
+  int need=stasis_host_call(seq,raw_module_host_id,name,(int)name_len,(char *)(uintptr_t)budget,0);
+  if(need==-2)return 0;
+  if(need<0||need>budget){JS_ThrowRangeError(c,"large-module raw source rejected");return -1;}
+  char *buf=malloc((size_t)need+1),*key=NULL;
+  if(buf) {
+    key=malloc(name_len+1);
+    if(key)memcpy(key,name,name_len+1);
+  }
+  if(!buf||!key) {
+    free(buf);free(key);
+    stasis_host_call(seq,raw_module_host_id,name,(int)name_len,NULL,-1);
+    JS_ThrowOutOfMemory(c);return -1;
+  }
+  int got;
+  if(need==0) {
+    got=0;
+    stasis_host_call(seq,raw_module_host_id,name,(int)name_len,NULL,-1);
+  } else {
+    got=stasis_host_call(seq,raw_module_host_id,name,(int)name_len,buf,need);
+  }
+  if(got!=need){free(buf);free(key);JS_ThrowTypeError(c,"large-module raw source transfer failed");return -1;}
+  buf[need]=0;
+  JSValue args[2]={JS_DupValue(c,arg),JS_NewInt32(c,need)};
+  JSValue reserved=module_hook(c,"__stasisReserveRawModuleSource",2,args);
+  JS_FreeValue(c,args[0]);JS_FreeValue(c,args[1]);
+  if(JS_IsException(reserved)||!JS_IsBool(reserved)||!JS_ToBool(c,reserved)||
+     raw_module_count>=RAW_MODULE_COUNT||raw_module_bytes>RAW_MODULE_TOTAL-(size_t)need||raw_module_find(name)) {
+    int thrown=JS_IsException(reserved);
+    JS_FreeValue(c,reserved);free(buf);free(key);
+    if(!thrown)JS_ThrowRangeError(c,"Module registry capacity exceeded");
+    return -1;
+  }
+  JS_FreeValue(c,reserved);
+  entry=&raw_modules[raw_module_count++];
+  entry->name=key;entry->code=buf;entry->size=(size_t)need;
+  raw_module_bytes+=(size_t)need;
+  *code=entry->code;*size=entry->size;return 1;
+}
 static JSModuleDef *module_loader(JSContext *c, const char *name, void *opaque, JSValueConst attributes) {
   int module_type = module_attribute_type(c, attributes);
   if (module_type < 0) return NULL;
-  // Native cache keys carry an internal prefix for typed JSON imports,
-  // while the host resolver always receives the original absolute URL.
+  // Upstream QuickJS's module map distinguishes URL + import attributes.
+  // No Stasis internal typed prefix is needed in names or host requests.
   const char *url_name = name;
-  if (module_type == 1 && !strncmp(name, "\001json:", 6)) url_name += 6;
   JSValue arg = JS_NewString(c, url_name);
-  JSValue source = module_hook(c, "__stasisModuleSource", 1, &arg);
-  if (JS_IsException(source)) { JS_FreeValue(c, arg); return NULL; }
-  if (!JS_IsString(source)) {
-    JS_FreeValue(c, source); JS_FreeValue(c, arg);
-    JS_ThrowReferenceError(c, "module source unavailable: %s", name);
-    return NULL;
+  JSValue source=JS_UNDEFINED;
+  size_t size=0;
+  const char *code=NULL;
+  int raw=0;
+  if(c==ctx && raw_module_host_id>=0) {
+    source=module_hook(c,"__stasisRegisteredModuleSource",1,&arg);
+    if(JS_IsException(source)){JS_FreeValue(c,arg);return NULL;}
+    if(!JS_IsString(source)) {
+      JS_FreeValue(c,source);source=JS_UNDEFINED;
+      raw=raw_module_load(c,url_name,arg,&code,&size);
+      if(raw<0){JS_FreeValue(c,arg);return NULL;}
+    }
   }
-  size_t size;
-  const char *code = JS_ToCStringLen(c, &size, source);
-  if (!code) { JS_FreeValue(c, source); JS_FreeValue(c, arg); return NULL; }
+  if(!raw) {
+    if(!JS_IsString(source)) {
+      JS_FreeValue(c,source);
+      source=module_hook(c,"__stasisModuleSource",1,&arg);
+    }
+    if(JS_IsException(source)){JS_FreeValue(c,arg);return NULL;}
+    if(!JS_IsString(source)){
+      JS_FreeValue(c,source);JS_FreeValue(c,arg);
+      JS_ThrowReferenceError(c,"module source unavailable: %s",name);return NULL;
+    }
+    code=JS_ToCStringLen(c,&size,source);
+    if(!code){JS_FreeValue(c,source);JS_FreeValue(c,arg);return NULL;}
+  }
   if (module_type == 1) {
     JSValue parsed = JS_ParseJSON(c, code, size, url_name);
-    JS_FreeCString(c, code); JS_FreeValue(c, source); JS_FreeValue(c, arg);
+    if(!raw)JS_FreeCString(c, code); JS_FreeValue(c, source); JS_FreeValue(c, arg);
     if (JS_IsException(parsed)) return NULL;
     JSModuleDef *json = JS_NewCModule(c, name, json_module_init);
     if (!json || JS_AddModuleExport(c, json, "default") < 0) {
@@ -361,7 +470,7 @@ static JSModuleDef *module_loader(JSContext *c, const char *name, void *opaque, 
   }
   JSValue val = JS_Eval(c, code, size, name,
     JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
-  JS_FreeCString(c, code);
+  if(!raw)JS_FreeCString(c, code);
   JS_FreeValue(c, source);
   if (JS_IsException(val)) { JS_FreeValue(c, arg); return NULL; }
 
@@ -409,6 +518,8 @@ int stasis_init(void) {
   JS_SetHostPromiseRejectionTracker(rt, rejection_tracker, NULL);
   JSValue global = JS_GetGlobalObject(ctx);
   JS_SetPropertyStr(ctx, global, "__stasisNow", JS_NewCFunction(ctx, now_fn, "__stasisNow", 0));
+  JS_DefinePropertyValueStr(ctx, global, "__stasisNativeRawModuleEquals",
+      JS_NewCFunction(ctx, raw_module_equals_fn, "__stasisNativeRawModuleEquals", 2), 0);
   JS_DefinePropertyValueStr(ctx, global, "__stasisNativeCheckpoint",
       JS_NewCFunction(ctx, checkpoint_fn, "__stasisNativeCheckpoint", 0), 0);
   JS_DefinePropertyValueStr(ctx, global, "__stasisEvalClassic",
@@ -428,6 +539,13 @@ int stasis_register_host(int id, const char *name, int name_len) {
   char buf[256];
   if (name_len > 255) return -1;
   memcpy(buf, name, name_len); buf[name_len] = 0;
+  if (!strncmp(buf,RAW_MODULE_PREFIX,sizeof(RAW_MODULE_PREFIX)-1)) {
+    const char *digest=buf+sizeof(RAW_MODULE_PREFIX)-1;
+    if(id<0||strlen(digest)!=64||raw_module_host_id>=0)return -1;
+    for(unsigned i=0;i<64;i++)if(!((digest[i]>='0'&&digest[i]<='9')||(digest[i]>='a'&&digest[i]<='f')))return -1;
+    raw_module_host_id=id;
+    return 0;
+  }
   if (!strcmp(buf,"__stasisResolveClassicWorkerImport")) {
     if (id<0) return -1;
     worker_classic_import_host_id=id;

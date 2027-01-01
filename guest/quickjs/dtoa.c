@@ -30,7 +30,7 @@
 #include <ctype.h>
 #include <sys/time.h>
 #include <math.h>
-/* stasis: setjmp unused in dtoa, include removed for wasm build without exception handling */
+/* Stasis: unused setjmp header excluded from portable Wasm build. */
 
 #include "cutils.h"
 #include "dtoa.h"

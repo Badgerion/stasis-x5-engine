@@ -5,13 +5,15 @@ Captured third-party source remains in ignored local realworld-results.
 """
 import hashlib
 import json
+import os
 from html.parser import HTMLParser
 from pathlib import Path
 import subprocess
 from urllib.parse import urljoin, urlsplit
 
-ROOT = Path(__file__).resolve().parents[2] / "realworld-results" / "gdocs"
-URL = "https://docs.google.com/document/d/195j9eDD3ccgjQRttHhJPymLJUCOUjs-jmwTrekvdjFE/edit"
+PREVIEW = os.environ.get("STASIS_GDOCS_PREVIEW") == "1"
+ROOT = Path(__file__).resolve().parents[2] / "realworld-results" / ("gdocs-preview" if PREVIEW else "gdocs")
+URL = "https://docs.google.com/document/d/195j9eDD3ccgjQRttHhJPymLJUCOUjs-jmwTrekvdjFE/" + ("preview" if PREVIEW else "edit")
 DYNAMIC = "https://docs.google.com/_/docs/_/js/k=docs.client_js_prod_integrated.en_CA.9zuXv2R47WU.es5.O/am=AAEAAIABwA/d=0/wt=0/rs=AGWKN8martEUC2wMnvNldxUVAVmiN9C59Q/m=kix_nestedsketchycore"
 ROOT.mkdir(parents=True, exist_ok=True)
 total = 0
@@ -93,7 +95,17 @@ if any(s["src"] and s["src"].removesuffix("/m=kix_core") == DYNAMIC.removesuffix
     if hashlib.sha256(app).hexdigest() != "a3a0cc59703ec767cb0662ae2b641fd2b432bbe2e7430a412f31d9a7c4f61619":
         (ROOT / "kix-app.js").unlink()
         raise RuntimeError("Pinned app module changed")
+    docos = capture(DYNAMIC.replace("/m=kix_nestedsketchycore", "/m=kix_docos"), "kix-docos.js", 8 * 1024 * 1024)
+    if hashlib.sha256(docos).hexdigest() != "00f821949b09653889a800916c1891ce93174780afcc7e019203375b9aeef8f1":
+        (ROOT / "kix-docos.js").unlink()
+        raise RuntimeError("Pinned Docs collaboration UI module changed")
+    tertiary = capture(DYNAMIC.replace("/m=kix_nestedsketchycore", "/m=kix_pre_tertiary_deps"), "kix-pre-tertiary.js", 2 * 1024 * 1024)
+    if hashlib.sha256(tertiary).hexdigest() != "4b18cc9de1f2ef5599b630255a56e36281fd100d607e1c61a698888e7130a272":
+        (ROOT / "kix-pre-tertiary.js").unlink()
+        raise RuntimeError("Pinned Docs tertiary dependencies changed")
 else:
+    (ROOT / "kix-pre-tertiary.js").unlink(missing_ok=True)
+    (ROOT / "kix-docos.js").unlink(missing_ok=True)
     (ROOT / "nested-sketch.js").unlink(missing_ok=True)
     (ROOT / "kix-app.js").unlink(missing_ok=True)
 (ROOT / "input.json").write_text(json.dumps(dict(name="gdocs", url=URL, html=str((ROOT / "sample.html").resolve()), entries=page.scripts, styles=styles, resources=resources, omittedCrossOrigin=[])))

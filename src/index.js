@@ -7,7 +7,7 @@ export {
   restoreEngine, createPool, StasisPool, setDefaultPool, getDefaultPool,
   StasisSnapshotError, materializeSnapshot, decodeSnapshot, decodeHeader,
   hostTableHash, hostTableDescription, HOST_TABLE_VERSION, BASE_VERSION,
-  ENGINE_ABI, NetworkPolicy, moduleResolverHostEntry, classicWorkerImportHostEntry,
+  ENGINE_ABI, NetworkPolicy, moduleResolverHostEntry, largeModuleResolverHostEntry, classicWorkerImportHostEntry,
 } from './wasm-engine.js';
 export {
   FORMAT_VERSION, MAX_CHAIN_DEPTH, PAGE_SIZE,
