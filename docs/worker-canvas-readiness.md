@@ -69,13 +69,12 @@ or exact system font shaping.
   1096359365→555077142; cold restore retained the exact hash and scene; another
   rectangle changed the scene to 2 and pixel hash to 3503183637 without rendering
   tick errors. This is a **drawing/resumption feature pass**, not whole-site parity:
-  IndexedDB library storage still throws and general drawing/text/image tools
+  IndexedDB library storage is now available in the snapshot-local implementation; general drawing/text/image tools
   are not comprehensively verified.
 - [Svelte playground](https://svelte.dev/playground/hello-world) advances
   beyond missing Worker to native module Worker source loading. Genuine SVG
-  anchor identity resolves a subsequent route API error. The editor still
-  fails to initialize (null childNodes observed); worker network/compiler
-  resource coverage are not proven.
+  anchor identity resolves a subsequent route API error. Actual editor model now initializes and resumes edits; caret range geometry
+  and compiled iframe preview remain unproven.
 - Desmos advances beyond the prior WASM stack trap and missing entropy API,
   but its current deployed boot still requires `Intl`.
 
@@ -87,8 +86,7 @@ and heap images out of version control.
 
 ## Remaining gates
 
-True parallel workers, worker-local Fetch/XHR and authority isolation for
-host-managed external effects, nested/shared/service workers, MessagePort
+True parallel workers, broader worker-local I/O and host-managed external effects beyond Fetch/XHR, nested/shared/service workers, MessagePort
 transfers, decoded media, richer font/layout/graphics parity, complex editor
 resumption and host deadlines remain incomplete. A safe release should keep
 Hollow's fallback for sites whose behavior has not passed. A snapshot

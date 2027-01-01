@@ -289,19 +289,21 @@ impl<'a> Ctx<'a> {
         }
         for (name, _) in [("calc(", 0), ("min(", 1), ("max(", 2), ("clamp(", 3)] {
             if let Some(inner) = v.strip_prefix(name).and_then(|s| s.strip_suffix(')')) {
+                // CSS clamp is max(MIN, min(VAL, MAX)): the lower
+                // bound wins when bounds are inverted. Rust f64::clamp
+                // panics for that valid CSS case (e.g. a narrow split pane).
+                // Unresolved arguments must not be silently removed.
                 let args: Vec<f64> = split_top_level(inner, ',')
                     .iter()
-                    .filter_map(|a| self.length(a, basis, fs))
-                    .collect();
-                if args.is_empty() {
-                    return None;
-                }
-                return Some(match name {
-                    "min(" => args.iter().cloned().fold(f64::INFINITY, f64::min),
-                    "max(" => args.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-                    "clamp(" if args.len() >= 3 => args[1].clamp(args[0], args[2]),
-                    _ => args[0],
-                });
+                    .map(|a| self.length(a, basis, fs).filter(|v| v.is_finite()))
+                    .collect::<Option<Vec<_>>>()?;
+                return match (name, args.as_slice()) {
+                    ("min(", [_, ..]) => Some(args.iter().cloned().fold(f64::INFINITY, f64::min)),
+                    ("max(", [_, ..]) => Some(args.iter().cloned().fold(f64::NEG_INFINITY, f64::max)),
+                    ("clamp(", [min, preferred, max]) => Some(min.max(preferred.min(*max))),
+                    ("calc(", [value]) => Some(*value),
+                    _ => None,
+                };
             }
         }
         // calc body without wrapper, or plain sum of terms.
@@ -3609,6 +3611,13 @@ mod tests {
             .find(|n| doc.attribute(*n, "id") == Some(id))
             .unwrap_or_else(|| panic!("no #{id}"));
         tree.get(node).unwrap_or_else(|| panic!("no geometry for #{id}"))
+    }
+
+    #[test]
+    fn css_clamp_inverted_bounds_do_not_panic() {
+        let (doc, tree) = layout("<style>body{margin:0} #a{width:clamp(160px,30px,80px);height:20px} #b{width:clamp(10px,30px,80px);height:20px}</style><div id=a></div><div id=b></div>");
+        assert_eq!(by_id(&doc, &tree, "a").width, 160.0);
+        assert_eq!(by_id(&doc, &tree, "b").width, 30.0);
     }
 
     #[test]

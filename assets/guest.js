@@ -483,6 +483,8 @@ class StasisNode extends StasisEventTarget {
     this.ownerDocument = null;
   }
   get baseURI() { const doc=this.nodeType===9?this:this.ownerDocument; return doc?__stasisDocumentBase(doc):location.href; }
+  get nodeValue() { return null; }
+  set nodeValue(value) {}
   get firstChild() { return this.childNodes[0] || null; }
   get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
   get nextSibling() {
@@ -663,7 +665,7 @@ class StasisText extends StasisNode {
   set textContent(v) { this.data = v == null ? "" : String(v); }
   get length() { return this.data.length; }
   get nodeValue() { return this.data; }
-  set nodeValue(v) { this.data = String(v); }
+  set nodeValue(v) { this.data = v == null ? '' : String(v); }
   splitText(offset) {
     const rest = new StasisText(this.data.slice(offset));
     this.data = this.data.slice(0, offset);
@@ -678,6 +680,8 @@ class StasisComment extends StasisNode {
   get textContent() { return this.data; }
   set textContent(v) { this.data = v == null ? "" : String(v); }
   get length() { return this.data.length; }
+  get nodeValue() { return this.data; }
+  set nodeValue(v) { this.data = v == null ? '' : String(v); }
 }
 class StasisDocumentFragment extends StasisNode {
   constructor() { super(11); this.nodeName = '#document-fragment'; this.host = null; this.mode = null; }
@@ -1892,7 +1896,11 @@ function parseHTML(html, doc, contextTag) {
       continue;
     }
     if (html[i] === '<' && (html[i + 1] === '!' || html[i + 1] === '?')) {
-      const end = html.indexOf('>', i);
+      // HTML bogus-comment state. Framework template compilers rely on
+      // the empty <!> token becoming a real comment anchor, not vanishing.
+      const start = i + (html[i + 1] === '!' ? 2 : 1);
+      const end = html.indexOf('>', start);
+      attach(new StasisComment(html.slice(start, end < 0 ? html.length : end)));
       i = end < 0 ? html.length : end + 1;
       continue;
     }
@@ -2356,7 +2364,9 @@ class StasisDocument extends StasisNode {
       this.documentElement.appendChild(this.body);
     } finally { __stasisSuppressMutations--; }
     this.activeElement = this.body;
+    this._hasFocus = true; // Active virtual browsing surface.
   }
+  hasFocus() { return this===globalThis.document && this._hasFocus; }
   get defaultView() { return this===globalThis.document ? globalThis.window : null; }
   get location() { return this===globalThis.document ? globalThis.location : null; }
   get URL() { return this.location ? this.location.href : 'about:blank'; }
@@ -3151,6 +3161,15 @@ globalThis.scrollTo=function(x,y){
   if(x!==undefined)globalThis.scrollX=globalThis.pageXOffset=Math.max(0,Math.min(Number(x)||0,(doc.documentElement?doc.documentElement.scrollWidth:0)-(globalThis.innerWidth||0)));
   if(y!==undefined)globalThis.scrollY=globalThis.pageYOffset=Math.max(0,Math.min(Number(y)||0,(doc._documentHeight||0)-(globalThis.innerHeight||0)));
   __stasisScheduleLayoutObservers();
+};
+// Embedders explicitly model virtual window focus; no OS window is required.
+globalThis.__stasisSetDocumentFocus = function (focused) {
+  const value=!!focused,doc=globalThis.document;
+  if (doc._hasFocus!==value) {
+    doc._hasFocus=value;
+    globalThis.dispatchEvent(new StasisFocusEvent(value?'focus':'blur'));
+  }
+  return value;
 };
 globalThis.__stasisSetViewport=function(width,height){
   width=Number(width);height=Number(height);

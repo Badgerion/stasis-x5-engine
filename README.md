@@ -117,6 +117,13 @@ See [worker and canvas readiness](docs/worker-canvas-readiness.md) for public
 fresh-process proof and deliberately unsupported browser features.
 Workers are cooperative, not parallel; no external graphics runtime is added.
 
+## Storage and worker networking
+
+Snapshot-owned transactional IndexedDB and policy-bound worker Fetch/XHR now
+join the existing guest APIs. Real MDN notes and worker applications, plus
+Svelte editor-model resumption, exercise the actual application code.
+See [storage/editor readiness](docs/storage-editor-readiness.md).
+
 ## Architecture (reference JavaScript host)
 
 - **Engine (`src/engine.js`)**: guest runtime lifecycle. `createEngine`,

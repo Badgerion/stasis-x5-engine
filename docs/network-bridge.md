@@ -1,4 +1,4 @@
-# Asynchronous guest network bridge (Rust host)
+# Asynchronous guest network bridge (Rust and Node hosts)
 
 Stasis implements buffered asynchronous `fetch`, `Request`, `Response`,
 `Headers`, `AbortController`, `AbortSignal`, and asynchronous
@@ -9,7 +9,7 @@ request sequence live in snapshotable QuickJS memory.
 
 ## Embedder contract
 
-The Rust host supplies a trusted document URL and a durable unique tab
+The Rust or Node host supplies a trusted document URL and a durable unique tab
 scope, then explicitly polls and completes requests. For example:
 
 ```rust
@@ -92,10 +92,66 @@ follow when request.redirect permits it. Do not follow redirects with
 embedded credentials or out-of-scope URLs.
 
 Completed response bodies are byte arrays, not host handles. Limits:
-32 pending requests; 1 MiB each/4 MiB aggregate outbound payload; 4 MiB
+32 pending requests/cancellation reservations shared by the page and all workers;
+1 MiB each/4 MiB aggregate outbound payload; 4 MiB
 buffered response; bounded header counts/sizes and URL length. Policy and
 transport failures reject the guest Promise; non-2xx HTTP responses resolve
 into a Response and preserve HTTP status, unlike transport errors.
+
+## Dedicated worker networking (opt-in)
+
+The same buffered Fetch/XHR API executes in the isolated native QuickJS
+worker context. Worker promises, AbortSignals, XHR state and timers remain
+worker-owned guest heap objects. A native bridge transfers only plain
+request/response data to and from the owning page's broker; it does not
+register arbitrary application host functions or open sockets in a worker.
+
+Enable dedicated worker networking explicitly on the trusted host policy
+before configuring the tab:
+
+```js
+import { createEngine, NetworkPolicy } from 'stasis-x5-engine';
+const policy = new NetworkPolicy('https://example.test/app/', 'durable-tab-42')
+  .allowWorkerNetwork()
+  .allowCorsOrigin('https://api.example.test'); // optional exact CORS origin
+const tab = await createEngine();
+tab.configureNetwork(policy);
+```
+
+Rust uses `.allow_worker_network(true)` (and the existing
+`.allow_cors_origin("https://api.example.test")?` if required). Worker
+networking is disabled by default; without this opt-in, worker Fetch rejects
+with `NotSupportedError`. The trusted host checks worker authorization on
+each drain and completion even if page code modifies its guest-visible
+configuration. Same-origin, allowed method, credentials, exact-origin CORS,
+header/body constraints and response visibility rules continue to apply.
+A worker cannot grant itself an origin or select a network sequence/scope.
+The script URL is checked against the owning canonical document origin;
+HTTP(S) requests in a Blob worker must use absolute URLs. No `blob:` HTTP
+transport, cross-origin worker entry scripts or network preflight is implied.
+
+Page and worker routes use one monotonically increasing sequence allocator
+and durable tab operation ledger. A worker request's drained descriptor
+includes optional `worker: { id, url }` (Rust `worker: Option<WorkerNetworkOrigin>`),
+for attribution; its `operationId` remains `scope:sequence`. Worker-relative
+request URLs resolve against the worker script URL, not the page base; host
+validation rejects malformed relative worker targets. No network transport
+is run automatically. The existing `drainNetwork`/`drain_network`,
+`completeNetwork`/`complete_network` and pending/cancellation APIs serve
+both worker and page without separate polling, including module workers
+waiting in top-level await. A completed worker Promise may enqueue a worker
+message; call `tick` to advance normal cooperative delivery.
+
+A worker abort or XHR timeout withdraws its pending operation; if already
+leased, one cancellation record is generated. The broker checks native worker
+liveness when inspecting, draining or completing routes, so worker `close()`
+or main `terminate()` removes outstanding unclaimed requests and marks
+leased operations for reconciliation even after restoring a checkpoint.
+Completion of a canceled or dead worker route returns false and cannot
+revive that worker. Cancellation is not rollback of external side effects,
+and the same durable ledger requirement applies to worker requests. The
+global pending plus reserved-cancellation bound prevents mass worker
+termination from overflowing a drain batch.
 
 ## Current scope
 
@@ -110,12 +166,22 @@ Not claimed: browser-exact streaming/ReadableStream, WebSocket, EventSource,
 Service Worker, response Blob/File/FormData, full CORS preflight, HTTP
 cache/redirect network implementation, full navigation/location semantics,
 and browser credential-store integration. These require separate browser
-shell capabilities, not dummy success implementations. The JS reference
-engine can exercise the same snapshotable guest code, but typed network
-authorization and the production integration surface live in the Rust host.
+shell capabilities, not dummy success implementations. Both native Node and
+Rust hosts apply the same trusted authorization and lease contract; the
+worker surface currently supports the same buffered body/response subset
+except DOM-specific FormData and streaming APIs.
 
 Tests in `crates/stasis-x5-engine/tests/network.rs` cover controlled promise
 completion after cold snapshot, duplicate completion, leased POST non-replay,
 queued and cancelled restore, XHR observable states, binary bodies, policy
 denials, CORS, and an actual loopback HTTP fixture with the guest destroyed
 during I/O.
+
+Worker-specific regressions: `node --test test/worker-network.test.mjs`
+covers actual loopback HTTP transport in a fresh OS process after all page
+and worker leases are snapshot-persisted, worker data and outbox continuation,
+module-worker startup, Blob origin capture, response cookie filtering,
+authorization denials, abort, close/terminate and XHR timeout. Optimized
+`cargo test --release --locked -p stasis-x5-engine --test worker_network`
+covers Rust and Node → Rust → fresh Node pending network routes and
+worker module continuation. Neither guest automatically repeats HTTP.

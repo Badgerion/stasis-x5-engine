@@ -65,6 +65,7 @@ export interface NetworkRequest {
   sequence: number; operationId: string; url: string; method: string;
   headers: [string,string][]; body: Uint8Array | null;
   credentials: string; mode: string; redirect: string; origin: string; crossOrigin: boolean;
+  worker?: {id:number;url:string};
 }
 export interface NetworkResponse {
   status: number; statusText: string; headers: [string,string][];
@@ -76,6 +77,8 @@ export declare class NetworkPolicy {
   readonly documentUrl: string;
   readonly scope: string;
   allowMutations(allowed?: boolean): this;
+  readonly workerNetworkEnabled: boolean;
+  allowWorkerNetwork(allowed?: boolean): this;
   allowCorsOrigin(origin: string): this;
   operationId(sequence: number): string;
   authorizeRedirect(currentUrl: string, location: string): string;

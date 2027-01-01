@@ -149,7 +149,7 @@
 
   // This function runs in a newly created native JSContext. Its own function
   // declarations/prototypes/closures are distinct from the page's realm.
-  function workerRealmBootstrap(makeCodec,URLCtor,URLSearchParamsCtor) {
+  function workerRealmBootstrap(makeCodec,URLCtor,URLSearchParamsCtor,installNetwork) {
     const now=globalThis.__stasisNow, read=globalThis.__stasisWorkerRead, resolve=globalThis.__stasisWorkerResolve;
     const classicEval=globalThis.__stasisEvalClassic, post=globalThis.__stasisWorkerPost;
     const ready=globalThis.__stasisWorkerReady, closeNative=globalThis.__stasisWorkerClose;
@@ -226,11 +226,11 @@
       getRandomValues(array){if(!ArrayBuffer.isView(array)||!integerNames.has(arrayTag.call(array)))throw new DOMException('Expected integer TypedArray','TypeMismatchError');if(array.byteLength>65536)throw new DOMException('Entropy size exceeds limit','QuotaExceededError');const view=new Uint8Array(array.buffer,array.byteOffset,array.byteLength);if(view.length){const bytes=entropy(view.length);if(!Array.isArray(bytes)||bytes.length!==view.length||bytes.some(x=>!Number.isInteger(x)||x<0||x>255))throw new DOMException('Invalid entropy response','OperationError');view.set(bytes);}return array;},
       randomUUID(){const b=this.getRandomValues(new Uint8Array(16));b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;const h=Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);}
     };
-    // No implicit I/O. A per-worker network/durable lease policy is future
-    // work; nested workers, sockets, storage and ports must not appear usable.
+    // Worker fetch/XHR use the owning page's policy-bound lease broker.
+    // No other implicit I/O: socket/nested worker/port APIs refuse explicitly.
     function unsupported(){throw new DOMException('This worker I/O API is not implemented','NotSupportedError');}
-    globalThis.fetch=()=>Promise.reject(new DOMException('Worker network I/O is not implemented','NotSupportedError'));
-    for(const key of ['XMLHttpRequest','WebSocket','EventSource','Worker','SharedWorker','MessageChannel','BroadcastChannel'])globalThis[key]=class {constructor(){unsupported();}};
+    installNetwork(true);
+    for(const key of ['WebSocket','EventSource','Worker','SharedWorker','MessageChannel','BroadcastChannel'])globalThis[key]=class {constructor(){unsupported();}};
     globalThis.importScripts=(...urls)=>{
       if(isModule)throw new TypeError('importScripts is not available in module workers');
       for(let spec of urls){spec=String(spec);if(!/^[A-Za-z][A-Za-z0-9+.-]*:|^(\/|\.\.?\/|\?|#)/.test(spec))spec='./'+spec;
@@ -269,7 +269,7 @@
   const workerList=new Map(), brands=new WeakMap();
   const URLCtor=globalThis.URL;
   const normalizeModule=__stasisModuleURL, addressModule=__stasisModuleAddress;
-  const bootstrapCode='(()=>{'+StasisURLSearchParams.toString()+';'+StasisURL.toString()+';('+workerRealmBootstrap.toString()+')('+makeCloneCodec.toString()+',StasisURL,StasisURLSearchParams);})()';
+  const bootstrapCode='(()=>{'+StasisURLSearchParams.toString()+';'+StasisURL.toString()+';('+workerRealmBootstrap.toString()+')('+makeCloneCodec.toString()+',StasisURL,StasisURLSearchParams,'+__stasisInstallNetworkRealm.toString()+');})()';
   const blobRead=()=>globalThis.__stasisReadBlobWorker;
   function docAddress(){return String(document.baseURI||globalThis.location.href);}
   function getOrigin(url){

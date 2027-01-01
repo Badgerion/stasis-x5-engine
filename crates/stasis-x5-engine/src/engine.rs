@@ -256,6 +256,7 @@ fn bootstrap_code() -> String {
         .chain(include_str!("../../../assets/canvas.js").lines())
         .chain(include_str!("../../../assets/input.js").lines())
         .chain(include_str!("../../../assets/workers.js").lines())
+        .chain(include_str!("../../../assets/indexeddb.js").lines())
         .filter(|line| !line.trim_start().starts_with("//"))
         .map(|line| line.trim_start())
         .collect::<Vec<_>>()

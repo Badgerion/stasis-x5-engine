@@ -39,7 +39,7 @@ function guestWasmBytes(options = {}) {
 }
 function bootstrapCode() {
   if (!cachedBootstrap) {
-    cachedBootstrap = ['guest.js', 'network.js', 'crypto.js', 'timing.js', 'blob.js', 'regexp-legacy.js', 'canvas.js', 'input.js', 'workers.js'].flatMap(name =>
+    cachedBootstrap = ['guest.js', 'network.js', 'crypto.js', 'timing.js', 'blob.js', 'regexp-legacy.js', 'canvas.js', 'input.js', 'workers.js', 'indexeddb.js'].flatMap(name =>
       readFileSync(join(here, '..', 'assets', name), 'utf8').replace(/\r?\n$/, '').split(/\r?\n/))
       .filter(l => !l.trimStart().startsWith('//')).map(l => l.trimStart()).join('\n');
   }
