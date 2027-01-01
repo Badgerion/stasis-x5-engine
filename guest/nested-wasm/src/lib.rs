@@ -1,16 +1,19 @@
 //! Numeric Wasm embedding bridge compiled into Stasis's own linear memory.
 //! Only a synchronous outer guest checkpoint can snapshot this interpreter.
-use std::{collections::BTreeSet, ffi::CString, slice};
+use std::{collections::{BTreeSet,BTreeMap}, ffi::CString, slice};
 use serde_json::json;
-use wasmi::{AsContextMut, Caller, Config, EnforcedLimits, Engine, Error, ExternType, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Val, ValType};
+use wasmi::{AsContextMut, Caller, Config, EnforcedLimits, Engine, Error, ExternType, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Val, ValType, Func, Ref, RefType, Nullable};
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
-const MAX_MEMORY: usize = 16 * 1024 * 1024;
+const MIN_MEMORY: usize = 16 * 1024 * 1024;
+const MAX_MEMORY: usize = 64 * 1024 * 1024;
 const MAX_FUEL: u64 = 500_000_000;
 const MAX_ARGS: usize = 64;
 const MAX_RESULTS: usize = 16;
 const MAX_EXPORTS: usize = 1024;
 const MAX_IMPORTS: usize = 128;
+const MAX_FUNC_REFS: usize = 16384;
+const FUNC_REF_BIT: usize = 0x8000_0000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -46,7 +49,7 @@ fn from_abi(v:&Value,ty:ValType)->Result<Val,Error>{
 fn kind(t:&ExternType)->&'static str{match t {ExternType::Func(_)=>"function",ExternType::Memory(_)=>"memory",ExternType::Global(_)=>"global",ExternType::Table(_)=>"table"}}
 pub struct Compiled { engine:Engine, module:Module, names:Vec<String>, meta:CString, memory_name:Option<String> }
 struct State { owner:usize, limits:StoreLimits, memory_name:Option<String> }
-pub struct Live { store:Store<State>, instance:Instance, names:Vec<String>, memory:Option<Memory> }
+pub struct Live { store:Store<State>, instance:Instance, names:Vec<String>, memory:Option<Memory>, refs:Vec<Func>, ref_ids:BTreeMap<String,usize> }
 
 #[no_mangle] pub unsafe extern "C" fn sn_compile(bytes:*const u8,len:usize)->*mut Compiled {
     let result=(|| -> Result<Compiled,Error>{
@@ -75,10 +78,11 @@ pub struct Live { store:Store<State>, instance:Instance, names:Vec<String>, memo
 #[no_mangle] pub unsafe extern "C" fn sn_meta(m:*const Compiled)->*const std::ffi::c_char { (*m).meta.as_ptr() }
 #[no_mangle] pub unsafe extern "C" fn sn_module_free(m:*mut Compiled){if !m.is_null(){drop(Box::from_raw(m));}}
 
-#[no_mangle] pub unsafe extern "C" fn sn_instantiate(m:*const Compiled,owner:usize,budget:*mut u64)->*mut Live{
+#[no_mangle] pub unsafe extern "C" fn sn_instantiate(m:*const Compiled,owner:usize,budget:*mut u64,memory_limit:usize)->*mut Live{
     let m=&*m;
     let result=(||->Result<Live,Error>{
-        let mut store=Store::new(&m.engine,State{owner,limits:StoreLimitsBuilder::new().memory_size(MAX_MEMORY).table_elements(16384).instances(1).memories(1).tables(2).build(),memory_name:m.memory_name.clone()});
+        if !(MIN_MEMORY..=MAX_MEMORY).contains(&memory_limit)||memory_limit%65536!=0{return Err(Error::new("invalid nested Wasm memory policy"))}
+        let mut store=Store::new(&m.engine,State{owner,limits:StoreLimitsBuilder::new().memory_size(memory_limit).table_elements(16384).instances(1).memories(1).tables(2).build(),memory_name:m.memory_name.clone()});
         store.limiter(|s|&mut s.limits);let fuel=(*budget).min(MAX_FUEL);*budget-=fuel;store.set_fuel(fuel)?;
         let mut linker=Linker::<State>::new(&m.engine);let mut seen=BTreeSet::new();
         for (index,i) in m.module.imports().enumerate(){
@@ -102,11 +106,74 @@ pub struct Live { store:Store<State>, instance:Instance, names:Vec<String>, memo
         }
         let instantiated=linker.instantiate_and_start(&mut store,&m.module);*budget+=store.get_fuel().unwrap_or(0);let instance=instantiated?;
         let memory=m.memory_name.as_ref().and_then(|name|instance.get_memory(&store,name));
-        Ok(Live{store,instance,names:m.names.clone(),memory})
+        Ok(Live{store,instance,names:m.names.clone(),memory,refs:Vec::new(),ref_ids:BTreeMap::new()})
     })();
     match result{Ok(v)=>Box::into_raw(Box::new(v)),Err(e)=>{error(e);std::ptr::null_mut()}}
 }
 #[no_mangle] pub unsafe extern "C" fn sn_instance_free(v:*mut Live){if !v.is_null(){drop(Box::from_raw(v));}}
+
+// Func tokens identify checked, typed Wasmi handles, never pointers supplied
+// by JavaScript. They outlive mutations to their originating table slots.
+unsafe fn func_index(v:*mut Live,f:Func)->Result<i32,Error>{
+    // Wasmi 2.0.6 exposes no public Func equality/identity API. Its Debug
+    // representation includes the store and unique arena key. This key
+    // only deduplicates safe, typed Func handles; it is never interpreted
+    // as a pointer or passed to JS. The exact Wasmi version is pinned and
+    // the same-function/cross-function test protects this assumption.
+    let key=format!("{f:?}");
+    let refs=&mut (*v).refs;
+    let ids=&mut (*v).ref_ids;
+    let idx=match ids.get(&key).copied(){
+        Some(i)=>i,None=>{
+            if refs.len()>=MAX_FUNC_REFS{return Err(Error::new("nested Wasm function reference quota"))}
+            let i=refs.len();refs.push(f);ids.insert(key,i);i
+        }
+    };
+    Ok(idx as i32)
+}
+unsafe fn function(v:*mut Live,index:usize,caller:*mut std::ffi::c_void)->Result<Func,Error>{
+    if index&FUNC_REF_BIT!=0{return (&(*v).refs).get(index&!FUNC_REF_BIT).copied().ok_or_else(||Error::new("invalid Wasm function reference"))}
+    let name=(&(*v).names).get(index).ok_or_else(||Error::new("invalid Wasm export index"))?;
+    if caller.is_null(){(*v).instance.get_func(&(*v).store,name)}
+    else{(&*caller.cast::<Caller<'_,State>>()).get_export(name).and_then(|e|e.into_func())}.ok_or_else(||Error::new("not a Wasm function"))
+}
+#[no_mangle] pub unsafe extern "C" fn sn_func_ref(v:*mut Live,index:usize,caller:*mut std::ffi::c_void)->i32{
+    match function(v,index,caller).and_then(|f|func_index(v,f)){Ok(i)=>i,Err(e)=>error(e)}
+}
+unsafe fn table(v:*mut Live,index:usize,caller:*mut std::ffi::c_void)->Result<wasmi::Table,Error>{
+    let name=(&(*v).names).get(index).ok_or_else(||Error::new("invalid Wasm export index"))?;
+    let t=if caller.is_null(){(*v).instance.get_table(&(*v).store,name)}
+    else{(&*caller.cast::<Caller<'_,State>>()).get_export(name).and_then(|e|e.into_table())}.ok_or_else(||Error::new("not a Wasm table"))?;
+    let ty=if caller.is_null(){t.ty(&(*v).store)}else{t.ty(&*caller.cast::<Caller<'_,State>>())};
+    if ty.element()!=RefType::Func||ty.is_64(){return Err(Error::new("only 32-bit funcref tables are supported"))}
+    Ok(t)
+}
+#[no_mangle] pub unsafe extern "C" fn sn_table_len(v:*mut Live,index:usize,caller:*mut std::ffi::c_void)->i32{
+    match table(v,index,caller){Ok(t)=>if caller.is_null(){t.size(&(*v).store) as i32}else{t.size(&*caller.cast::<Caller<'_,State>>()) as i32},Err(e)=>error(e)}
+}
+#[no_mangle] pub unsafe extern "C" fn sn_table_get(v:*mut Live,index:usize,caller:*mut std::ffi::c_void,slot:u32)->i32{
+    let result=(||->Result<i32,Error>{
+        let t=table(v,index,caller)?;
+        let value=if caller.is_null(){t.get(&(*v).store,slot as u64)}else{t.get(&*caller.cast::<Caller<'_,State>>(),slot as u64)};
+        match value{
+            Some(Ref::Func(Nullable::Null))=>Ok(0),
+            Some(Ref::Func(Nullable::Val(f)))=>Ok(func_index(v,f)?+1),
+            _=>Err(Error::new("Wasm table index out of range"))
+        }
+    })();match result{Ok(i)=>i,Err(e)=>error(e)}
+}
+#[no_mangle] pub unsafe extern "C" fn sn_table_write(v:*mut Live,index:usize,caller:*mut std::ffi::c_void,slot:u32,token:i32,grow:i32)->i32{
+    let result=(||->Result<i32,Error>{
+        let t=table(v,index,caller)?;
+        let value=if token<0{Ref::Func(Nullable::Null)}else{Ref::Func(Nullable::Val(*(&(*v).refs).get(token as usize).ok_or_else(||Error::new("invalid Wasm function reference"))?))};
+        fn change(mut ctx:impl AsContextMut<Data=State>,t:wasmi::Table,slot:u32,value:Ref,grow:i32)->Result<i32,Error>{
+            if grow!=0{Ok(t.grow(ctx.as_context_mut(),slot as u64,value)? as i32)}
+            else{t.set(ctx.as_context_mut(),slot as u64,value)?;Ok(0)}
+        }
+        if caller.is_null(){change(&mut (*v).store,t,slot,value,grow)}
+        else{change(&mut *caller.cast::<Caller<'_,State>>(),t,slot,value,grow)}
+    })();match result{Ok(i)=>i,Err(e)=>error(e)}
+}
 
 fn signature(ty:wasmi::FuncType,out:&mut Signature)->Result<(),Error>{
     let p=ty.params();let r=ty.results();if p.len()>MAX_ARGS||r.len()>MAX_RESULTS{return Err(Error::new("nested Wasm export signature limit"))}
@@ -117,9 +184,8 @@ fn signature(ty:wasmi::FuncType,out:&mut Signature)->Result<(),Error>{
 }
 #[no_mangle] pub unsafe extern "C" fn sn_signature(v:*mut Live,index:usize,caller:*mut std::ffi::c_void,out:*mut Signature)->i32{
     if v.is_null(){return error("Wasm export unavailable during start")}
-    let names=&(*v).names;let Some(name)=names.get(index)else{return error("invalid Wasm export index")};
-    let ty=if caller.is_null(){let v=&*v;let Some(f)=v.instance.get_func(&v.store,name)else{return error("not a Wasm function")};f.ty(&v.store)}
-    else{let c=&*caller.cast::<Caller<'_,State>>();let Some(f)=c.get_export(name).and_then(|e|e.into_func())else{return error("not a Wasm function")};f.ty(c)};
+    let f=match function(v,index,caller){Ok(f)=>f,Err(e)=>return error(e)};
+    let ty=if caller.is_null(){f.ty(&(*v).store)}else{f.ty(&*caller.cast::<Caller<'_,State>>())};
     match signature(ty,&mut *out){Ok(())=>0,Err(e)=>error(e)}
 }
 
@@ -137,15 +203,13 @@ fn run(mut ctx:impl AsContextMut<Data=State>,f:wasmi::Func,args:&[Value],out:&mu
         // Do not borrow the Store while a host import owns its Caller.
         let args=slice::from_raw_parts(args,argc);let out=slice::from_raw_parts_mut(out,result_count);
         if caller.is_null(){
-            let name=(&(*v).names).get(index).ok_or_else(||Error::new("invalid export index"))?;
-            let instance=(*v).instance;let store=&mut *std::ptr::addr_of_mut!((*v).store);
-            let f=instance.get_func(&*store,name).ok_or_else(||Error::new("not an exported function"))?;
+            let f=function(v,index,caller)?;
+            let store=&mut *std::ptr::addr_of_mut!((*v).store);
             let fuel=(*budget).min(MAX_FUEL);*budget-=fuel;store.set_fuel(fuel)?;
             let result=run(&mut *store,f,args,out);*budget+=store.get_fuel().unwrap_or(0);result
         }else{
-            let names=&(*v).names;let name=names.get(index).ok_or_else(||Error::new("invalid export index"))?;
+            let f=function(v,index,caller)?;
             let caller=&mut *caller.cast::<Caller<'_,State>>();
-            let f=caller.get_export(name).and_then(|e|e.into_func()).ok_or_else(||Error::new("not an exported function"))?;
             run(caller,f,args,out)
         }
     })();match result{Ok(())=>0,Err(e)=>error(e)}

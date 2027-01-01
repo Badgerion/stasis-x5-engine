@@ -3,8 +3,9 @@
 function __stasisInstallNestedWasmRealm() {
   const compileNative=globalThis.__stasisWasmCompile,metadataNative=globalThis.__stasisWasmMetadata,instantiateNative=globalThis.__stasisWasmInstantiate;
   const call=globalThis.__stasisWasmCall,buffer=globalThis.__stasisWasmBuffer,grow=globalThis.__stasisWasmGrow,globalValue=globalThis.__stasisWasmGlobal;
+  const funcRef=globalThis.__stasisWasmFuncRef,tableNative=globalThis.__stasisWasmTable;
   if(typeof compileNative!=='function')return;
-  const modules=new WeakMap(),instances=new WeakMap(),memoryHandles=new WeakMap(),globalHandles=new WeakMap(),token={};
+  const modules=new WeakMap(),instances=new WeakMap(),memoryHandles=new WeakMap(),globalHandles=new WeakMap(),tableHandles=new WeakMap(),functionHandles=new WeakMap(),functionCaches=new WeakMap(),token={};
   class CompileError extends Error {constructor(m){super(m);this.name='CompileError';}}
   class LinkError extends Error {constructor(m){super(m);this.name='LinkError';}}
   class RuntimeError extends Error {constructor(m){super(m);this.name='RuntimeError';}}
@@ -32,6 +33,28 @@ function __stasisInstallNestedWasmRealm() {
     set value(v){const s=globalHandles.get(this);if(!s)throw new TypeError('Illegal invocation');try{globalValue(s.handle,s.index,v);}catch(e){throw translateError(e);}}
     valueOf(){return this.value;}
   }
+  function wrapFunc(handle,ref){
+    let cache=functionCaches.get(handle);if(!cache)functionCaches.set(handle,cache=new Map());
+    if(!cache.has(ref)){
+      const fn=function(...args){try{return call(handle,0x80000000+ref,args);}catch(err){throw translateError(err);}};
+      functionHandles.set(fn,{handle,ref});cache.set(ref,fn);
+    }
+    return cache.get(ref);
+  }
+  function tableIndex(value){const n=Number(value);if(!Number.isInteger(n)||n<0||n>0xffffffff)throw new TypeError('Invalid Wasm table index');return n;}
+  function tableValue(handle,value){
+    if(value===null||value===undefined)return -1;
+    const state=functionHandles.get(value);
+    if(!state||state.handle!==handle)throw new TypeError('Only same-instance WebAssembly function references are supported');
+    return state.ref;
+  }
+  class Table {
+    constructor(secret,handle,index){if(secret!==token)throw new TypeError('Only exported instance tables are supported');tableHandles.set(this,{handle,index});tableNative(handle,index);}
+    get length(){const s=tableHandles.get(this);if(!s)throw new TypeError('Illegal invocation');return tableNative(s.handle,s.index);}
+    get(index){const s=tableHandles.get(this);if(!s)throw new TypeError('Illegal invocation');let ref=tableNative(s.handle,s.index,tableIndex(index));return ref===null?null:wrapFunc(s.handle,ref);}
+    set(index,value=null){const s=tableHandles.get(this);if(!s)throw new TypeError('Illegal invocation');tableNative(s.handle,s.index,tableIndex(index),tableValue(s.handle,value));}
+    grow(delta,value=null){const s=tableHandles.get(this);if(!s)throw new TypeError('Illegal invocation');return tableNative(s.handle,s.index,tableIndex(delta),tableValue(s.handle,value),1);}
+  }
   class Instance {
     constructor(module,imports={}){
       const s=moduleState(module),fns=[];
@@ -45,10 +68,11 @@ function __stasisInstallNestedWasmRealm() {
       const exports=Object.create(null);
       for(let i=0;i<s.meta.exports.length;i++){
         const e=s.meta.exports[i];let v;
-        if(e.kind==='function')v=function(...args){try{return call(handle,i,args);}catch(err){throw translateError(err);}};
+        if(e.kind==='function')v=wrapFunc(handle,funcRef(handle,i));
         else if(e.kind==='memory')v=new Memory(token,handle);
         else if(e.kind==='global')v=new Global(token,handle,i);
-        else throw new LinkError('Exported tables or non-numeric references are not supported yet');
+        else if(e.kind==='table')v=new Table(token,handle,i);
+        else throw new LinkError('Non-numeric references are not supported');
         Object.defineProperty(exports,e.name,{value:v,enumerable:true});
       }
       instances.set(this,Object.freeze(exports));
@@ -67,7 +91,7 @@ function __stasisInstallNestedWasmRealm() {
   async function compileStreaming(response){return compile(await responseBytes(response));}
   async function instantiateStreaming(response,imports){return instantiate(await responseBytes(response),imports);}
   function validate(source){try{new Module(source);return true;}catch(_){return false;}}
-  const api={Module,Instance,Memory,Global,CompileError,LinkError,RuntimeError,compile,instantiate,compileStreaming,instantiateStreaming,validate};
+  const api={Module,Instance,Memory,Global,Table,CompileError,LinkError,RuntimeError,compile,instantiate,compileStreaming,instantiateStreaming,validate};
   Object.defineProperty(globalThis,'WebAssembly',{value:api,writable:true,configurable:true});
 }
 __stasisInstallNestedWasmRealm();

@@ -8,6 +8,7 @@ function nativeReference(tree,viewport,extras){const q=spawnSync(nativeHelper,[]
 const [name,phase='freeze']=process.argv.slice(2),dir=path.resolve('realworld-results',name),m=JSON.parse(fs.readFileSync(path.join(dir,'input.json'),'utf8')),url=new URL(m.url),docurl=url.href.split('#')[0];
 const out={name,phase,url:m.url,pid:process.pid,scriptAssets:m.entries.filter(e=>e.src).length,omittedThirdParty:m.omittedCrossOrigin,modules:[],network:[],steps:[]};
 const policy=new NetworkPolicy(docurl,'realworld-'+name);
+const nestedWasmMemoryBytes=name==='sqljs'?32*1024*1024:undefined;
 if(['svelte','desmos','sqljs','sqlite'].includes(name))policy.allowWorkerNetwork?.();
 const compileSvelte=name==='svelte'&&process.env.STASIS_SVELTE_COMPILE==='1';
 const compilerOrigins=['https://data.jsdelivr.com','https://registry.npmjs.org','https://pkg.svelte.dev'];
@@ -92,7 +93,7 @@ function appState(){
 const geom=()=>e.eval("(()=>{let r=__probeOriginal.getBoundingClientRect();return [r.x,r.y,r.width,r.height]})()");
 try{
  if(phase==='freeze'){
-  let t=performance.now();e=await createEngine({host,layoutProvider});out.createMs=Math.round(performance.now()-t);
+  let t=performance.now();e=await createEngine({host,layoutProvider,nestedWasmMemoryBytes});out.createMs=Math.round(performance.now()-t);
   step('native HTML + CSS',()=>e.loadNativeDocument(fs.readFileSync(m.html,'utf8'),{viewport:{width:1280,height:800},stylesheets:m.styles}));
   e.configureNetwork(policy);
   if(url.hash)e.eval('location.hash='+JSON.stringify(url.hash));
@@ -107,7 +108,7 @@ try{
   out.geom=step('geometry',geom);
   t=performance.now();let snap=e.snapshotFull();out.freezeMs=Math.round(performance.now()-t);out.snapshotBytes=snap.length;out.heapBytes=e.memoryImage().length;fs.writeFileSync(path.join(dir,'snapshot.bin'),snap);out.sha256=createHash('sha256').update(snap).digest('hex');
  }else{
-  let bytes=fs.readFileSync(path.join(dir,'snapshot.bin')),t=performance.now();e=await restoreEngine(bytes,{host,layoutProvider});out.restoreMs=Math.round(performance.now()-t);out.snapshotBytes=bytes.length;
+  let bytes=fs.readFileSync(path.join(dir,'snapshot.bin')),t=performance.now();e=await restoreEngine(bytes,{host,layoutProvider,nestedWasmMemoryBytes});out.restoreMs=Math.round(performance.now()-t);out.snapshotBytes=bytes.length;
   out.before=step('inspect restored (no scripts/ticks)',inspect);out.preActionState=step('restored app state',appState);out.identity=step('same object ref',()=>e.eval("__probeOriginal===(document.querySelector('button')||document.querySelector('input')||document.body)"));if(name==='desmos')out.calculatorIdentity=step('same calculator instance',()=>e.eval('!!globalThis.Calc&&globalThis.Calc===__probeCalculator'));if(name==='codemirror'||name==='sqljs')out.editorIdentity=step('same editor instance',()=>e.eval('!!globalThis.__probeEditor&&globalThis.__probeEditor===editor'));out.geom=step('geometry',geom);out.action=step('new action after restore',()=>action(true));pump(3);out.after=step('post second action',inspect);out.appState=step('app state',appState)
  }
 }catch(err){out.fatal=String(err).slice(0,1200)}finally{if(e){try{out.rejections=e.eval("(()=>{let r=__stasisTakeUnhandledRejections();return {dropped:r.dropped,rejections:r.rejections.map(x=>({reason:String(x.reason).slice(0,500),stack:String(x.reason?.stack||'').slice(0,1200)}))}})()")}catch(_){}e.dispose();}fs.writeFileSync(path.join(dir,phase+'.json'),JSON.stringify(out,null,2));console.log(JSON.stringify({name,phase,pid:out.pid,fatal:out.fatal,action:out.action,freezeMs:out.freezeMs,restoreMs:out.restoreMs,snapshotBytes:out.snapshotBytes,heapBytes:out.heapBytes,before:out.before?.scripts?.map(s=>({src:s.src,status:s.status,error:s.error})),network:out.network,stepErrors:out.steps.filter(s=>s.error)}))}

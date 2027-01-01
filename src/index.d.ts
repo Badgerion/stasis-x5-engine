@@ -28,6 +28,9 @@ export interface EngineOptions {
   clock?: () => number;
   base?: Buffer | null;
   pool?: StasisPool | false;
+  /** Trusted, page-aligned per-instance nested Wasm ceiling (16–64 MiB).
+   * Default 16 MiB. Restore must match the image policy; total reservation remains 64 MiB. */
+  nestedWasmMemoryBytes?: number;
   wasmBytes?: Buffer | Uint8Array;
   wasmPath?: string;
   layoutProvider?: NativeLayoutProvider;

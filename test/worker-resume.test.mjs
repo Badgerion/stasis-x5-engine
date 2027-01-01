@@ -185,3 +185,26 @@ test('worker state is isolated when a pooled runtime is restored for another ten
     assert.deepEqual(diagnostics(restored),[10,30]);restored.dispose();
   }finally{one.dispose();pool.dispose();}
 });
+
+test('dedicated WorkerGlobalScope has realm-local identity and EventTarget semantics across restore',async()=>{
+ let e=await tab({pool:false});
+ try{
+  register(e,{'scope.js':`let count=0;const isIllegal=ctor=>{try{new ctor();return false}catch(e){return e instanceof TypeError}};
+   EventTarget.prototype.addEventListener.call(self,'probe',e=>{if(e.target===self&&e.currentTarget===self)count++});
+   onmessage=()=>{EventTarget.prototype.dispatchEvent.call(self,new Event('probe'));postMessage({
+    worker:self instanceof WorkerGlobalScope, dedicated:self instanceof DedicatedWorkerGlobalScope,
+    eventTarget:self instanceof EventTarget,tag:Object.prototype.toString.call(self),
+    constructors:[isIllegal(WorkerGlobalScope),isIllegal(DedicatedWorkerGlobalScope)],
+    privileges:[typeof window,typeof document,typeof parent,typeof __stasisNativeLayout],count
+   })};`});
+  assert.equal(e.eval('typeof WorkerGlobalScope'),'undefined');
+  e.eval("globalThis.scopeMessages=[];globalThis.scopeWorker=new Worker('scope.js');scopeWorker.onmessage=e=>scopeMessages.push(e.data);scopeWorker.postMessage(null)");
+  for(let i=0;i<8;i++)e.tick();
+  const expected={worker:true,dedicated:true,eventTarget:true,tag:'[object DedicatedWorkerGlobalScope]',constructors:[true,true],privileges:['undefined','undefined','undefined','undefined'],count:1};
+  assert.deepEqual(e.eval('scopeMessages'),[expected]);
+  let snap=e.snapshotFull();e.dispose();e=await restoreEngine(snap,{pool:false});
+  e.eval('scopeWorker.postMessage(null)');for(let i=0;i<8;i++)e.tick();
+  assert.deepEqual(e.eval('scopeMessages'),[expected,{...expected,count:2}]);
+  assert.equal(e.eval('typeof WorkerGlobalScope'),'undefined');
+ }finally{e.dispose()}
+});

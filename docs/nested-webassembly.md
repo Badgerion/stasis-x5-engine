@@ -11,7 +11,8 @@ and Rust hosts use the same compiled guest image.
 The main and dedicated Worker realms expose WebAssembly.Module,
 Instance, validate, compile, instantiate, compileStreaming and
 instantiateStreaming, numeric function imports and exports, exported
-Memory.buffer/grow, and numeric exported Globals. Multiple numeric
+Memory.buffer/grow, numeric exported Globals, and bounded exported 32-bit
+funcref Tables (length, get, set, grow using null or same-instance functions). Multiple numeric
 returns, i64 BigInt values, genuine internal functions/tables, memory
 growth, and traps are interpreted. The buffered streaming APIs require
 an actual successful application/wasm Response. Inline frames do not
@@ -24,13 +25,14 @@ memory. Successful explicit Memory.grow detaches the previous JS buffer.
 The retained instance and references are marked by QuickJS GC; imported
 functions and old snapshots have no implicit host I/O authority. This is
 a bounded numeric/core Wasm subset, not full JS WebAssembly API parity:
-standalone/imported Memory, Table, globals or externref imports, exported
-tables, cross-instance reentry, SIMD and threads, and streaming compilation
+standalone/imported Memory, Table, globals or externref imports, externref
+tables, cross-instance function/table references and reentry, SIMD and threads, and streaming compilation
 over partial input are not implemented.
 
 Validation is on, with Wasmi strict module limits; input is capped at 2 MiB,
-eight module handles and four live instances per outer guest, one memory
-per instance capped at 16 MiB, bounded table elements, 512 nested Wasm
+eight module handles and at most four live instances per outer guest, one
+memory per instance with a default ceiling of 16 MiB, bounded table elements
+and function references, 512 nested Wasm
 frames, and a 512 KiB interpreter value stack. The bounded fuel allowance
 is 500 million units per top-level nested invocation, shared across a
 one-billion-unit outer guest checkpoint. Reentrant calls use the caller's
@@ -85,3 +87,59 @@ next checkpoint continued; no application substitution was used. The
 harness returned `DEPLOYED_COMPILED_PREVIEW_PASS`. This proves real
 compiler-to-preview resumption on the captured deployment; it does not
 claim universal Wasm API, Chromium rendering, or website parity.
+
+## Explicit nested-memory policy and SQL.js
+
+The embedding host can opt in to a larger **page-aligned** nested-memory
+ceiling (16–64 MiB), without changing the 16 MiB default. The full
+configured allowance is reserved for every live instance, including
+modules with unexported memory. Their total reservation cannot exceed
+64 MiB, equal to the old default 4 × 16 MiB allowance: 32 MiB allows
+two concurrent instances, 64 MiB allows one. The interpreter and JS
+memory mirror both consume outer guest memory and can add snapshot cost.
+This is not an overall outer-heap or tenant-process resource limit.
+
+In Node, opt in on creation and supply the same authorization on restore:
+
+```js
+const policy = { nestedWasmMemoryBytes: 32 * 1024 * 1024 };
+const engine = await createEngine(policy);
+// ... run the page ...
+const snapshot = engine.snapshotFull();
+const resumed = await restoreEngine(snapshot, policy);
+```
+
+The corresponding Rust APIs are
+`create_engine_with_nested_wasm_memory`,
+`create_base_image_with_nested_wasm_memory`,
+`restore_engine_with_nested_wasm_memory` and
+`Pool::new_with_nested_wasm_memory`. The existing APIs remain default-only.
+The native selection function is not installed in page JS or worker realms.
+A different policy on restore (including restoring an explicitly enlarged
+image with default settings) fails with
+`nested-wasm-memory-policy-mismatch` before evaluating page code. Pool
+checkout revalidates the restored policy; rejected instances are discarded.
+
+The public SQL.js browser GUI's original worker binary has an initial
+SQLite memory of 338 pages (21.125 MiB). Under the explicit 32 MiB policy,
+the actual deployed GUI, CodeMirror editor, worker, Emscripten glue and
+downloaded 688,280-byte SQLite Wasm binary ran a genuine local
+`CREATE TABLE / INSERT / SELECT` and rendered a result of 20 in tab 1.
+After cold-process restoration of the exact saved editor and result tab,
+another UI Execute inserted 22 into the same database, and the newly
+rendered tab 2 showed SUM = 42. The old result remained 20, no worker/guest
+errors or unhandled rejections were reported, and no application output
+or SQLite functionality was substituted. The observed full snapshot was
+6,923,839 bytes and restored in 665 ms; the outer heap was approximately
+85 MB during the first run. These are captured-run observations, not
+general performance guarantees. Reproduce with:
+
+```sh
+sh bench/realworld/run-expanded.sh sqljs
+```
+
+This probe opts in to the 32 MiB nested-memory policy; all other expanded
+cases use the default unless explicitly configured. The default-policy
+structural diagnostic remains a valid resource-denial test. Arbitrary
+Emscripten extension loading, arbitrary cross-instance table/reference
+sharing, and standalone WASM tables remain outside this subset.

@@ -255,10 +255,17 @@ pub fn parse_html_transfer_options(
     resolver: Option<&mut StylesheetResolver>,
 ) -> TransferTree {
     let doc = parse_document(html);
-    transfer_document(&doc, options, resolver)
+    transfer_document(&doc, options, resolver, None)
 }
 
-fn transfer_document(doc: &Document, options: TransferOptions, resolver: Option<&mut StylesheetResolver>) -> TransferTree {
+/// CSSOM-only data belongs to the live transfer protocol, not the DOM arena.
+#[derive(Default)]
+struct LiveCss {
+    overrides: BTreeMap<NodeId, String>,
+    adopted: Vec<(Option<NodeId>, String)>,
+}
+
+fn transfer_document(doc: &Document, options: TransferOptions, resolver: Option<&mut StylesheetResolver>, live_css: Option<&LiveCss>) -> TransferTree {
     let mut loaded: Vec<String> = Vec::new();
     let mut stylesheet_sources = BTreeMap::new();
     let mut resolver = resolver;
@@ -272,9 +279,18 @@ fn transfer_document(doc: &Document, options: TransferOptions, resolver: Option<
             let resolver = &mut cached_resolver;
             let mut sheets: Vec<(Option<NodeId>, String)> = Vec::new();
             for id in doc.descendants(doc.root()) {
+                // Template contents are inert. Shadow fragments have a host
+                // parent edge; ordinary inert fragments have none.
+                let mut root = id;
+                while let Some(parent) = doc.parent(root) { root = parent; }
+                if root != doc.root() { continue; }
+                let modified = live_css.and_then(|css| css.overrides.get(&id));
                 match doc.tag_name(id) {
                     Some("style") => {
-                        let css = doc.text_content(id);
+                        if !media_applies(doc.attribute(id, "media"))
+                            || doc.attribute(id, "type").is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("text/css"))
+                        { continue; }
+                        let css = modified.cloned().unwrap_or_else(|| doc.text_content(id));
                         sheets.push((doc.shadow_host(id),
                             expand_imports(&css, resolver, 0, &mut Vec::new(), &mut loaded)));
                     }
@@ -287,15 +303,24 @@ fn transfer_document(doc: &Document, options: TransferOptions, resolver: Option<
                             continue;
                         }
                         if let Some(href) = doc.attribute(id, "href") {
+                            // Resolve the original source even for an edited
+                            // sheet to retain the per-document resource cache;
+                            // its CSSOM override is per owner, not per URL.
                             if let Some(css) = resolver(href) {
                                 loaded.push(href.to_string());
+                                let source = modified.unwrap_or(&css);
                                 sheets.push((doc.shadow_host(id),
-                                    expand_imports(&css, resolver, 0, &mut vec![href.to_string()], &mut loaded)));
+                                    expand_imports(source, resolver, 0, &mut vec![href.to_string()], &mut loaded)));
                             }
                         }
                     }
                     _ => {}
                 }
+            }
+            if let Some(css) = live_css {
+                // Adopted sheets are ordered after all ordinary sheets in
+                // each root. Separate roots retain their shadow scope.
+                sheets.extend(css.adopted.iter().cloned());
             }
             sheets
         };
@@ -343,8 +368,15 @@ fn guest_initials_match_native_css() {
 }
 
 /// Build the native arena directly from the live guest tree, never via HTML.
-fn live_document(value: &Value) -> Result<Document, String> {
-    fn children(doc: &mut Document, parent: NodeId, value: Option<&Value>, depth: usize, count: &mut usize) -> Result<(), String> {
+fn live_document(value: &Value) -> Result<(Document, LiveCss), String> {
+    fn sheet_list(css: &mut LiveCss, host: Option<NodeId>, input: Option<&Value>) -> Result<(), String> {
+        let Some(input) = input else { return Ok(()); };
+        for source in input.as_array().ok_or("invalid adopted stylesheet list")? {
+            css.adopted.push((host, source.as_str().ok_or("invalid adopted stylesheet source")?.to_owned()));
+        }
+        Ok(())
+    }
+    fn children(doc: &mut Document, css: &mut LiveCss, parent: NodeId, value: Option<&Value>, depth: usize, count: &mut usize) -> Result<(), String> {
         if depth > 100 { return Err("live DOM nesting limit exceeded".into()); }
         let Some(value) = value else { return Ok(()); };
         for node in value.as_array().ok_or("invalid live children")? {
@@ -372,8 +404,12 @@ fn live_document(value: &Value) -> Result<Document, String> {
                 },
                 _ => return Err("invalid live node kind".into()),
             };
+            if let Some(source) = node.get("cssomSource") {
+                if !matches!(doc.tag_name(id), Some("style" | "link")) { return Err("stylesheet override on non-sheet".into()); }
+                css.overrides.insert(id, source.as_str().ok_or("invalid stylesheet override")?.to_owned());
+            }
             doc.append_child(parent, id);
-            children(doc, id, node.get("children"), depth+1, count)?;
+            children(doc, css, id, node.get("children"), depth+1, count)?;
             for (key, shadow) in [("template",false), ("shadow",true)] {
                 if let Some(fragment) = node.get(key) {
                     if doc.element(id).is_none() { return Err("fragment on non-element".into()); }
@@ -382,7 +418,15 @@ fn live_document(value: &Value) -> Result<Document, String> {
                     let data = doc.element_mut(id).unwrap();
                     if shadow { data.shadow_contents = Some(fragment_id); data.shadow_mode = Some(text("shadowMode").into()); }
                     else { data.template_contents = Some(fragment_id); }
-                    children(doc, fragment_id, fragment.get("children"), depth+1, count)?;
+                    children(doc, css, fragment_id, fragment.get("children"), depth+1, count)?;
+                    if shadow {
+                        // A shadow host inside a template is still inert.
+                        let mut root = id;
+                        while let Some(parent) = doc.parent(root) { root = parent; }
+                        if root == doc.root() {
+                            sheet_list(css, Some(id), fragment.get("adoptedStyles"))?;
+                        }
+                    }
                 }
             }
         }
@@ -394,8 +438,10 @@ fn live_document(value: &Value) -> Result<Document, String> {
         _ => QuirksMode::Quirks,
     });
     let root=doc.root();
-    children(&mut doc, root, value.get("children"), 0, &mut 0)?;
-    Ok(doc)
+    let mut css=LiveCss::default();
+    children(&mut doc, &mut css, root, value.get("children"), 0, &mut 0)?;
+    sheet_list(&mut css, None, value.get("adoptedStyles"))?;
+    Ok((doc, css))
 }
 
 /// Guest bootstrap code that loads a transfer tree into the guest DOM.
@@ -687,7 +733,8 @@ pub fn relayout_transfer(args: &[Value], options: TransferOptions, resolver: Opt
     let tree = if let Some(html) = input.as_str() {
         parse_html_transfer_options(html, opts, Some(&mut resolve))
     } else {
-        transfer_document(&live_document(input)?, opts, Some(&mut resolve))
+        let (doc, css)=live_document(input)?;
+        transfer_document(&doc, opts, Some(&mut resolve), Some(&css))
     };
     Ok(tree)
 }
@@ -706,7 +753,7 @@ impl crate::engine::Engine {
         resolver: Option<&mut StylesheetResolver>,
     ) -> crate::format::Result<Value> {
         let payload = self.eval("globalThis.__stasisSerializeForRelayout()")?;
-        let doc = live_document(payload.get("tree").ok_or_else(|| crate::format::StasisSnapshotError::new("layout-error", "missing live tree"))?)
+        let (doc, css) = live_document(payload.get("tree").ok_or_else(|| crate::format::StasisSnapshotError::new("layout-error", "missing live tree"))?)
             .map_err(|e| crate::format::StasisSnapshotError::new("layout-error", e))?;
         let mut opts = options;
         if let Some(viewport) = payload.get("viewport") {
@@ -721,7 +768,7 @@ impl crate::engine::Engine {
         let cached = payload.get("stylesheets").and_then(Value::as_object);
         let mut resolve = |href: &str| resolver.as_mut().and_then(|r| r(href))
             .or_else(|| cached.and_then(|m| m.get(href)).and_then(Value::as_str).map(str::to_owned));
-        let tree = transfer_document(&doc, opts, Some(&mut resolve));
+        let tree = transfer_document(&doc, opts, Some(&mut resolve), Some(&css));
         self.eval(&apply_geometry_js(&tree))
     }
 }

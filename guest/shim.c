@@ -25,6 +25,11 @@ static int call_seq;
 #define STASIS_INTERRUPT_POLLS 20000
 #define STASIS_JOB_LIMIT 25000
 static unsigned interrupt_polls;
+static unsigned job_allowance;
+static unsigned classic_depth;
+static int jobs_active;
+enum JobDrain { JOBS_OK, JOBS_EXCEPTION, JOBS_INTERRUPTED, JOBS_LIMIT };
+static enum JobDrain drain_pending_jobs(JSContext **failed_context);
 static const char result_oom[] = "{\"e\":\"guest result allocation failed\"}";
 
 static int interrupt_handler(JSRuntime *runtime, void *opaque) {
@@ -174,7 +179,7 @@ static JSValue now_fn(JSContext *c, JSValueConst t, int argc, JSValueConst *argv
    Resolving/fetching module sources remains the guest/host policy's job. */
 static JSValue eval_classic(JSContext *c, JSValueConst this_val, int argc, JSValueConst *argv) {
   (void)this_val;
-  if (argc != 2 || !JS_IsString(argv[0]) || !JS_IsString(argv[1]))
+  if ((argc != 2 && argc != 3) || !JS_IsString(argv[0]) || !JS_IsString(argv[1]))
     return JS_ThrowTypeError(c, "classic script requires source text and filename");
   size_t len, name_len;
   const char *src = JS_ToCStringLen(c, &len, argv[0]);
@@ -185,8 +190,34 @@ static JSValue eval_classic(JSContext *c, JSValueConst this_val, int argc, JSVal
     JS_FreeCString(c, src); JS_FreeCString(c, filename);
     return JS_ThrowRangeError(c, "invalid classic script source or filename");
   }
+  classic_depth++;
   JSValue result = JS_Eval(c, src, len, filename, JS_EVAL_TYPE_GLOBAL);
   JS_FreeCString(c, src); JS_FreeCString(c, filename);
+  /* Keep the parser/external classic script's currentScript active until
+     cleanup finishes. Nested inline evaluation during author code or a
+     job does not start a second checkpoint. Share the outer entry's
+     interrupt, job and Wasm fuel counters; never reset them per script. */
+  if (argc == 3 && JS_ToBool(c, argv[2]) && c == ctx && classic_depth == 1 && !jobs_active && interrupt_polls != 0) {
+    JSValue prior = JS_UNDEFINED;
+    int threw = JS_IsException(result);
+    if (threw) prior = JS_GetException(c);
+    JSContext *failed = NULL;
+    enum JobDrain status = drain_pending_jobs(&failed);
+    if (status != JOBS_OK) {
+      JS_FreeValue(c, prior);
+      if (!threw) JS_FreeValue(c, result);
+      if (status == JOBS_EXCEPTION && failed == c) result = JS_EXCEPTION;
+      else {
+        // Do not return another realm's exception object into main JS.
+        if (status == JOBS_EXCEPTION && failed) JS_FreeValue(failed, JS_GetException(failed));
+        result = JS_ThrowInternalError(c, "%s",
+          status == JOBS_LIMIT ? "guest microtask checkpoint limit exceeded" :
+          status == JOBS_INTERRUPTED ? "guest microtask execution interrupted" :
+          "guest microtask failed");
+      }
+    } else if (threw) result = JS_Throw(c, prior);
+  }
+  classic_depth--;
   return result;
 }
 
@@ -404,30 +435,42 @@ static void set_exception_result(JSContext *c) {
 /* Preserve pending work in the snapshot when a microtask checkpoint is
    bounded. The embedding can resume or discard it explicitly. Do not
    report success after a native job throws. */
-static int run_jobs(void) {
+static enum JobDrain drain_pending_jobs(JSContext **failed_context) {
+  if (jobs_active) return JOBS_OK;
+  jobs_active = 1;
+  enum JobDrain status = JOBS_OK;
   JSContext *c2 = NULL;
-  for (unsigned i = 0; i < STASIS_JOB_LIMIT; i++) {
+  while (job_allowance > 0 && JS_IsJobPending(rt)) {
     worker_reap_closed();
+    if (!JS_IsJobPending(rt)) break;
+    job_allowance--;
     int r = JS_ExecutePendingJob(rt, &c2);
-    if (r == 0) return 0;
+    if (r == 0) break;
     if (r < 0) {
       WorkerState *worker = worker_for_context(c2);
       if (worker && interrupt_polls != 0) worker_report_exception(worker);
-      else { set_exception_result(c2 ? c2 : ctx); return -1; }
+      else { *failed_context = c2 ? c2 : ctx; status = JOBS_EXCEPTION; break; }
     }
-    if (interrupt_polls == 0) {
-      const char error[] = "{\"e\":\"guest microtask execution interrupted\"}";
-      set_result(error, sizeof(error)-1);
-      return -1;
-    }
+    if (interrupt_polls == 0) { status = JOBS_INTERRUPTED; break; }
   }
   worker_reap_closed();
-  if (JS_IsJobPending(rt)) {
+  if (status == JOBS_OK && JS_IsJobPending(rt)) status = JOBS_LIMIT;
+  jobs_active = 0;
+  return status;
+}
+static int run_jobs(void) {
+  JSContext *failed = NULL;
+  enum JobDrain status = drain_pending_jobs(&failed);
+  if (status == JOBS_OK) return 0;
+  if (status == JOBS_EXCEPTION) set_exception_result(failed ? failed : ctx);
+  else if (status == JOBS_INTERRUPTED) {
+    const char error[] = "{\"e\":\"guest microtask execution interrupted\"}";
+    set_result(error, sizeof(error)-1);
+  } else {
     const char error[] = "{\"e\":\"guest microtask checkpoint limit exceeded\"}";
     set_result(error, sizeof(error)-1);
-    return -1;
   }
-  return 0;
+  return -1;
 }
 
 static int eval_context(JSContext *c, const char *code, int len) {
@@ -436,6 +479,7 @@ static int eval_context(JSContext *c, const char *code, int len) {
      rely on an active stack pointer from a prior host. */
   JS_UpdateStackTop(rt);
   interrupt_polls = STASIS_INTERRUPT_POLLS;
+  job_allowance = STASIS_JOB_LIMIT;
   nested_reset_budget();
   JSValue v = JS_Eval(c, code, len, "<eval>", JS_EVAL_TYPE_GLOBAL);
   if (JS_IsException(v)) {
