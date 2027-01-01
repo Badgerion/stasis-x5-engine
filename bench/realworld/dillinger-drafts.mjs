@@ -1,5 +1,6 @@
-// Actual Dillinger App Router local document manager. This is specifically
-// a draft-metadata UI gate, not a Monaco editing or rendered-preview claim.
+// Actual Dillinger App Router local document manager. Default is the
+// draft-metadata UI gate; --editor additionally exercises deployed Monaco
+// keyboard edits, markdown renderer, DOMPurify and restored model identity.
 // Capture via prepare.py markdown first.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,13 +9,16 @@ import {spawnSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 import {createEngine,restoreEngine,moduleResolverHostEntry,NetworkPolicy} from '../../src/index.js';
 
-const phase=process.argv[2]||'freeze';
+const phase=process.argv[2]||'freeze',editorMode=process.argv.includes('--editor'),prefix=editorMode?'editor':'draft';
 if(!['freeze','restore'].includes(phase))throw new Error('Expected freeze or restore');
 const dir=path.resolve('realworld-results','markdown');
 const manifest=JSON.parse(fs.readFileSync(path.join(dir,'input.json'),'utf8'));
 const page=new URL(manifest.url),policy=new NetworkPolicy(page.href,'dillinger-drafts');
 policy.allowWorkerNetwork();policy.allowCorsOrigin('https://cdn.jsdelivr.net');
-const result={phase,pid:process.pid,url:page.href,modules:[],network:[],result:'NOT_PROVEN'};
+const result={phase,pid:process.pid,url:page.href,editorMode,modules:[],network:[],result:'NOT_PROVEN'};
+const helper=process.env.STASIS_REALWORLD_NATIVE_LAYOUT_HELPER;
+const layoutProvider=helper?((tree,viewport,extras)=>{const q=spawnSync(helper,[],{input:JSON.stringify([tree,viewport,extras]),maxBuffer:64*1024*1024,timeout:20000});if(q.status!==0)throw new Error('native layout helper failed: '+String(q.stderr));const d=JSON.parse(q.stdout);if(d.e)throw new Error(d.e);return d.v;}):undefined;
+result.layoutProvider=helper?'same-source-native-helper':'portable-native-wasm';
 const sources=new Map(manifest.entries.filter(e=>e.src&&e.code).map(e=>[e.src,e.code]));
 const hash=u=>createHash('sha256').update(u).digest('hex');
 function allowed(url){try{const u=new URL(url);return u.protocol==='https:'&&(u.origin===page.origin||(u.origin==='https://cdn.jsdelivr.net'&&u.pathname.startsWith('/npm/monaco-editor@0.55.1/min/vs/')))&&!u.username&&!u.password}catch{return false}}
@@ -100,38 +104,86 @@ function draft(title,count){
  const saved=until(s=>s.files.length===count&&new Set(s.files.map(f=>f.id)).size===count&&s.files.some(f=>f.title===title),10,'actual local session saved');
  return {editing,renamed,saved};
 }
+const firstMarkdown='# Stasis editor checkpoint\n\nActual **bold** text.\n\n<img src=x onerror="globalThis.__unsafeRan=true">\n\n<a href="javascript:bad()">unsafe</a>';
+const secondMarkdown='# Stasis editor restored\n\nEdited **again** after restore.\n\n<img src=x onerror="globalThis.__unsafeRan=true">\n\n<a href="javascript:bad()">unsafe</a>';
+function editorState(){
+ return engine.eval(`(()=>{const api=globalThis.monaco?.editor,models=api?.getModels()||[],editors=api?.getEditors()||[],ed=editors[0],m=ed?.getModel(),p=document.querySelector('#preview'),stored=JSON.parse(localStorage.getItem('currentDocument')||'null'),files=JSON.parse(localStorage.getItem('files')||'[]');
+  const content=ed?.getDomNode()?.querySelector('.view-lines');const unsafe=Array.from(p?.querySelectorAll('*')||[]).some(n=>Array.from(n.attributes).some(a=>/^on/i.test(a.name)||/^javascript:/i.test(a.value)));
+  return {models:models.length,editors:editors.length,language:m?.getLanguageId()||null,value:m?.getValue()||null,selection:ed?.getSelection()||null,
+  width:ed?.getLayoutInfo().width||0,height:ed?.getLayoutInfo().height||0,lines:content?.querySelectorAll('.view-line').length||0,
+  heading:p?.querySelector('h1')?.textContent||null,strong:p?.querySelector('strong')?.textContent||null,
+  preview:p?.innerHTML||'',scriptCount:p?.querySelectorAll('script').length||0,unsafe,
+  ran:typeof globalThis.__unsafeRan!=='undefined',stored:stored?.body||null,saved:files.find(f=>f.id===stored?.id)?.body||null}
+ })()`);
+}
+function untilEditor(predicate,limit,label){
+ for(let i=0;i<=limit;i++){
+  const current=editorState();if(predicate(current))return current;
+  if(i===limit)throw new Error(label+' not observed: '+JSON.stringify({...current,value:current.value?.slice(0,160),preview:current.preview.slice(0,250)}));
+  if(i%10===0)console.error('editor wait',label,i,current.width,current.height,current.lines,current.heading);
+  pump();
+ }
+}
+function edit(markdown,heading,strong){
+ // Use Monaco's public keyboard command against the actual mounted editor;
+ // no direct app store edits, synthetic preview or library replacement.
+ assert.equal(engine.eval(`(()=>{const editor=monaco.editor.getEditors()[0],model=editor.getModel();editor.setSelection(model.getFullModelRange());editor.trigger('keyboard','type',{text:${JSON.stringify(markdown)}});return model.getValue()})()`),markdown);
+ const rendered=untilEditor(s=>s.value===markdown&&s.heading===heading&&s.strong===strong&&s.lines>0&&s.preview.includes('<img src="x">')&&s.preview.includes('<a>unsafe</a>')&&!s.unsafe&&s.scriptCount===0&&s.stored===markdown,60,'actual typed and sanitized preview');
+ assert.equal(engine.eval("(()=>{document.querySelector('#preview img').dispatchEvent(new Event('error'));return typeof __unsafeRan})()"),'undefined');
+ assert.equal(clickText('Save Session'),true);
+ untilEditor(s=>s.saved===markdown,12,'actual editor session persisted');
+ // Drain several genuine turns to require the editor's rendering work to
+ // finish without unhandled render exceptions, rather than stopping on text.
+ for(let i=0;i<5;i++)pump();
+ const final=editorState();assert.equal(final.value,markdown);assert.equal(final.heading,heading);assert.equal(final.unsafe,false);assert.equal(final.ran,false);assert.ok(final.lines>0);assert.equal(final.saved,markdown);
+ return final;
+}
 try{
  if(phase==='freeze'){
-  engine=await createEngine({host,pool:false});
+  engine=await createEngine({host,pool:false,layoutProvider});
   engine.loadNativeDocument(fs.readFileSync(manifest.html,'utf8'),{viewport:{width:1280,height:800},stylesheets:manifest.styles});
   engine.configureNetwork(policy);
   engine.eval(`globalThis.__draftLogs=[];for(const k of ['error','warn'])console[k]=(...a)=>{if(__draftLogs.length<20)__draftLogs.push(k+': '+a.map(v=>String(v)+(v?.stack?' '+String(v.stack):'')).join(' ').slice(0,1500))};document.readyState='loading'`);
   result.scripts=engine.runScripts(manifest.entries,page.href);
   engine.eval("document.readyState='interactive';document.dispatchEvent(new Event('DOMContentLoaded',{bubbles:true}));document.readyState='complete';window.dispatchEvent(new Event('load'))");
-  result.ready=until(s=>s.newButtonHydrated&&s.names.length===1&&s.editTitle,25,'Dillinger hydrated document manager');
+  result.ready=until(s=>s.newButtonHydrated&&s.names.length===1&&s.editTitle,90,'Dillinger hydrated document manager');
   engine.eval("globalThis.__draftNew=Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='New Document')");
   result.draft=draft('Stasis first draft.md',2);
-  const bytes=engine.snapshotFull();fs.writeFileSync(path.join(dir,'draft-snapshot.bin'),bytes);
-  result.snapshotBytes=bytes.length;result.result='DILLINGER_DRAFT_FROZEN';
+  if(editorMode){
+    result.editorReady=untilEditor(s=>s.models===1&&s.editors===1&&s.lines>0&&s.width>10&&s.heading==='Welcome to Dillinger',90,'mounted and rendered real Monaco and markdown preview');
+    engine.eval("globalThis.__dillEditor=monaco.editor.getEditors()[0];globalThis.__dillModel=__dillEditor.getModel();globalThis.__dillNode=__dillEditor.getDomNode();globalThis.__dillPreview=document.querySelector('#preview')");
+    result.firstEdit=edit(firstMarkdown,'Stasis editor checkpoint','bold');
+  }
+  const bytes=engine.snapshotFull();fs.writeFileSync(path.join(dir,prefix+'-snapshot.bin'),bytes);
+  result.snapshotBytes=bytes.length;result.result=editorMode?'DILLINGER_EDITOR_FROZEN':'DILLINGER_DRAFT_FROZEN';
  }else{
-  const bytes=fs.readFileSync(path.join(dir,'draft-snapshot.bin'));
-  const before=JSON.parse(fs.readFileSync(path.join(dir,'draft-freeze.json'),'utf8'));
+  const bytes=fs.readFileSync(path.join(dir,prefix+'-snapshot.bin'));
+  const before=JSON.parse(fs.readFileSync(path.join(dir,prefix+'-freeze.json'),'utf8'));
   assert.notEqual(before.pid,process.pid);
-  const started=performance.now();engine=await restoreEngine(bytes,{host,pool:false});
+  const started=performance.now();engine=await restoreEngine(bytes,{host,pool:false,layoutProvider});
   result.restoreMs=Math.round(performance.now()-started);result.snapshotBytes=bytes.length;
-  result.restored=state();assert.deepEqual(result.restored,before.draft.saved);
+  result.restored=state();if(!editorMode)assert.deepEqual(result.restored,before.draft.saved);
   result.identity=engine.eval("__draftNew===Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='New Document')");
   assert.equal(result.identity,true);
-  result.draft=draft('Stasis second draft.md',3);
-  assert.ok(result.draft.saved.files.some(f=>f.title==='Stasis first draft.md'));
-  result.result='DILLINGER_DRAFT_UI_PASS';
+  if(editorMode){
+    result.restoredEditor=editorState();
+    assert.deepEqual(result.restoredEditor,before.firstEdit);
+    assert.equal(engine.eval("__dillEditor===monaco.editor.getEditors()[0]&&__dillModel===__dillEditor.getModel()&&__dillNode===__dillEditor.getDomNode()&&__dillPreview===document.querySelector('#preview')"),true);
+    result.editorIdentity=true;
+    result.secondEdit=edit(secondMarkdown,'Stasis editor restored','again');
+    result.result='DILLINGER_EDITOR_PREVIEW_PASS';
+  }else{
+    result.draft=draft('Stasis second draft.md',3);
+    assert.ok(result.draft.saved.files.some(f=>f.title==='Stasis first draft.md'));
+    result.result='DILLINGER_DRAFT_UI_PASS';
+  }
  }
 }catch(error){result.error=String(error);process.exitCode=1}
 finally{
  if(engine){
-  try{result.logs=engine.eval('__draftLogs||[]');result.rejections=engine.eval("__stasisTakeUnhandledRejections().rejections.map(x=>String(x.reason))");result.final=state()}catch{}
+  try{result.logs=engine.eval('__draftLogs||[]');result.rejections=engine.eval("__stasisTakeUnhandledRejections().rejections.map(x=>String(x.reason))");result.final=state();if(editorMode&&result.rejections.length){result.error='Unhandled rejection during editor gate';result.result='NOT_PROVEN';process.exitCode=1}}catch{}
   engine.dispose();
  }
- fs.writeFileSync(path.join(dir,'draft-'+phase+'.json'),JSON.stringify(result,null,2));
+ fs.writeFileSync(path.join(dir,prefix+'-'+phase+'.json'),JSON.stringify(result,null,2));
  console.log(JSON.stringify(result));
 }

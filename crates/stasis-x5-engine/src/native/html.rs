@@ -624,9 +624,22 @@ struct TreeBuilder {
     seen_doctype: bool,
     /// Declarative shadow templates: template node -> (host, mode).
     shadow_templates: std::collections::HashMap<NodeId, (NodeId, String)>,
+    declarative_shadow: bool,
+    scripting: bool,
 }
 
 pub fn parse_document(input: &str) -> Document {
+    parse_document_mode(input, false).expect("unbounded document parser")
+}
+
+/// Detached DOMParser document: scripting disabled, declarative shadow
+/// templates preserved as inert template nodes, no layout or resources.
+pub fn parse_inert_document(input: &str) -> Result<Document, String> {
+    if input.len() > 4 * 1024 * 1024 { return Err("DOMParser HTML input limit exceeded".into()); }
+    parse_document_mode(input, true)
+}
+
+fn parse_document_mode(input: &str, inert: bool) -> Result<Document, String> {
     let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
     let mut tokenizer = Tokenizer::new(&normalized);
     let mut builder = TreeBuilder {
@@ -642,6 +655,8 @@ pub fn parse_document(input: &str) -> Document {
         strip_first_newline: false,
         seen_doctype: false,
         shadow_templates: std::collections::HashMap::new(),
+        declarative_shadow: !inert,
+        scripting: !inert,
     };
     loop {
         tokenizer.allow_cdata = builder.in_foreign_content();
@@ -650,11 +665,12 @@ pub fn parse_document(input: &str) -> Document {
             break;
         }
         builder.process(token, &mut tokenizer);
+        if inert && builder.stack.len() > 256 { return Err("DOMParser HTML depth limit exceeded".into()); }
     }
     builder.ensure_html();
     builder.ensure_head();
     if builder.frameset.is_none() { builder.ensure_body(); }
-    builder.doc
+    Ok(builder.doc)
 }
 
 impl TreeBuilder {
@@ -1435,7 +1451,7 @@ impl TreeBuilder {
                 // text, body noscript content is parsed but inert in the
                 // guest. Raw text keeps both simple and honest.
                 self.insert_element("noscript", Namespace::Html, attributes, true);
-                tokenizer.mode = TextMode::RawText("noscript".to_string());
+                if self.scripting { tokenizer.mode = TextMode::RawText("noscript".to_string()); }
             }
             "template" => {
                 // Declarative shadow DOM: <template shadowrootmode>
@@ -1456,9 +1472,9 @@ impl TreeBuilder {
                 if let Some(data) = self.doc.element_mut(template) {
                     data.template_contents = Some(contents);
                 }
-                if let (Some(mode), Some(host)) = (shadow_mode, host) {
+                if self.declarative_shadow { if let (Some(mode), Some(host)) = (shadow_mode, host) {
                     self.shadow_templates.insert(template, (host, mode));
-                }
+                }}
                 self.active.push(Active::Marker);
             }
             _ => {}

@@ -61,3 +61,11 @@ fn native_utf16_range_geometry_survives_restore_and_reflow() {
     assert_eq!(restored.eval("(()=>{const b=r.getBoundingClientRect();return [b.x,b.y,b.width,b.height]})()").unwrap(),original);
     assert_eq!(restored.eval("a.style.width='200px';(()=>{const b=r.getBoundingClientRect();return [b.x,b.y,b.width,b.height,t===a.firstChild,r.startContainer===t]})()").unwrap(),json!([60,0,0,24,true,true]));
 }
+
+#[test]
+fn dynamic_virtual_viewport_units_reflow() {
+    let mut e=create_engine(vec![],system_clock()).unwrap();
+    e.eval(&load_transfer_js(&parse_html_transfer("<style>body{margin:0}</style><div id=a style='width:50dvw;height:100dvh'></div><div id=b style='width:20svmin;height:10lvmax'></div>",true))).unwrap();
+    assert_eq!(e.eval("__stasisSetViewport(800,500);[document.getElementById('a').clientWidth,document.getElementById('a').clientHeight,document.getElementById('b').clientWidth,document.getElementById('b').clientHeight]").unwrap(),json!([400,500,100,80]));
+    assert_eq!(e.eval("__stasisSetViewport(400,700);[document.getElementById('a').clientWidth,document.getElementById('a').clientHeight,document.getElementById('b').clientWidth,document.getElementById('b').clientHeight]").unwrap(),json!([200,700,80,70]));
+}

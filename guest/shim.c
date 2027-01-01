@@ -360,7 +360,7 @@ int stasis_init(void) {
   if (ctx) return 0;
   rt = JS_NewRuntime();
   if (!rt) return -1;
-  if(nested_init_classes(rt)<0)return -1;
+  if(nested_init_classes(rt)<0||port_init_class(rt)<0)return -1;
   nested_reset_budget();
   JS_SetMaxStackSize(rt, STASIS_JS_STACK_BYTES);
   interrupt_polls = STASIS_INTERRUPT_POLLS;

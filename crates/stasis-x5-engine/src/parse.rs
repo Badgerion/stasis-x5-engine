@@ -706,6 +706,15 @@ pub fn relayout_host_entry_with_resolver(
 /// standalone synchronous browser/Node WebAssembly provider. No networking.
 pub fn relayout_transfer(args: &[Value], options: TransferOptions, resolver: Option<&mut StylesheetResolver>) -> Result<TransferTree,String> {
     let input = args.first().ok_or("missing live tree")?;
+    // Pure bounded parse under the built-in native callback. No stylesheet
+    // resolver, layout, declarative shadow attachment or network requests.
+    if args.get(2).and_then(|v| v.get("inertHTML")).and_then(Value::as_bool) == Some(true) {
+        let html = input.as_str().ok_or("Expected HTML source for DOMParser")?;
+        let doc = crate::native::html::parse_inert_document(html)?;
+        return Ok(transfer_document(&doc, TransferOptions {
+            with_styles: false, layout: false, ..options
+        }, None, None));
+    }
     let mut opts = options;
     if let Some(viewport) = args.get(1) {
         if let (Some(w), Some(h)) = (
