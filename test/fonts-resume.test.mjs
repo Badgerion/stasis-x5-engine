@@ -69,3 +69,47 @@ test('native portable WOFF2 rejects malformed bounded inputs without poisoning t
   }
  }finally{e.dispose()}
 });
+
+test('bounded CSS font URL list tries only policy-authorized candidates in order and native static WOFF2 is real',async()=>{
+ const {NetworkPolicy}=await import('../src/index.js');
+ const source=fs.readFileSync(new URL('./fixtures/original-static-triangle.woff2',import.meta.url));
+ const base='https://font.example/',cdn='https://cdn.font.example',first=cdn+'/triangle.woff2',local=base+'triangle.woff2',third='https://third.font.example/triangle.woff2';
+ const spec=`url(${first}) format('woff2'), url(${local}) format("woff2"), url(${third}) format(woff2)`;
+ async function run(permit,denyFirst){
+  const e=await createEngine({pool:false,clock:()=>0}),policy=new NetworkPolicy(base,'font-list-fixture');if(permit)policy.allowCorsOrigin(cdn);
+  try{
+   e.runScripts([],base);e.configureNetwork(policy);
+   const status=e.eval(`globalThis.font=new FontFace('Triangle',${JSON.stringify(spec)},{display:'swap',style:'normal',weight:'400'});document.fonts.add(font);font.load().catch(()=>{});font.status`);
+   assert.equal(status,'loading');const seen=[];
+   for(let i=0;i<15;i++){e.tick();for(const r of e.drainNetwork(policy).requests){
+     seen.push(r.url);assert.equal(r.credentials,'omit');assert.equal(r.method,'GET');
+     if(denyFirst&&r.url===first){e.completeNetwork(policy,r.sequence,'denied');continue}
+     assert.ok(r.url===first||r.url===local);e.completeNetwork(policy,r.sequence,{status:200,statusText:'OK',headers:[['content-type','font/woff2'],['access-control-allow-origin','*']],body:source,url:r.url,redirected:false});
+   }if(e.eval("font.status!=='loading'"))break;}
+   assert.deepEqual(seen,permit?(denyFirst?[first,local]:[first]):[local]);
+   assert.deepEqual(e.eval('[font.status,document.fonts.check("20px Triangle")]'),['loaded',true]);
+   const metrics=e.eval(`(()=>{const c=document.createElement('canvas');c.width=30;c.height=30;const g=c.getContext('2d');g.font='20px Triangle';g.fillText('A',0,25);return [Math.round(g.measureText('A').width*10),[...g.getImageData(0,0,30,30).data].filter((v,i)=>i%4===3&&v).length]})()`);
+   assert.equal(metrics[0],152);assert.equal(metrics[1],56);
+  }finally{e.dispose()}
+ }
+ await run(true,false);await run(true,true);await run(false,false);
+});
+
+test('static-only native WOFF2 glyph-count cap rejects an original oversized static fixture',async()=>{
+ const source=fs.readFileSync(new URL('./fixtures/original-static-oversized.woff2',import.meta.url));
+ const e=await createEngine({pool:false});try{
+  e.eval(`globalThis.face=new FontFace('Oversized',new Uint8Array(${JSON.stringify([...source])}),{weight:'400'});globalThis.reason=null;face.load().catch(e=>reason=String(e));`);
+  for(let i=0;i<4;i++)e.tick();
+  assert.equal(e.eval('face.status'),'error');assert.equal(e.eval('6*7'),42);
+  assert.match(e.eval('reason'),/native.*rejected|Portable WOFF2 instance rejected/i);
+ }finally{e.dispose()}
+});
+
+test('CSS font source-list syntax and network authority remain bounded',async()=>{
+ const e=await createEngine({pool:false});try{
+  e.runScripts([],'https://font.example/');
+  const result=e.eval(`(()=>{const samples=["local('Arial')","url(http://font.example/a.woff2) format('woff2')","url(https://user@font.example/a.woff2)","url(https://font.example/a.woff2#x)","url(/a.woff2),",Array.from({length:9},(_,i)=>'url(/'+i+'.woff2)').join(', ')];return samples.map(x=>{try{new FontFace('x',x);return false}catch(e){return e.name}})})()`);
+  assert.deepEqual(result,['NotSupportedError','NotSupportedError','NotSupportedError','NotSupportedError','NotSupportedError','QuotaExceededError']);
+  assert.equal(e.eval("new FontFace('x',\"url('/skipped.woff') format('woff'), url('/valid.woff2') format('woff2')\").status"),'unloaded');
+ }finally{e.dispose()}
+});
