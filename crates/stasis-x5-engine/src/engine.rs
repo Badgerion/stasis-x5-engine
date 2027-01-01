@@ -24,10 +24,23 @@
 use crate::format::*;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use wasmtime::{Caller, Engine as WasmEngine, Linker, Memory, Module, Store, TypedFunc};
+use wasmtime::{Caller, Engine as WasmEngine, Linker, Memory, MemoryType, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
+const MAX_HOST_BRIDGE_BYTES: usize = 64 * 1024 * 1024;
+struct BoundedHostOutput(Vec<u8>);
+impl Write for BoundedHostOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_HOST_BRIDGE_BYTES.saturating_sub(self.0.len()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,"host response size invalid"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
 pub const HOST_TABLE_VERSION: u32 = 2;
 pub const BASE_VERSION: u32 = 2;
 pub const DEFAULT_MEMORY_BYTES: usize = 16 * 1024 * 1024;
@@ -40,6 +53,24 @@ fn validate_nested_wasm_memory(bytes: usize) -> Result<()> {
     Ok(())
 }
 
+/// Trusted host-selected outer and nested Wasm memory admission limits.
+#[derive(Debug, Clone, Copy)]
+pub struct GuestResourceLimits {
+    pub max_guest_memory_bytes: usize,
+    pub nested_wasm_memory_bytes: usize,
+}
+impl Default for GuestResourceLimits {
+    fn default() -> Self { Self { max_guest_memory_bytes: MAX_SNAPSHOT_MEMORY_BYTES, nested_wasm_memory_bytes: DEFAULT_NESTED_WASM_MEMORY_BYTES } }
+}
+impl GuestResourceLimits {
+    fn validate(self) -> Result<()> {
+        validate_nested_wasm_memory(self.nested_wasm_memory_bytes)?;
+        if !(DEFAULT_MEMORY_BYTES..=MAX_SNAPSHOT_MEMORY_BYTES).contains(&self.max_guest_memory_bytes) || self.max_guest_memory_bytes % 65536 != 0 {
+            return Err(StasisSnapshotError::new("guest-memory-policy", "outer Wasm memory must be page-aligned between 16 MiB and 2 GiB"));
+        }
+        Ok(())
+    }
+}
 const GUEST_WASM: &[u8] = include_bytes!("../../../assets/guest.wasm");
 const GUEST_BOOTSTRAP: &str = include_str!("../../../assets/guest.js");
 #[cfg(not(feature = "host-parse"))]
@@ -76,6 +107,7 @@ struct HostState {
     host: HostTable,
     clock: Clock,
     cache: Option<(i32, Vec<u8>)>,
+    limits: StoreLimits,
 }
 
 fn wasm_engine() -> &'static WasmEngine {
@@ -133,6 +165,7 @@ struct Instance {
     register_fn: TypedFunc<(i32, i32, i32), i32>,
     set_nested_wasm_memory_fn: TypedFunc<i32, i32>,
     nested_wasm_memory_fn: TypedFunc<(), i32>,
+    worker_pressure_fn: TypedFunc<(), i32>,
 }
 
 fn secure_random_entry() -> (String, HostFn) {
@@ -147,7 +180,7 @@ fn secure_random_entry() -> (String, HostFn) {
     }))
 }
 
-fn make_instance(host: HostTable, clock: Clock) -> Result<Instance> {
+fn make_instance(host: HostTable, clock: Clock, memory_limit: usize) -> Result<Instance> {
     let engine = wasm_engine();
     let mut linker = Linker::new(engine);
     linker
@@ -163,21 +196,20 @@ fn make_instance(host: HostTable, clock: Clock) -> Result<Instance> {
             "env",
             "stasis_host_call",
             |mut caller: Caller<'_, HostState>, seq: i32, id: i32, args_ptr: i32, args_len: i32, out_ptr: i32, out_cap: i32| -> i32 {
-                if let Some((cached_seq, bytes)) = caller.data().cache.clone() {
-                    if cached_seq == seq {
-                        if out_cap > 0 {
-                            let memory = caller.get_export("memory").unwrap().into_memory().unwrap();
-                            let n = bytes.len().min(out_cap as usize);
-                            let _ = memory.write(&mut caller, out_ptr as usize, &bytes[..n]);
-                            return n as i32;
-                        }
-                        return bytes.len() as i32;
-                    }
+                if args_len < 0 || out_cap < 0 || args_len as usize > MAX_HOST_BRIDGE_BYTES { return -1; }
+                let Some(memory)=caller.get_export("memory").and_then(|e|e.into_memory()) else { return -1; };
+                if caller.data().cache.as_ref().is_some_and(|(cached_seq,_)|*cached_seq==seq) {
+                    if out_cap==0 { return caller.data().cache.as_ref().unwrap().1.len() as i32; }
+                    let (_,bytes)=caller.data_mut().cache.take().unwrap();
+                    let n=bytes.len().min(out_cap as usize);
+                    if out_ptr<0 || memory.write(&mut caller,out_ptr as usize,&bytes[..n]).is_err() {return -1;}
+                    return n as i32;
                 }
-                let memory = caller.get_export("memory").unwrap().into_memory().unwrap();
-                let mut buf = vec![0u8; args_len.max(0) as usize];
-                let _ = memory.read(&caller, args_ptr as usize, &mut buf);
-                let args: Vec<Value> = serde_json::from_slice(&buf).unwrap_or_default();
+                caller.data_mut().cache=None;
+                if out_cap!=0 || args_ptr<0 || (args_ptr as usize).checked_add(args_len as usize).is_none_or(|end|end>memory.data_size(&caller)){return -1;}
+                let mut buf=vec![0u8;args_len as usize];
+                if memory.read(&caller,args_ptr as usize,&mut buf).is_err(){return -1;}
+                let Ok(args)=serde_json::from_slice::<Vec<Value>>(&buf) else {return -1;};
                 #[cfg(feature = "host-parse")]
                 let internal = if id == -2 { Some(secure_random_entry()) } else if id == -1 {
                     Some(crate::parse::relayout_host_entry(crate::parse::TransferOptions::default()))
@@ -192,9 +224,12 @@ fn make_instance(host: HostTable, clock: Clock) -> Result<Instance> {
                     },
                     None => json!({"e": format!("unknown host id {id}")}),
                 };
-                let bytes = result.to_string().into_bytes();
-                let len = bytes.len() as i32;
-                caller.data_mut().cache = Some((seq, bytes));
+                // Serialize directly through a bounded writer rather than
+                // allocating an unbounded String before checking its size.
+                let mut writer=BoundedHostOutput(Vec::new());
+                if serde_json::to_writer(&mut writer,&result).is_err(){return -1;}
+                let len=writer.0.len() as i32;
+                caller.data_mut().cache=Some((seq,writer.0));
                 len
             },
         )
@@ -236,8 +271,14 @@ fn make_instance(host: HostTable, clock: Clock) -> Result<Instance> {
         Err(wasmtime::Error::msg(format!("guest requested process exit {code}")))
     }).map_err(wrap_err)?;
 
-    let mut store = Store::new(engine, HostState { host, clock, cache: None });
-    let instance = linker.instantiate(&mut store, guest_module()).map_err(wrap_err)?;
+    let mut store = Store::new(engine, HostState { host, clock, cache: None, limits: StoreLimitsBuilder::new().memory_size(memory_limit).build() });
+    store.limiter(|state| &mut state.limits);
+    let module=guest_module();
+    if module.imports().any(|import| import.module()=="env" && import.name()=="memory") {
+        let memory=Memory::new(&mut store,MemoryType::new((DEFAULT_MEMORY_BYTES/65536) as u32,Some((memory_limit/65536) as u32))).map_err(wrap_err)?;
+        linker.define(&store,"env","memory",memory).map_err(wrap_err)?;
+    }
+    let instance = linker.instantiate(&mut store, module).map_err(wrap_err)?;
     if let Ok(init) = instance.get_typed_func::<(), ()>(&mut store, "_initialize") {
         init.call(&mut store, ()).map_err(wrap_err)?;
     }
@@ -255,7 +296,8 @@ fn make_instance(host: HostTable, clock: Clock) -> Result<Instance> {
     }
     let set_nested_wasm_memory_fn = instance.get_typed_func(&mut store, "stasis_set_nested_wasm_memory_limit").map_err(wrap_err)?;
     let nested_wasm_memory_fn = instance.get_typed_func(&mut store, "stasis_nested_wasm_memory_limit").map_err(wrap_err)?;
-    let mut inst = Instance { store, memory, eval_fn, eval_frame_fn, alloc_fn, free_fn, result_ptr_fn, result_len_fn, register_fn, set_nested_wasm_memory_fn, nested_wasm_memory_fn };
+    let worker_pressure_fn = instance.get_typed_func(&mut store, "stasis_worker_pressure").map_err(wrap_err)?;
+    let mut inst = Instance { store, memory, eval_fn, eval_frame_fn, alloc_fn, free_fn, result_ptr_fn, result_len_fn, register_fn, set_nested_wasm_memory_fn, nested_wasm_memory_fn, worker_pressure_fn };
     register_host(&mut inst)?;
     Ok(inst)
 }
@@ -475,8 +517,29 @@ impl Engine {
         Ok(envelope.get("v").cloned().unwrap_or(Value::Null))
     }
 
+    fn worker_pressure(&mut self) -> Result<i32> {
+        let inst=self.inst.as_mut().ok_or_else(||StasisSnapshotError::new("guest-trap","guest trapped; restore an earlier checkpoint"))?;
+        inst.worker_pressure_fn.call(&mut inst.store,()).map_err(wrap_err)
+    }
+
+    fn drain_worker_pressure(&mut self,budget:&mut u32,extra:&mut i64)->Result<()> {
+        while *budget>0&&self.worker_pressure()?>=32 {
+            *budget-=1;
+            let worked=self.eval("__stasisDrainWorkerPressure()")?.as_i64().unwrap_or(0);
+            if worked<=0 {break;}
+            *extra+=worked;
+        }
+        Ok(())
+    }
+
     pub fn tick(&mut self) -> Result<Value> {
-        self.eval("__stasisRunTimers()")
+        let mut budget=8;
+        let mut extra=0;
+        self.drain_worker_pressure(&mut budget,&mut extra)?;
+        if extra>0&&self.worker_pressure()?>=64{return Ok(json!(extra));}
+        let normal=self.eval("__stasisRunTimers()")?;
+        self.drain_worker_pressure(&mut budget,&mut extra)?;
+        Ok(if extra==0 {normal}else{json!(extra+normal.as_i64().unwrap_or(0))})
     }
 
     fn memory_view(&self) -> &[u8] {
@@ -657,9 +720,12 @@ pub fn create_engine(host: HostTable, clock: Clock) -> Result<Engine> {
 
 /// Trusted host-selected per-instance nested-memory ceiling; total reservation remains 64 MiB.
 pub fn create_engine_with_nested_wasm_memory(host: HostTable, clock: Clock, nested_wasm_memory_bytes: usize) -> Result<Engine> {
-    validate_nested_wasm_memory(nested_wasm_memory_bytes)?;
-    let mut inst = make_instance(host.clone(), clock)?;
-    configure_nested_wasm_memory(&mut inst, nested_wasm_memory_bytes)?;
+    create_engine_with_limits(host,clock,GuestResourceLimits{nested_wasm_memory_bytes,..Default::default()})
+}
+pub fn create_engine_with_limits(host: HostTable, clock: Clock, limits: GuestResourceLimits) -> Result<Engine> {
+    limits.validate()?;
+    let mut inst = make_instance(host.clone(), clock, limits.max_guest_memory_bytes)?;
+    configure_nested_wasm_memory(&mut inst, limits.nested_wasm_memory_bytes)?;
     let mut engine = Engine { inst: Some(inst), host, base: None, pool_record: None, last_freeze_stats: None };
     engine.eval(&bootstrap_code())?;
     Ok(engine)
@@ -670,7 +736,10 @@ pub fn create_base_image(host: HostTable, clock: Clock) -> Result<Vec<u8>> {
 }
 
 pub fn create_base_image_with_nested_wasm_memory(host: HostTable, clock: Clock, nested_wasm_memory_bytes: usize) -> Result<Vec<u8>> {
-    let mut engine = create_engine_with_nested_wasm_memory(host, clock, nested_wasm_memory_bytes)?;
+    create_base_image_with_limits(host,clock,GuestResourceLimits{nested_wasm_memory_bytes,..Default::default()})
+}
+pub fn create_base_image_with_limits(host: HostTable, clock: Clock, limits: GuestResourceLimits) -> Result<Vec<u8>> {
+    let mut engine = create_engine_with_limits(host, clock, limits)?;
     let bytes = engine.snapshot_full_kind("base", None);
     base_info_from_bytes(&bytes)?;
     Ok(bytes)
@@ -711,13 +780,25 @@ fn check_restore_headers(chain: &[&[u8]], host: &HostTable) -> Result<(Header, H
     Ok((first, last))
 }
 
+fn enforce_restore_limit(chain: &[&[u8]], limit: usize) -> Result<()> {
+    for bytes in chain {
+        if decode_header(bytes)?.memory_size > limit {
+            return Err(StasisSnapshotError::new("guest-memory-limit", "snapshot exceeds supplied guest memory ceiling"));
+        }
+    }
+    Ok(())
+}
+
 pub fn restore_engine(chain_in: &[&[u8]], base: Option<&[u8]>, host: HostTable, clock: Clock) -> Result<Engine> {
     restore_engine_with_nested_wasm_memory(chain_in, base, host, clock, DEFAULT_NESTED_WASM_MEMORY_BYTES)
 }
 
 /// Restore only if the image uses the explicitly supplied trusted nested-memory policy.
 pub fn restore_engine_with_nested_wasm_memory(chain_in: &[&[u8]], base: Option<&[u8]>, host: HostTable, clock: Clock, nested_wasm_memory_bytes: usize) -> Result<Engine> {
-    validate_nested_wasm_memory(nested_wasm_memory_bytes)?;
+    restore_engine_with_limits(chain_in,base,host,clock,GuestResourceLimits{nested_wasm_memory_bytes,..Default::default()})
+}
+pub fn restore_engine_with_limits(chain_in: &[&[u8]], base: Option<&[u8]>, host: HostTable, clock: Clock, limits: GuestResourceLimits) -> Result<Engine> {
+    limits.validate()?;
     let mut chain: Vec<&[u8]> = chain_in.to_vec();
     if let Some(base) = base {
         if chain.len() == 1 && decode_header(chain[0])?.kind == "pagediff" {
@@ -725,11 +806,12 @@ pub fn restore_engine_with_nested_wasm_memory(chain_in: &[&[u8]], base: Option<&
         }
     }
     let (first, _last) = check_restore_headers(&chain, &host)?;
+    enforce_restore_limit(&chain,limits.max_guest_memory_bytes)?;
     let engine_base = if first.kind == "base" { Some(base_info_from_bytes(chain[0])?) } else { None };
     let memory = materialize_for_restore(&chain, engine_base.as_deref())?;
-    let mut inst = make_instance(host.clone(), clock)?;
+    let mut inst = make_instance(host.clone(), clock,limits.max_guest_memory_bytes)?;
     overwrite_memory(&mut inst, &memory)?;
-    authorize_nested_wasm_restore(&mut inst, nested_wasm_memory_bytes)?;
+    authorize_nested_wasm_restore(&mut inst, limits.nested_wasm_memory_bytes)?;
     Ok(Engine { inst: Some(inst), host, base: engine_base, pool_record: None, last_freeze_stats: None })
 }
 
@@ -888,7 +970,7 @@ pub struct Pool {
     clock: Clock,
     base: Option<Vec<u8>>,
     bootstrap_base: Mutex<Option<Vec<u8>>>,
-    nested_wasm_memory_bytes: usize,
+    limits: GuestResourceLimits,
 }
 
 impl Pool {
@@ -898,7 +980,10 @@ impl Pool {
     }
 
     pub fn new_with_nested_wasm_memory(size: usize, host: HostTable, clock: Clock, base: Option<Vec<u8>>, nested_wasm_memory_bytes: usize) -> Result<Pool> {
-        validate_nested_wasm_memory(nested_wasm_memory_bytes)?;
+        Self::new_with_limits(size,host,clock,base,GuestResourceLimits{nested_wasm_memory_bytes,..Default::default()})
+    }
+    pub fn new_with_limits(size: usize,host: HostTable,clock: Clock,base: Option<Vec<u8>>,limits: GuestResourceLimits) -> Result<Pool> {
+        limits.validate()?;
         Ok(Pool {
             inner: Arc::new(PoolInner {
                 size,
@@ -910,26 +995,27 @@ impl Pool {
             clock,
             base,
             bootstrap_base: Mutex::new(None),
-            nested_wasm_memory_bytes,
+            limits,
         })
     }
 
     fn bucket_key(&self, host: &HostTable, base_id: Option<&str>) -> String {
-        format!("{}|{}|{}|{}", host_table_hash(host), base_id.unwrap_or("none"), DEFAULT_MEMORY_BYTES, self.nested_wasm_memory_bytes)
+        format!("{}|{}|{}|{}|{}", host_table_hash(host), base_id.unwrap_or("none"), DEFAULT_MEMORY_BYTES, self.limits.nested_wasm_memory_bytes, self.limits.max_guest_memory_bytes)
     }
 
     pub fn warmup(&self, count: usize) -> Result<()> {
         let base_bytes = self.effective_base()?;
         check_restore_headers(&[base_bytes.as_slice()], &self.host)?;
+        enforce_restore_limit(&[base_bytes.as_slice()],self.limits.max_guest_memory_bytes)?;
         let info = base_info_from_bytes(&base_bytes)?;
         let key = self.bucket_key(&self.host, Some(&info.id));
         let idle_count: usize = self.inner.idle.lock().unwrap().values().map(|v| v.len()).sum();
         for _ in idle_count..count.min(self.inner.size) {
             if !self.inner.reserve() { break; }
             let created = (|| -> Result<Instance> {
-                let mut inst=make_instance(self.host.clone(),self.clock.clone())?;
+                let mut inst=make_instance(self.host.clone(),self.clock.clone(),self.limits.max_guest_memory_bytes)?;
                 overwrite_memory(&mut inst,&info.memory)?;
-                authorize_nested_wasm_restore(&mut inst,self.nested_wasm_memory_bytes)?;
+                authorize_nested_wasm_restore(&mut inst,self.limits.nested_wasm_memory_bytes)?;
                 Ok(inst)
             })();
             let mut inst=match created {
@@ -955,7 +1041,7 @@ impl Pool {
         }
         let mut slot = self.bootstrap_base.lock().unwrap();
         if slot.is_none() {
-            *slot = Some(create_base_image_with_nested_wasm_memory(self.host.clone(), self.clock.clone(), self.nested_wasm_memory_bytes)?);
+            *slot = Some(create_base_image_with_limits(self.host.clone(), self.clock.clone(), self.limits)?);
         }
         Ok(slot.clone().unwrap())
     }
@@ -981,13 +1067,14 @@ impl Pool {
     pub fn fork(&self) -> Result<Engine> {
         let base_bytes = self.effective_base()?;
         check_restore_headers(&[base_bytes.as_slice()], &self.host)?;
+        enforce_restore_limit(&[base_bytes.as_slice()],self.limits.max_guest_memory_bytes)?;
         let info = base_info_from_bytes(&base_bytes)?;
         let expose = self.base.is_some();
         match self.checkout(&self.host, self.clock.clone(), Some(&info.id)) {
             Some((mut inst, pristine, key)) => {
                 let prepared=(|| -> Result<()> {
                     if pristine.as_deref()!=Some(&info.id) {overwrite_memory(&mut inst,&info.memory)?;}
-                    authorize_nested_wasm_restore(&mut inst,self.nested_wasm_memory_bytes)
+                    authorize_nested_wasm_restore(&mut inst,self.limits.nested_wasm_memory_bytes)
                 })();
                 if let Err(error)=prepared {self.inner.release();return Err(error);}
                 Ok(Engine {
@@ -1001,9 +1088,9 @@ impl Pool {
             None => {
                 self.inner.stats.lock().unwrap().fallbacks += 1;
                 if expose {
-                    restore_engine_with_nested_wasm_memory(&[&base_bytes], None, self.host.clone(), self.clock.clone(), self.nested_wasm_memory_bytes)
+                    restore_engine_with_limits(&[&base_bytes], None, self.host.clone(), self.clock.clone(), self.limits)
                 } else {
-                    create_engine_with_nested_wasm_memory(self.host.clone(), self.clock.clone(), self.nested_wasm_memory_bytes)
+                    create_engine_with_limits(self.host.clone(), self.clock.clone(), self.limits)
                 }
             }
         }
@@ -1017,6 +1104,7 @@ impl Pool {
             }
         }
         let (first, last) = check_restore_headers(&chain, &self.host)?;
+        enforce_restore_limit(&chain,self.limits.max_guest_memory_bytes)?;
         let engine_base = if first.kind == "base" { Some(base_info_from_bytes(chain[0])?) } else { None };
         let base_id = engine_base.as_ref().map(|b| b.id.clone());
         match self.checkout(&self.host, self.clock.clone(), base_id.as_deref()) {
@@ -1033,7 +1121,7 @@ impl Pool {
                         let memory=materialize_for_restore(&chain,engine_base.as_deref())?;
                         overwrite_memory(&mut inst,&memory)?;
                     }
-                    authorize_nested_wasm_restore(&mut inst,self.nested_wasm_memory_bytes)
+                    authorize_nested_wasm_restore(&mut inst,self.limits.nested_wasm_memory_bytes)
                 })();
                 if let Err(error)=prepared {self.inner.release();return Err(error);}
                 Ok(Engine {
@@ -1046,7 +1134,7 @@ impl Pool {
             }
             None => {
                 self.inner.stats.lock().unwrap().fallbacks += 1;
-                restore_engine_with_nested_wasm_memory(&chain, None, self.host.clone(), self.clock.clone(), self.nested_wasm_memory_bytes)
+                restore_engine_with_limits(&chain, None, self.host.clone(), self.clock.clone(), self.limits)
             }
         }
     }

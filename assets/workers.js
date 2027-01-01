@@ -165,7 +165,7 @@
       return {data:decode(packet.graph,ports),ports};
     }
     function clone(value,option){return readPacket(send(cloneNative,[],value,option)).data;}
-    return {encode,decode,readPacket,send,clone,bad,installPorts(reject,lookup,adopt,transferred){rejectObjects=reject;portHandle=lookup;adoptPort=adopt;afterTransfer=transferred;}};
+    return {encode,decode,readPacket,send,clone,bad,addRejectedBrand(reject){const previous=rejectObjects;rejectObjects=value=>previous(value)||reject(value);},installPorts(reject,lookup,adopt,transferred){rejectObjects=reject;portHandle=lookup;adoptPort=adopt;afterTransfer=transferred;}};
   }
 
   // Native capabilities carry sole ownership of endpoints; every receiving
@@ -348,12 +348,18 @@
     globalThis.self=globalThis;
     globalThis.name='';
     const url=new URLCtor(entry);
-    globalThis.location=Object.freeze({href:entry,protocol:url.protocol,host:url.host,hostname:url.hostname,port:url.port,pathname:url.pathname,search:url.search,hash:url.hash,origin:entry.startsWith('blob:')?new URLCtor(entry.slice(5)).origin:url.origin,toString(){return entry;}});
+    globalThis.location=Object.freeze({href:entry,protocol:url.protocol,host:url.host,hostname:url.hostname,port:url.port,pathname:url.pathname,search:url.search,hash:url.hash,origin:entry.startsWith('blob:null/')?'null':entry.startsWith('blob:')?new URLCtor(entry.slice(5)).origin:url.origin,toString(){return entry;}});
     globalThis.navigator={userAgent:'StasisEngine (QuickJS; dedicated worker)',language:'en',languages:['en'],onLine:true,hardwareConcurrency:1};
     globalThis.console={log(){},info(){},warn(){},error(){},debug(){}};
     const start=now();let latest=0;
     globalThis.performance={timeOrigin:start,now(){latest=Math.max(latest,now()-start);return latest;}};
-    globalThis.queueMicrotask=fn=>Promise.resolve().then(fn);
+    const NativePromise=globalThis.Promise;
+    const microtaskAnchor=NativePromise.resolve(),nativeThen=NativePromise.prototype.then,nativeApply=Reflect.apply;
+    Object.defineProperty(microtaskAnchor,'constructor',{value:Object.freeze({[Symbol.species]:NativePromise})});
+    globalThis.queueMicrotask=fn=>{
+      if(typeof fn!=='function')throw new TypeError('queueMicrotask callback must be a function');
+      nativeApply(nativeThen,microtaskAnchor,[()=>fn()]);
+    };
     let closed=false, seq=0;const timers=[];
     function schedule(fn,delay,interval,args){
       if(typeof fn!=='function')throw new TypeError('worker timers require a callback');
@@ -389,7 +395,7 @@
     // Worker fetch/XHR use the owning page's policy-bound lease broker.
     // No other implicit I/O: socket/nested worker/port APIs refuse explicitly.
     function unsupported(){throw new DOMException('This worker I/O API is not implemented','NotSupportedError');}
-    installNetwork(true);
+    installNetwork(true,typeof globalThis.__stasisWorkerNetworkSubmit!=='function');
     installWasm();
     for(const key of ['WebSocket','EventSource','Worker','SharedWorker','BroadcastChannel'])globalThis[key]=class {constructor(){unsupported();}};
     const channels=installChannels(codec,true);
@@ -430,11 +436,9 @@
   const create=globalThis.__stasisNativeWorkerCreate, send=globalThis.__stasisNativeWorkerSend;
   const step=globalThis.__stasisNativeWorkerStep, take=globalThis.__stasisNativeWorkerTake;
   const terminate=globalThis.__stasisNativeWorkerTerminate, exists=globalThis.__stasisNativeWorkerExists;
-  const workerList=new Map(), brands=new WeakMap();
   const URLCtor=globalThis.URL;
   const normalizeModule=__stasisModuleURL, addressModule=__stasisModuleAddress;
   const bootstrapCode='(()=>{'+StasisURLSearchParams.toString()+';'+StasisURL.toString()+';('+workerRealmBootstrap.toString()+')('+makeCloneCodec.toString()+',StasisURL,StasisURLSearchParams,'+__stasisInstallNetworkRealm.toString()+','+__stasisInstallNestedWasmRealm.toString()+','+installMessageChannels.toString()+');})()';
-  const blobRead=()=>globalThis.__stasisReadBlobWorker;
   function docAddress(){return String(document.baseURI||globalThis.location.href);}
   function getOrigin(url){
     const text=String(url);
@@ -487,17 +491,119 @@
   if(typeof globalThis.MessageEvent!=='function')globalThis.MessageEvent=MessageEvent;
   if(typeof globalThis.ErrorEvent!=='function')globalThis.ErrorEvent=ErrorEvent;
   const channels=installMessageChannels(codec);
-  class Worker extends EventTarget {
+
+  // BroadcastChannel within the page's own realm. No ambient transport,
+  // shared host registry, or cross-instance/channel authority is implied.
+  // Membership is fixed at post time, and each receiver gets a separate
+  // clone. Native serialization bounds each payload at 8 MiB, and at
+  // most eight messages are retained in the guest-owned pending queue.
+  const broadcastState=new WeakMap(),broadcastRefs=new Set(),broadcastRoots=new Set(),broadcastQueue=[];
+  const broadcastCollected=new FinalizationRegistry(ref=>broadcastRefs.delete(ref));
+  const broadcastOrigin=()=>String(globalThis.location?.origin||'null');
+  const broadcastDispatch=EventTarget.prototype.dispatchEvent;
+  function broadcastBrand(channel){
+    const meta=broadcastState.get(channel);
+    if(!meta)throw new TypeError('Illegal invocation');
+    return meta;
+  }
+  function refreshBroadcast(channel){
+    const meta=broadcastBrand(channel);
+    if(!meta.closed&&((channel._listeners?.message?.length||0)+(channel._listeners?.messageerror?.length||0)))broadcastRoots.add(channel);
+    else broadcastRoots.delete(channel);
+  }
+  class BroadcastChannel extends EventTarget {
+    constructor(name){
+      super();
+      if(arguments.length===0)throw new TypeError('BroadcastChannel name is required');
+      name=String(name);
+      const origin=broadcastOrigin();
+      if(origin==='null'||!/^https?:\/\//.test(origin))throw new DOMException('BroadcastChannel requires a tuple document origin','SecurityError');
+      if(name.length>1024)throw new DOMException('BroadcastChannel name exceeds limit','QuotaExceededError');
+      for(const ref of broadcastRefs)if(!ref.deref())broadcastRefs.delete(ref);
+      if(broadcastRefs.size>=128)throw new DOMException('BroadcastChannel membership limit exceeded','QuotaExceededError');
+      const ref=new WeakRef(this);
+      broadcastState.set(this,{name,origin,ref,closed:false});
+      broadcastRefs.add(ref);broadcastCollected.register(this,ref,this);
+    }
+    get name(){return broadcastBrand(this).name;}
+    addEventListener(type,fn,options){broadcastBrand(this);super.addEventListener(type,fn,options);refreshBroadcast(this);}
+    removeEventListener(type,fn,options){broadcastBrand(this);super.removeEventListener(type,fn,options);refreshBroadcast(this);}
+    postMessage(message){
+      const meta=broadcastBrand(this);
+      if(arguments.length===0)throw new TypeError('BroadcastChannel message is required');
+      if(meta.closed)throw new DOMException('BroadcastChannel is closed','InvalidStateError');
+      if(meta.origin!==broadcastOrigin())throw new DOMException('BroadcastChannel document origin changed','SecurityError');
+      const recipients=[];
+      for(const ref of broadcastRefs){
+        const receiver=ref.deref();
+        if(!receiver){broadcastRefs.delete(ref);continue;}
+        const other=broadcastBrand(receiver);
+        if(receiver!==this&&!other.closed&&other.origin===meta.origin&&other.name===meta.name)recipients.push(receiver);
+      }
+      if(recipients.length&&broadcastQueue.length>=8)throw new DOMException('BroadcastChannel pending queue limit exceeded','QuotaExceededError');
+      // One clone at send time invokes sender getters only once, even
+      // when there are no recipients. No transfer list is supported.
+      const data=codec.clone(message);
+      // Getters may close channels or recursively post during serialization.
+      // Recheck capacity on the final append; an outer post cannot exceed it.
+      const live=recipients.filter(receiver=>!broadcastBrand(receiver).closed);
+      if(live.length){
+        if(broadcastQueue.length>=8)throw new DOMException('BroadcastChannel pending queue limit exceeded','QuotaExceededError');
+        broadcastQueue.push({data,origin:meta.origin,recipients:live});
+      }
+    }
+    close(){
+      const meta=broadcastBrand(this);
+      if(meta.closed)return;
+      meta.closed=true;
+      broadcastRefs.delete(meta.ref);broadcastRoots.delete(this);broadcastCollected.unregister(this);
+      for(let i=broadcastQueue.length-1;i>=0;i--){
+        const item=broadcastQueue[i];item.recipients=item.recipients.filter(receiver=>receiver!==this);
+        if(!item.recipients.length)broadcastQueue.splice(i,1);
+      }
+    }
+  }
+  for(const type of ['message','messageerror'])Object.defineProperty(BroadcastChannel.prototype,'on'+type,{configurable:true,enumerable:true,
+    get(){broadcastBrand(this);return this._onHandlers?.[type]||null;},
+    set(fn){broadcastBrand(this);setHandlerImpl(this,type,fn);refreshBroadcast(this);}});
+  Object.defineProperty(BroadcastChannel.prototype,Symbol.toStringTag,{value:'BroadcastChannel',configurable:true});
+  globalThis.BroadcastChannel=BroadcastChannel;
+  codec.addRejectedBrand(value=>broadcastState.has(value));
+  function pumpBroadcast(){
+    const item=broadcastQueue.shift();
+    if(!item)return 0;
+    let delivered=0;
+    for(const receiver of item.recipients){
+      const meta=broadcastBrand(receiver);
+      if(meta.closed||meta.origin!==broadcastOrigin())continue;
+      let event;
+      try{event=new MessageEvent('message',{data:codec.clone(item.data),origin:item.origin});}
+      catch(_){event=new MessageEvent('messageerror',{origin:item.origin});}
+      try{broadcastDispatch.call(receiver,event);}catch(error){console.error('BroadcastChannel listener failed:',String(error));}
+      finally{refreshBroadcast(receiver);}
+      delivered++;
+    }
+    return delivered;
+  }
+
+  function installDedicatedWorkers(codec,bootstrapCode,canonical,docAddress,verifyEntry,sourceGateway,allowed=()=>true) {
+    const create=globalThis.__stasisNativeWorkerCreate,send=globalThis.__stasisNativeWorkerSend;
+    const step=globalThis.__stasisNativeWorkerStep,take=globalThis.__stasisNativeWorkerTake;
+    const counts=globalThis.__stasisNativeWorkerQueueCounts;
+    const terminate=globalThis.__stasisNativeWorkerTerminate,exists=globalThis.__stasisNativeWorkerExists;
+    const workerList=new Map(),brands=new WeakMap();
+      class Worker extends EventTarget {
     constructor(scriptURL,options={}){
       super();
       const type=options?.type??'classic';
       if(type!=='classic'&&type!=='module')throw new TypeError('Invalid worker type');
       if(options?.credentials&&options.credentials!=='same-origin'&&options.credentials!=='omit')throw new DOMException('Worker credentials mode unsupported','NotSupportedError');
+      if(!allowed())throw new DOMException('Worker creation disabled in this frame','SecurityError');
       const url=canonical(scriptURL,docAddress());
-      sameOrigin(url,docAddress());
+      verifyEntry(url);
       let text;
       if(url.startsWith('blob:')){
-        const read=blobRead();if(typeof read!=='function')throw new DOMException('Blob worker URLs are unavailable','NetworkError');
+        const read=globalThis.__stasisReadBlobWorker;if(typeof read!=='function')throw new DOMException('Blob worker URLs are unavailable','NetworkError');
         text=read(url);
       }else{try{text=sourceGateway(url,url);}catch(error){throw new DOMException(String(error?.message||error),'NetworkError');}}
       if(typeof text!=='string')throw new DOMException('Worker script unavailable','NetworkError');
@@ -509,18 +615,28 @@
     terminate(){const state=brands.get(this);if(!state)throw new TypeError('Illegal invocation');terminate(state.id);workerList.delete(state.id);}
   }
   for(const type of ['message','messageerror','error'])Object.defineProperty(Worker.prototype,'on'+type,{configurable:true,enumerable:true,get(){return this._onHandlers?.[type]||null;},set(fn){setHandlerImpl(this,type,fn);}});
-  globalThis.Worker=Worker;
+  Object.defineProperty(globalThis,'Worker',{value:Worker,writable:true,configurable:true});
   if(typeof globalThis.structuredClone!=='function')globalThis.structuredClone=codec.clone;
   let pumping=false;
-  function pump(){
+  function pump(pressure=false){
     if(pumping)throw new DOMException('Worker pump is already active','InvalidStateError');
     pumping=true;let fired=0;
     try{
       for(const [id,worker] of [...workerList]) {
         if(!exists(id)){workerList.delete(id);continue;}
-        fired+=step(id);
-        // Deliver at most one outgoing message/error per worker per tick.
-        const item=take(id);
+        // Pressure checkpoints drain already-produced messages first,
+        // without an unrelated timer task in the worker or owner frame.
+        const packed=pressure?counts(id):0;
+        const inbox=packed&255,outbox=packed>>>8;
+        // A full input queue must gain room *before* an owner message
+        // callback can enqueue still more input. Do not deliver outgoing
+        // callbacks during this particular high-inbox pressure step.
+        if(pressure&&inbox>=32&&outbox<96){
+          fired+=step(id,true);
+          continue;
+        }
+        let item=pressure?take(id):null;
+        if(!item){fired+=step(id,pressure);item=take(id);}
         if(item){
           fired++;
           if(item.kind===1)worker.dispatchEvent(new ErrorEvent('error',{message:item.data,filename:brands.get(worker)?.url,cancelable:true}));
@@ -534,16 +650,23 @@
     }finally{pumping=false;}
     return fired;
   }
-  Object.defineProperty(globalThis,'__stasisPumpWorkers',{value:pump});
+  return pump;
+  }
+  const pump=installDedicatedWorkers(codec,bootstrapCode,canonical,docAddress,url=>sameOrigin(url,docAddress()),sourceGateway);
+  Object.defineProperty(globalThis,'__stasisPumpWorkers',{value:()=>pump()});
+  // No timer flood and no concurrent callbacks: host only invokes this
+  // through a fresh eval/checkpoint when native queues are under pressure.
+  let drainPressure=()=>pump(true);
+  Object.defineProperty(globalThis,'__stasisDrainWorkerPressure',{value:()=>drainPressure()});
   const runTimers=globalThis.__stasisRunTimers;
-  const runWithoutChannels=()=>runTimers()+pump();
+  const runWithoutChannels=()=>runTimers()+pump()+pumpBroadcast();
   globalThis.__stasisRunTimers=()=>channels.run(runWithoutChannels);
   // Sandboxed inline browsing contexts. They deliberately use the same
   // bounded native data-only queues as dedicated workers, but the native
   // frame constructor supplies an independent DOM realm, not worker I/O.
   function installFrames(frameDOMSource) {
     if(typeof frameDOMSource!=='string'||globalThis.__stasisFrameWindow)throw new TypeError('invalid iframe bootstrap');
-    const frameCreate=globalThis.__stasisNativeFrameCreate;
+    const frameCreate=globalThis.__stasisNativeFrameCreate,counts=globalThis.__stasisNativeWorkerQueueCounts;
     const frames=new Map(),navigationOverrides=new Map();
     // Embedding callback is a bootstrap-only capability: page scripts
     // cannot call it directly to bypass the snapshot-owned navigation cap.
@@ -554,7 +677,7 @@
     const origin=()=>{try{return new URL(location.href).origin;}catch(_){return 'null';}};
     function sandbox(el){return el.hasAttribute('sandbox')?el.getAttribute('sandbox').toLowerCase().split(/\s+/):null;}
     function supported(el) {
-      if(!el.isConnected||el.ownerDocument!==document)return false;
+      if(!el.isConnected||el.ownerDocument!==document||navigationOverrides.get(el)?.blank)return false;
       if(el.hasAttribute('srcdoc'))return el.hasAttribute('sandbox')&&!sandbox(el).includes('allow-same-origin');
       return typeof resolveDocument==='function'&&el.hasAttribute('src')&&!!el.getAttribute('src').trim();
     }
@@ -577,7 +700,7 @@
       let u;try{u=new URLCtor(t);if(u.origin==='null')throw new Error();}catch(_){throw new DOMException('Invalid target origin','SyntaxError');}
       return u.origin===target&&target!=='null';
     }
-    function frameRealmBootstrap(makeCodec,html,scriptAllowed,parentOrigin,installChannels,capture,frameURL,frameOrigin,viewport) {
+    function frameRealmBootstrap(makeCodec,html,scriptAllowed,parentOrigin,installChannels,capture,frameURL,frameOrigin,viewport,installWorkers,workerSource,installNetwork,installBlob) {
       const codec=makeCodec(), post=globalThis.__stasisWorkerPost;
       const report=globalThis.__stasisWorkerFail, unhandled=globalThis.__stasisTakeUnhandledRejections;
       // No native resolver, broker or host functions (other than pure layout
@@ -608,11 +731,12 @@
       // grant same-origin storage (even within its own isolated DOM).
       Object.defineProperties(globalThis,{
         localStorage:{get:deny,configurable:false},sessionStorage:{get:deny,configurable:false},
-        fetch:{value:()=>Promise.reject(new DOMException('Frame network disabled','SecurityError'))},
-        XMLHttpRequest:{value:class{constructor(){deny();}}},Worker:{value:class{constructor(){deny();}}},
         SharedWorker:{value:class{constructor(){deny();}}},WebSocket:{value:class{constructor(){deny();}}}
       });
       Object.defineProperty(document,'cookie',{get:deny,set:deny});
+      // Pure JS data constructors and object URLs. The isolated initializer
+      // has no broker endpoints, and Blob's HTTP fallback remains denied.
+      installNetwork(false,true,lookupDataResponse);installBlob(true);
       function selfTarget(target){
         if(target&&typeof target==='object')target=target.targetOrigin??'/';
         const t=String(target??'/');
@@ -629,6 +753,10 @@
         constructor(type,options={}){super(type,options);this.data=Object.prototype.hasOwnProperty.call(options,'data')?options.data:null;this.origin=options.origin||'';this.source=options.source||null;this.ports=options.ports||Object.freeze([]);this.lastEventId='';}
       }
       globalThis.MessageEvent=MessageEvent;
+      class ErrorEvent extends Event {
+        constructor(type,options={}){super(type,options);this.message=String(options.message||'');this.filename=String(options.filename||'');this.lineno=0;this.colno=0;this.error=options.error??null;}
+      }
+      globalThis.ErrorEvent=ErrorEvent;
       const channels=installChannels(codec,true);
       Object.defineProperty(globalThis,'onmessage',{configurable:true,get(){return globalThis._onHandlers?.message||null;},set(fn){setHandlerImpl(globalThis,'message',fn);}});
       globalThis.CustomElementRegistry=class CustomElementRegistry {};
@@ -643,6 +771,65 @@
       // closure is local to this context; no user host callback is copied.
       let parserResults=null,immediateResults=[],finished=false,allowContentScript=scriptAllowed,startupTurns=0;
       Object.defineProperty(globalThis,'__stasisFrameScriptAllowed',{get:()=>allowContentScript});
+      const assets=Object.freeze(Object.assign(Object.create(null),capture?.resources||{}));
+      const extraCapture=globalThis.__stasisFrameWorkerResources||{};
+      const workerAssets=Object.freeze(Object.assign(Object.create(null),extraCapture.workers||{}));
+      const dataAssets=Object.freeze(Object.assign(Object.create(null),extraCapture.data||{}));
+      if(!Reflect.deleteProperty(globalThis,'__stasisFrameWorkerResources'))throw new Error('frame worker source initialization failed');
+      const responseHeaders=new Set(['cache-control','content-language','content-type','expires','last-modified','pragma']);
+      let dataReads=0,dataBytes=0;
+      function lookupDataResponse(raw,mode){
+        if(!capture||!allowContentScript||++dataReads>128)return null;
+        let address;
+        try {
+          if(typeof raw!=='string'||!raw.startsWith('https:'))return null;
+          address=__stasisModuleAddress(raw,frameURL);
+          if(new URL(address).protocol!=='https:')return null;
+        }catch(_){return null;}
+        if(!Object.prototype.hasOwnProperty.call(dataAssets,address))return null;
+        const item=dataAssets[address],same=frameOrigin!=='null'&&new URL(address).origin===frameOrigin;
+        if(!same&&(mode==='same-origin'||(item.allowOrigin!=='*'&&item.allowOrigin!==frameOrigin)))return null;
+        // Per-frame cumulative serialized response-byte budget and attempt
+        // count are in the snapshot; no fresh host query is authorized.
+        if(dataBytes+item.bodyBase64.length>32*1024*1024)return null;
+        dataBytes+=item.bodyBase64.length;
+        return {url:address,type:same?'basic':'cors',headers:same?item.headers:item.headers.filter(([key])=>responseHeaders.has(key)),bodyBase64:item.bodyBase64};
+      }
+      function approvedWorkerSource(url){
+        return Object.prototype.hasOwnProperty.call(workerAssets,url)?workerAssets[url]:
+               Object.prototype.hasOwnProperty.call(assets,url)?assets[url]:null;
+      }
+      const frameCanonical=(value,base)=>String(value).startsWith('blob:')?String(value):__stasisModuleAddress(value,base);
+      const tupleOrigin=capture?new URL(frameURL).origin:'null';
+      function verifyEntry(url) {
+        if(url.startsWith('blob:')){
+          if(!url.startsWith('blob:'+frameOrigin+'/'))deny();
+          return;
+        }
+        if(!capture||new URL(url).origin!==tupleOrigin)deny();
+      }
+      function capturedSource(entry,url){
+        verifyEntry(entry);
+        if(url.startsWith('blob:'))return null;
+        return approvedWorkerSource(url);
+      }
+      function normalizeWorker(entry,referrer,spec,classic){
+        verifyEntry(entry);
+        if(String(spec)===entry)return entry;
+        const base=classic?entry:referrer;
+        if(base.startsWith('blob:')&&!/^[A-Za-z][A-Za-z0-9+.-]*:/.test(spec))throw new TypeError('Relative imports from blob workers are unsupported');
+        const url=classic?__stasisModuleAddress(spec,base):__stasisModuleURL(spec,base);
+        if(!classic&&new URL(url).origin!==tupleOrigin)deny();
+        if(typeof approvedWorkerSource(url)!=='string')deny();
+        return url;
+      }
+      Object.defineProperties(globalThis,{
+        __stasisWorkerNormalizeGateway:{value:(entry,referrer,spec)=>normalizeWorker(entry,referrer,spec,false)},
+        __stasisWorkerSourceGateway:{value:capturedSource},
+        __stasisWorkerClassicNormalizeGateway:{value:(entry,referrer,spec)=>normalizeWorker(entry,referrer,spec,true)},
+        __stasisWorkerClassicSourceGateway:{value:capturedSource}
+      });
+      const pumpWorkers=installWorkers(codec,workerSource,frameCanonical,()=>capture?document.baseURI:frameURL,verifyEntry,capturedSource,()=>allowContentScript);
       function control(kind,data){codec.send(post,[],{kind,data},undefined);}
       function finishExternal(){
         if(finished||!parserResults)return;
@@ -680,7 +867,6 @@
         const inertTree=globalThis.__stasisNativeLayout(html,null,{inertHTML:true});
         const hasCsp=(function has(n){return n.kind==='element'&&n.name.toLowerCase()==='meta'&&(n.attributes||[]).some(([k,v])=>k.toLowerCase()==='http-equiv'&&v.toLowerCase()==='content-security-policy')||(n.children||[]).some(has);})(inertTree);
         allowContentScript=scriptAllowed&&!hasCsp;
-        const assets=Object.freeze(Object.assign(Object.create(null),capture.resources||{}));
         const styles=Object.freeze(Object.assign(Object.create(null),capture.stylesheets||{}));
         function source(url){return Object.prototype.hasOwnProperty.call(assets,url)?assets[url]:null;}
         Object.defineProperty(globalThis,'__stasisResolveModuleSource',{value:source});
@@ -730,12 +916,13 @@
           let received;try{received=codec.readPacket(graph);}catch(_){dispatchEvent(new MessageEvent('messageerror'));return;}
           dispatchEvent(new MessageEvent('message',{...received,origin:parentOrigin,source:parentProxy}));
         }},
+        __stasisWorkerPressureTick:{value:()=>pumpWorkers(true)>0},
         __stasisWorkerTick:{value:()=>{
           for(const item of unhandled().rejections){
             const e=new Event('unhandledrejection',{cancelable:true});e.reason=item.reason;e.promise=item.promise;
             if(dispatchEvent(e))report(String(item.reason),false);
           }
-          const did=channels.run(()=>__stasisRunTimers())>0;if(capture)finishExternal();return did;
+          const did=channels.run(()=>__stasisRunTimers()+pumpWorkers())>0;if(capture)finishExternal();return did;
         }},
         __stasisFrameStart:{value:()=>{
           // Parser-produced scripts do not execute on arbitrary DOM insert;
@@ -768,7 +955,7 @@
     }
     function start(el) {
       const inline=el.hasAttribute('srcdoc'),tokens=sandbox(el);
-      let html=el.getAttribute('srcdoc'),capture=null,frameURL='about:srcdoc',frameOrigin='null',viewport=null;
+      let html=el.getAttribute('srcdoc'),capture=null,workerResources='{"workers":{},"data":{}}' ,frameURL='about:srcdoc',frameOrigin='null',viewport=null;
       let hasScript=tokens===null||tokens.includes('allow-scripts');
       if(inline){if(html.length>512*1024)throw new DOMException('Inline frame exceeds source limit','QuotaExceededError');}
       else{
@@ -778,7 +965,9 @@
         const parsed=new URLCtor(url),fragment=parsed.hash;
         capture=resolveDocument(url);
         if(!capture||typeof capture.html!=='string'||typeof capture.url!=='string'||typeof capture.origin!=='string'||capture.url!==url.replace(/#.*$/,'')||capture.origin!==new URLCtor(capture.url).origin)throw new DOMException('Iframe document not approved','SecurityError');
-        if(JSON.stringify(capture).length>512*1024)throw new DOMException('External iframe capture exceeds limit','QuotaExceededError');
+        const {workerResources:approvedWorkers,responseResources:approvedData,...ordinaryCapture}=capture;
+        if(JSON.stringify(ordinaryCapture).length>512*1024)throw new DOMException('External iframe capture exceeds limit','QuotaExceededError');
+        workerResources=JSON.stringify({workers:approvedWorkers||{},data:approvedData||{}});
         // The host helper returns the canonical no-fragment document URL
         // and tuple origin after validating the exact authorized response.
         frameURL=capture.url+fragment;frameOrigin=tokens!==null&&!tokens.includes('allow-same-origin')?'null':capture.origin;
@@ -788,20 +977,55 @@
         // Do not duplicate HTML bytes in the bootstrap source.
         capture={resources:capture.resources||{},stylesheets:capture.stylesheets||{}};
       }
-      const boot=frameDOMSource+'\n;('+frameRealmBootstrap.toString()+')('+makeCloneCodec.toString()+','+JSON.stringify(html)+','+JSON.stringify(hasScript)+','+JSON.stringify(origin())+','+installMessageChannels.toString()+','+JSON.stringify(capture)+','+JSON.stringify(frameURL)+','+JSON.stringify(frameOrigin)+','+JSON.stringify(viewport)+');';
-      const id=frameCreate(frameURL,'__stasisFrameStart()',boot,false);
+      const boot=frameDOMSource+'\n;('+frameRealmBootstrap.toString()+')('+makeCloneCodec.toString()+','+JSON.stringify(html)+','+JSON.stringify(hasScript)+','+JSON.stringify(origin())+','+installMessageChannels.toString()+','+JSON.stringify(capture)+','+JSON.stringify(frameURL)+','+JSON.stringify(frameOrigin)+','+JSON.stringify(viewport)+','+installDedicatedWorkers.toString()+','+JSON.stringify(bootstrapCode)+','+__stasisInstallNetworkRealm.toString()+','+__stasisInstallBlobRealm.toString()+');';
+      const id=frameCreate(frameURL,'__stasisFrameStart()',boot,false,workerResources);
       const frame={id,sig:signature(el),loaded:false,external:!inline,origin:frameOrigin,url:frameURL};
-      frame.proxy=Object.freeze(Object.assign(Object.create(null),{
+      const proxy=Object.assign(Object.create(null),{
         postMessage(value,target='/',transfer=undefined) {
           if(frames.get(el)!==frame||!supported(el)||frame.sig!==signature(el))return;
           if(targetMatches(target,frame.origin,origin()))codec.send(send,[id],value,typeof target==='object'?target:transfer);
         }
-      }));
+      });
+      if(frame.external){
+        // Cross-origin WindowProxy exposes a write-only replace operation.
+        // It never discloses the child's address, DOM or arbitrary methods.
+        // about:blank is an inert retirement (no new realm/I/O); all HTTPS
+        // destinations pass through the existing exact host capture policy.
+        proxy.location=Object.freeze(Object.assign(Object.create(null),{
+          replace(value){
+            if(frames.get(el)!==frame||!supported(el)||frame.sig!==signature(el))return;
+            const text=String(value);
+            if(text==='about:blank')navigationOverrides.set(el,{blank:true});
+            else navigationOverrides.set(el,{url:externalURL(text,document.baseURI)});
+            retire(el,true);
+          }
+        }));
+      }
+      frame.proxy=Object.freeze(proxy);
       frames.set(el,frame);
       return frame;
     }
+    // An approved connected iframe exposes its message endpoint as soon as
+    // author code reads contentWindow, even between assigning src and the
+    // first frame task. Libraries retain this exact proxy to compare
+    // MessageEvent.source. Only trusted bootstrap runs now; author scripts,
+    // messages and load/error events are still delivered by the frame pump.
+    const starting=new Set(),IFrame=globalThis.HTMLIFrameElement;
+    function ensureFrame(el) {
+      if(!(el instanceof IFrame)||!supported(el))return null;
+      let frame=frames.get(el);
+      if(frame&&frame.sig!==signature(el)){retire(el);frame=null;}
+      if(frame)return frame;
+      if(frames.size+starting.size>=maxFrames||starting.has(el))return null;
+      starting.add(el);
+      try{return start(el);}
+      catch(error){
+        frame={id:0,sig:signature(el),proxy:null,loaded:false,bootstrapError:String(error)};
+        frames.set(el,frame);return frame;
+      }finally{starting.delete(el);}
+    }
     Object.defineProperties(globalThis,{
-      __stasisFrameWindow:{value:el=>{const f=frames.get(el);return f&&supported(el)&&f.sig===signature(el)?f.proxy:null;}},
+      __stasisFrameWindow:{value:el=>ensureFrame(el)?.proxy||null},
       // IDs, not content or a general realm evaluator. Trusted host
       // embedders can inspect/evaluate a live frame through a WASM export.
       __stasisFrameIds:{value:()=>Array.from(frames,([el,f])=>({id:f.id,title:el.getAttribute('title'),loaded:f.loaded})).filter(f=>f.id)},
@@ -811,23 +1035,39 @@
           for(const el of new Set([...frames.keys(),...navigationOverrides.keys()]))if(record.removedNodes.some(n=>n===el||n.contains?.(el)))retire(el);
       }}
     });
-    function pumpFrames(){
+    function pumpFrames(pressure=false){
       let fired=0;
-      for(const el of navigationOverrides.keys())if(!supported(el))navigationOverrides.delete(el);
+      for(const el of navigationOverrides.keys())if(!el.isConnected||el.ownerDocument!==document)navigationOverrides.delete(el);
       for(const [el,f] of frames){
         if(!supported(el)||f.sig!==signature(el)){retire(el);continue;}
         if(f.id&&!exists(f.id)){if(f.external){f.id=0;f.proxy=null;f.loaded=false;el.dispatchEvent(new Event('error'));}else retire(el);}
       }
-      for(const el of document.querySelectorAll('iframe')){
+      if(!pressure)for(const el of document.querySelectorAll('iframe')){
         if(!supported(el)||frames.has(el)||frames.size>=maxFrames)continue;
-        try{start(el);}catch(error){frames.set(el,{id:0,sig:signature(el),proxy:null,loaded:false});el.dispatchEvent(new Event('error'));console.error('iframe bootstrap failed:',String(error));}
+        ensureFrame(el);
       }
       for(const [el,f] of [...frames]){
-        if(!f.id||frames.get(el)!==f)continue;
-        fired+=step(f.id);
-        if(!f.external&&!f.loaded&&exists(f.id)){f.loaded=true;el.dispatchEvent(new Event('load'));}
         if(frames.get(el)!==f)continue;
-        const item=take(f.id);
+        if(!pressure&&f.bootstrapError!==undefined){
+          const error=f.bootstrapError;delete f.bootstrapError;fired++;
+          el.dispatchEvent(new Event('error'));console.error('iframe bootstrap failed:',error);
+          continue;
+        }
+        if(!f.id)continue;
+        const packed=pressure?counts(f.id):0;
+        const inbox=packed&255,outbox=packed>>>8;
+        if(pressure&&inbox>=32&&outbox<96){
+          const didStep=step(f.id,true);fired+=didStep;
+          if(!f.external&&!f.loaded&&exists(f.id)&&didStep){f.loaded=true;el.dispatchEvent(new Event('load'));}
+          continue;
+        }
+        let item=pressure?take(f.id):null;
+        if(!item){
+          const didStep=step(f.id,pressure);fired+=didStep;
+          if(!f.external&&!f.loaded&&exists(f.id)&&(!pressure||didStep)){f.loaded=true;el.dispatchEvent(new Event('load'));}
+          if(frames.get(el)!==f)continue;
+          item=take(f.id);
+        }
         if(item){fired++;
           if(item.kind===1){el.dispatchEvent(new Event('error'));console.error('iframe execution failed:',item.data);}
           else{
@@ -859,6 +1099,8 @@
     // wrapper already schedules at most one main port task per turn.
     const run=globalThis.__stasisRunTimers;
     globalThis.__stasisRunTimers=()=>run()+pumpFrames();
+    const drain=drainPressure;
+    drainPressure=()=>drain()+pumpFrames(true);
   }
   Object.defineProperty(globalThis,'__stasisInstallFrames',{value:installFrames});
 })();

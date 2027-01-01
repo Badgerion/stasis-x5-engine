@@ -56,3 +56,20 @@ fn rejection_diagnostics_survive_snapshot_and_exclude_handled_promises() {
     assert_eq!(r.eval("__stasisTakeUnhandledRejections().rejections.map(x=>[x.promise===p,x.reason.message])").unwrap(),json!([[true,"persist"]]));
     assert_eq!(r.eval("__stasisTakeUnhandledRejections().rejections.length").unwrap(),json!(0));
 }
+
+#[test]
+fn host_response_limit_rejects_oversized_json_and_preserves_engine() {
+    use std::sync::atomic::{AtomicUsize,Ordering};
+    let calls=std::sync::Arc::new(AtomicUsize::new(0));
+    let captured=calls.clone();
+    let host=host_table(vec![
+        ("tooLarge".into(),std::sync::Arc::new(move |_|{captured.fetch_add(1,Ordering::Relaxed);Ok(serde_json::json!("x".repeat(64*1024*1024)))})),
+        ("small".into(),std::sync::Arc::new(|_|Ok(serde_json::json!(42)))),
+    ]);
+    let mut engine=create_engine(host,system_clock()).unwrap();
+    let error=engine.eval("tooLarge()").unwrap_err();
+    assert!(error.message.contains("host response size invalid"),"{error}");
+    assert_eq!(calls.load(Ordering::Relaxed),1);
+    assert!(!engine.poisoned());
+    assert_eq!(engine.eval("small()").unwrap(),serde_json::json!(42));
+}

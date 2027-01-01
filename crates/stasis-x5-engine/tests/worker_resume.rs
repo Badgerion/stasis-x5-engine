@@ -146,3 +146,27 @@ fn local_message_channel_queue_cross_node_rust_node() {
     "#,&[b.to_str().unwrap()]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn bounded_worker_pressure_preserves_microtask_order_in_rust_after_checkpoint() {
+    let clock:Clock=Arc::new(||0.0);
+    let mut e=create_engine(host_table(vec![]),clock.clone()).unwrap();
+    setup(&mut e);
+    e.eval(r#"
+        __stasisRegisterModules({'./pressure.js':"onmessage=({data})=>{postMessage([data,'direct']);Promise.resolve().then(()=>postMessage([data,'microtask']));}"},location.href);
+        globalThis.events=[];globalThis.w=new Worker('./pressure.js');w.onmessage=e=>events.push(e.data);
+        for(let i=0;i<80;i++)w.postMessage(i);
+    "#).unwrap();
+    assert_eq!(e.eval("events.length").unwrap(),json!(0));
+    let snapshot=e.snapshot_full();e.dispose();
+    let mut r=restore_engine(&[&snapshot],None,host_table(vec![]),clock).unwrap();
+    let work=r.tick().unwrap().as_i64().unwrap();
+    assert!(work>1&&work<=18,"bounded pressure checkpoints: {work}");
+    for _ in 0..220 {
+        if r.eval("events.length").unwrap()==json!(160){break;}
+        r.tick().unwrap();
+    }
+    let expected:Vec<_>=(0..80).flat_map(|i|[json!([i,"direct"]),json!([i,"microtask"])]).collect();
+    assert_eq!(r.eval("events").unwrap(),json!(expected));
+    assert_eq!(r.eval("typeof stasis_worker_pressure").unwrap(),json!("undefined"));
+}

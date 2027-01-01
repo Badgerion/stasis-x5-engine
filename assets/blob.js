@@ -1,6 +1,6 @@
 // Snapshot-local binary objects and object URLs, with no host file/socket
 // authority. The URL registry and immutable bytes live inside guest memory.
-(() => {
+function __stasisInstallBlobRealm(isolated) {
   'use strict';
   const MAX_BLOB = 16 * 1024 * 1024;
   const MAX_URL_BYTES = 32 * 1024 * 1024;
@@ -91,7 +91,7 @@
   function createObjectURL(blob) {
     const state = ownBytes(blob);
     if (urls.size >= MAX_URLS || retainedBytes + state.bytes.length > MAX_URL_BYTES) throw quota();
-    const origin = String(globalThis.location?.origin || 'null');
+    const origin = String(isolated ? globalThis.origin : (globalThis.location?.origin || 'null'));
     const url = 'blob:' + origin + '/' + uuid();
     urls.set(url,blob);retainedBytes += state.bytes.length;
     return url;
@@ -208,4 +208,5 @@
     configurable:true,enumerable:true,get(){return this._onHandlers?.[type]||null;},set(fn){setHandlerImpl(this,type,fn);}
   });
   Object.defineProperty(globalThis,'FileReader',{value:FileReader,writable:true,configurable:true});
-})();
+}
+__stasisInstallBlobRealm();

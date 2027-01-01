@@ -31,3 +31,24 @@ test('SVG anchor interface reflects animated href/target and persists actual nod
   try{assert.deepEqual(r.eval("[a===document.getElementById('a'),a.href.animVal,a.target.animVal,a instanceof SVGAElement]"),[true,'/changed','_blank',true])}finally{r.dispose()}
  }finally{e.dispose()}
 });
+
+test('UnicodeSets restrictions are scoped to character classes, including real JSONPath punctuation',async()=>{
+  const e=await createEngine({pool:false});
+  const cases=String.raw`(()=>{
+    const slice=/^(-?\d*):(-?\d*):?(-?\d*)$/v;
+    const delimiters=/;;;|;;/gv;
+    const a=slice.exec('-3:8:2');
+    return [a?.slice(1), ';a;;;b;;'.match(delimiters), /[a-z]/v.test('m'), /[a&&[a-b]]/v.test('a'), /[a&&[a-b]]/v.test('b')]
+  })()`;
+  const expected=Function('return '+cases)();
+  assert.deepEqual(e.eval(cases),expected);
+  for(const invalid of ['[;;]','[a-]','[()]','[!!]']){
+    assert.throws(()=>new RegExp(invalid,'v'),SyntaxError);
+    assert.throws(()=>e.eval('new RegExp('+JSON.stringify(invalid)+',"v")'),/SyntaxError/);
+  }
+  e.eval('globalThis.re=/;;;|;;/gv;re.lastIndex=2');
+  const snap=e.snapshotFull();e.dispose();
+  const r=await restoreEngine(snap,{pool:false});
+  assert.deepEqual(r.eval("[re.lastIndex,re.exec(';;a;;;')?.[0],re.lastIndex]"),[2,';;;',6]);
+  assert.deepEqual(r.eval(cases),expected);r.dispose();
+});

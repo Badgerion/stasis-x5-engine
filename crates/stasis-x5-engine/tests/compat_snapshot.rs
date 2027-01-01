@@ -140,3 +140,29 @@ fn rust_pool_repeated_warmup_and_abandoned_leases_respect_capacity() {
     next.dispose();
     assert_eq!(pool.stats().idle,1);
 }
+
+#[test]
+fn guest_outer_memory_ceiling_is_enforced_and_restore_reauthorizes_size() {
+    const MIB:usize=1024*1024;
+    let low=GuestResourceLimits{max_guest_memory_bytes:16*MIB,..Default::default()};
+    let high=GuestResourceLimits{max_guest_memory_bytes:64*MIB,..Default::default()};
+    let mut small=create_engine_with_limits(host(),system_clock(),low).unwrap();
+    assert!(small.eval("globalThis.large=new ArrayBuffer(32*1024*1024); true").is_err());
+    if !small.poisoned(){assert_eq!(small.dirty_pages().1*PAGE_SIZE,16*MIB);}
+    small.dispose();
+    let mut large=create_engine_with_limits(host(),system_clock(),high).unwrap();
+    assert_eq!(large.eval("globalThis.large=new ArrayBuffer(32*1024*1024); large.byteLength").unwrap(),json!(32*MIB));
+    let snapshot=large.snapshot_full();
+    assert!(decode_header(&snapshot).unwrap().memory_size>16*MIB);
+    assert_eq!(restore_engine_with_limits(&[&snapshot],None,host(),system_clock(),low).err().unwrap().code,"guest-memory-limit");
+    let mut restored=restore_engine_with_limits(&[&snapshot],None,host(),system_clock(),high).unwrap();
+    assert_eq!(restored.eval("large.byteLength").unwrap(),json!(32*MIB));
+    assert!(restored.eval("globalThis.second=new ArrayBuffer(64*1024*1024); true").is_err());
+    if !restored.poisoned(){assert!(restored.dirty_pages().1*PAGE_SIZE<=64*MIB);}
+    let pool=Pool::new_with_limits(1,host(),system_clock(),None,low).unwrap();
+    pool.warmup(1).unwrap();
+    let mut a=pool.fork().unwrap();
+    let mut b=pool.fork().unwrap(); // cold fallback must also honor policy
+    assert!(a.eval("new ArrayBuffer(32*1024*1024)").is_err());
+    assert!(b.eval("new ArrayBuffer(32*1024*1024)").is_err());
+}

@@ -106,3 +106,87 @@ test('default-denied frame, stable cold restore, self navigation, stale proxy, a
    const proc=spawnSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8',timeout:30000});assert.equal(proc.status,0,proc.stderr);
  }finally{e.dispose();rmSync(dir,{recursive:true,force:true})}
 });
+
+test('approved frame contentWindow is available before startup; captured source identity and pending lifecycle survive a cold restore',async()=>{
+  const calls=[];
+  const host=frameHost(url=>{calls.push(url);return capture(url,html);});
+  const dir=mkdtempSync(join(tmpdir(),'stasis-frame-early-proxy-'));
+  const e=await createEngine({pool:false,host});
+  try{
+    setup(e);
+    // Real browser libraries such as Sandpack retain contentWindow directly
+    // after assigning src. No pump (or manually manufactured proxy) occurs.
+    e.eval(`globalThis.current=document.createElement('iframe');document.body.append(current);frameList.push(current);
+      current.src=${JSON.stringify(child)};
+      globalThis.earlyProxy=current.contentWindow;
+      globalThis.earlyEvents=[];
+      current.onload=()=>earlyEvents.push('load');
+      addEventListener('message',ev=>{if(ev.source===earlyProxy)earlyEvents.push(ev.data)});
+    `);
+    assert.equal(e.eval('earlyProxy!==null&&earlyProxy===current.contentWindow'),true);
+    assert.deepEqual(e.eval('earlyEvents'),[]);
+    assert.equal(e.eval('__stasisFrameIds()[0].loaded'),false);
+    assert.deepEqual(calls,[child]);
+    // A failed getter neither exposes a proxy nor dispatches synchronous
+    // author-visible error events. Repeated reads cannot reauthorize it.
+    e.eval(`globalThis.denied=makeFrame('https://blocked.example/');
+      globalThis.deniedError=0;denied.onerror=()=>deniedError++;
+    `);
+    assert.deepEqual(e.eval('[denied.contentWindow,denied.contentWindow,deniedError]'),[null,null,0]);
+    assert.deepEqual(calls,[child]);
+    const file=join(dir,'snapshot.bin');writeFileSync(file,e.snapshotFull());
+    const script=`import fs from 'node:fs';import assert from 'node:assert/strict';
+      import {restoreEngine,frameResolverHostEntry} from ${JSON.stringify(new URL('../src/index.js',import.meta.url).href)};
+      let calls=0;const host=frameResolverHostEntry([],u=>{calls++;throw Error('unapproved')});
+      const e=await restoreEngine(fs.readFileSync(${JSON.stringify(file)}),{pool:false,host});
+      assert.equal(e.eval('earlyProxy===current.contentWindow'),true);
+      assert.deepEqual(e.eval('earlyEvents'),[]);
+      for(let i=0;i<8;i++)e.tick();
+      assert.equal(e.eval('earlyEvents.some(x=>x.ready===true)'),true);
+      assert.equal(e.eval('earlyEvents.includes("load")'),true);
+      assert.equal(e.eval('deniedError'),1);
+      assert.equal(calls,0);
+      e.eval('earlyProxy.postMessage("later","https://child.example")');
+      for(let i=0;i<6;i++)e.tick();
+      assert.equal(e.eval('earlyEvents.some(x=>x.data==="later"&&x.count===1)'),true);
+      assert.equal(e.eval('earlyProxy===current.contentWindow'),true);
+      e.dispose();`;
+    const proc=spawnSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8',timeout:30000});
+    assert.equal(proc.status,0,proc.stderr);
+  }finally{e.dispose();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('external parent WindowProxy supports write-only replace and inert about:blank retirement',async()=>{
+ const calls=[];
+ const e=await createEngine({pool:false,host:frameHost(url=>{calls.push(url);return capture(url,html)})});
+ try{
+   setup(e);e.eval(`globalThis.current=makeFrame(${JSON.stringify(child)});globalThis.firstProxy=current.contentWindow`);
+   assert.deepEqual(e.eval('[typeof firstProxy.location.replace,typeof firstProxy.location.href,typeof firstProxy.document]'),
+     ['function','undefined','undefined']);
+   pump(e);
+   e.eval(`firstProxy.location.replace(${JSON.stringify(next)})`);
+   assert.equal(e.eval('current.contentWindow!==firstProxy'),true);
+   assert.equal(e.eval("current.getAttribute('src')"),child);
+   pump(e);
+   assert.deepEqual(calls,[child,next]);
+   assert.equal(e.evalFrame(e.eval('__stasisFrameIds()[0].id'),'document.URL'),next);
+   e.eval(`globalThis.secondProxy=current.contentWindow;
+     firstProxy.location.replace('about:blank'); // stale capability cannot retire the new realm
+   `);
+   assert.equal(e.eval('secondProxy===current.contentWindow'),true);
+   e.eval("secondProxy.location.replace('about:blank')");
+   assert.equal(e.eval('current.contentWindow'),null);
+   pump(e);
+   assert.deepEqual(e.eval('__stasisFrameIds()'),[]);
+   assert.deepEqual(calls,[child,next]);
+   e.eval(`current.src=${JSON.stringify(child)};globalThis.thirdProxy=current.contentWindow`);
+   assert.equal(e.eval('thirdProxy!==null&&thirdProxy!==secondProxy'),true);
+   pump(e);
+   assert.deepEqual(calls,[child,next,child]);
+   assert.throws(()=>e.eval("thirdProxy.location.replace('javascript:alert(1)')"),/Only explicitly approved HTTPS|Unsupported module URL/);
+   e.eval("thirdProxy.location.replace('https://blocked.example/')");
+   assert.equal(e.eval('current.contentWindow'),null);pump(e);
+   assert.deepEqual(calls,[child,next,child]);
+   assert.equal(e.eval("events.at(-1)[0]"),'error');
+ }finally{e.dispose();}
+});

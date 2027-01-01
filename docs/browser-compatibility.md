@@ -50,3 +50,85 @@ rejections or step errors. Snapshot 1,908,830 bytes, restore 141 ms in one
 local observation. JS Paint and OpenStreetMap progress beyond their jQuery
 startup errors but have subsequent independent browser API gaps. This is
 not full site parity or a complete DOM Level 2 implementation.
+
+## Scoped selectors and top-level window relationships
+
+The selector matcher carries the actual scoping root through compound,
+child/descendant and sibling selectors, along with simple selector-list
+pseudos. `:scope > [data-region-item]` selects real direct children
+of the calling element, not unrelated descendants. Element `matches()`
+and `closest()` retain the original element as their scoping root;
+document queries use the document element. DocumentFragment and shadow
+roots can act as virtual anchors without exposing nodes beyond their
+own tree. This extends the selector subset, not all Selectors Level 4.
+
+The top-level page now has accurate window relationships:
+`parent === window`, `top === window` and `frameElement === null`.
+These aliases are installed only in the main guest during bootstrap;
+an isolated child has its own data-message parent/top proxy, with no
+parent DOM access. The native frame bootstrap continues to own that
+realm's relationships.
+
+The earlier Excalidraw regression when enabling the aliases was real:
+its responsive toolbar repeatedly tried to collapse items because its
+`:scope > [data-region-item]` query returned nothing and consequently
+never populated its actual size cache. Chromium-compatible scoped
+matching fixes the underlying DOM behavior rather than altering the
+application or making its top-level context appear to be an iframe.
+
+The actual deployed Excalidraw rectangle gate passed again with all
+three real top-level aliases enabled, on the compact native layout
+implementation. Its scene grew from zero to one rectangle, and the
+bitmap hash changed from 1096359365 to 1159367205; the 7,822,750-byte
+snapshot restored in a fresh process with exactly the latter hash and
+then painted a second rectangle (hash 687001334, scene count two).
+There were no script, step, or promise-rejection errors. The observed
+2,538ms restore under concurrent test load used the optional native
+helper built from the same layout sources; this is a feature-level
+proof, not a performance benchmark. The regression also has focused
+selector and isolated-frame identity tests.
+
+JS Paint's unmodified public modules initially stopped at undefined
+`frameElement` and `parent`. With the real aliases, 52 of 53 captured
+scripts ran; the actual application mounted its sixteen tools, main
+canvas, untitled document and New history. The remaining synchronous
+startup error then moved to the real zoom initialization
+(`set_magnification` in its functions.js, line 413), which calls
+`Element.scrollBy({left,top,behavior:'instant'})`. Element relative
+scrolling now uses the existing native geometry-derived clamping and
+preserves scroll offsets and child bounding rectangles through
+restoration. Smooth scroll animation is not implemented.
+
+The app's default circular Pencil brushes use WebGL even for some
+small masks: its real pass-through/constant-color shaders rasterize
+triangles and line strips, then copy the framebuffer to a 2D canvas.
+A software one-pixel Line-tool workflow is a separate, smaller real
+interaction; it does not prove the WebGL brush or full graphics parity.
+
+The real deployed JS Paint software Line workflow now passes on the
+same compact native layout sources and with the relative-scroll fix:
+all 53 captured upstream scripts completed successfully. The test
+dismissed one genuine WebGL-unavailable dialog via the app's OK button,
+selected the actual Line toolbar control, and dispatched pointer
+down/move/up through the real interaction surface at its native canvas
+coordinates. On a 683×384 white canvas, the first segment painted 37
+black pixels and added one real Line history node; its bitmap hash
+changed from 1758328773 to 1984731660. The 7,380,795-byte snapshot
+restored in a different process at 2,550ms (single observation under
+test load) with the exact original canvas object, geometry, history
+and hash. A second distinct stroke added another 37 black pixels,
+changed the hash to 1354814853 and advanced history to two; both
+sampled segment pixels were black. No script, step or unhandled
+rejection errors were present.
+
+This is a **software Line interaction pass**. The app explicitly
+reported unsupported WebGL, and asynchronous startup/brush-preview
+timers are left pending, not discarded or counted as settled. The
+generic five-tick boot probe performed over 116 consecutive native
+relayouts in its first checkpoint on this capture; this gate instead
+acts when the original app module and initialized document are ready,
+as the actual Line handler is synchronous. Full Pencil/WebGL rendering,
+startup resource efficiency and other JS Paint tools remain separate
+work. Reproduce with `sh bench/realworld/run-expanded.sh paint`
+using an expanded timeout appropriate to actual capture/layout load;
+the observed proof used the optional same-source native layout helper.

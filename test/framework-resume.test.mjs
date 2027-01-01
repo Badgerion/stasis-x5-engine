@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { build } from 'esbuild';
 import { compile } from 'svelte/compiler';
-import { createEngine, NetworkPolicy } from '../src/index.js';
+import { createEngine, NetworkPolicy, moduleResolverHostEntry } from '../src/index.js';
 
 // Actual production distributions, not reimplementations of their component engines.
 // Each app holds private reactive state, a pending fetch closure, and live geometry.
@@ -110,3 +110,69 @@ for (const framework of Object.keys(sources)) {
     }finally{tab.dispose();rmSync(dir,{recursive:true,force:true});}
   });
 }
+
+// Genuine React SSR with a lazy component behind a dehydrated Suspense
+// boundary. The real dynamic-script load starts in the next host process;
+// the pending promise, React retry scheduler, and SSR node identities survive.
+test('React selective hydration resumes a pending external lazy script in a new process',{timeout:30000},async()=>{
+  const React=(await import('react')).default;
+  const {renderToString}=await import('react-dom/server');
+  const h=React.createElement;
+  const html='<div id="root">'+renderToString(h('section',null,
+    h('button',{id:'outer'},'Outer'),
+    h(React.Suspense,{fallback:h('p',null,'Waiting')},h('button',{id:'inner'},'Count 0'))
+  ))+'</div>';
+  const source=`
+    import React,{Suspense,lazy} from 'react';
+    import {hydrateRoot} from 'react-dom/client';
+    globalThis.React=React;
+    const h=React.createElement;
+    const Lazy=lazy(()=>new Promise((resolve,reject)=>{
+      const script=document.createElement('script');
+      script.src='/lazy.js';
+      script.onload=()=>resolve({default:globalThis.LazyChild});
+      script.onerror=reject;
+      document.head.append(script);
+    }));
+    function App(){return h('section',null,h('button',{id:'outer'},'Outer'),
+      h(Suspense,{fallback:h('p',null,'Waiting')},h(Lazy)));}
+    hydrateRoot(document.getElementById('root'),h(App));`;
+  const code=(await build({
+    stdin:{contents:source,resolveDir:process.cwd()},
+    bundle:true,minify:true,define:{'process.env.NODE_ENV':'"production"'},
+    platform:'browser',format:'iife',write:false
+  })).outputFiles[0].text;
+  const dir=mkdtempSync(join(tmpdir(),'stasis-selective-hydration-'));
+  const file=join(dir,'snapshot.bin');
+  let earlyCalls=0;
+  const engine=await createEngine({pool:false,host:moduleResolverHostEntry(()=>{earlyCalls++;return null;})});
+  try{
+    engine.loadNativeDocument(html);
+    engine.runScripts([], 'https://example.test/');
+    engine.eval(`globalThis.innerOriginal=document.querySelector('#inner');
+      globalThis.outerOriginal=document.querySelector('#outer');
+      globalThis.errors=[];console.error=(...args)=>errors.push(args.map(String))`);
+    engine.eval(code);
+    const pending=()=>engine.eval(`({
+      outer:Object.keys(outerOriginal).some(k=>k.startsWith('__reactFiber$')),
+      inner:Object.keys(innerOriginal).some(k=>k.startsWith('__reactFiber$')),
+      dynamicScript:!!document.querySelector('script[src="/lazy.js"]')
+    })`);
+    // The external loader is intentionally unbound until restoration;
+    // stop when React queues the new script but before the next task.
+    for(let i=0;i<20&&!pending().dynamicScript;i++){
+      engine.tick();
+      await new Promise(r=>setTimeout(r,10));
+    }
+    assert.deepEqual(pending(),{outer:true,inner:false,dynamicScript:true});
+    assert.equal(earlyCalls,0);
+    writeFileSync(file,engine.snapshotFull());engine.dispose();
+    const child=spawnSync(process.execPath,[fileURLToPath(new URL('./react-hydration-child.mjs',import.meta.url)),file],
+      {encoding:'utf8',timeout:20000});
+    assert.equal(child.status,0,child.stderr||child.stdout||String(child.error));
+    const result=JSON.parse(child.stdout.trim());
+    assert.notEqual(result.pid,process.pid);
+    assert.deepEqual({...result,pid:undefined},{pid:undefined,calls:['https://example.test/lazy.js'],
+      outer:true,same:true,hydrated:true,label:'Count 1'});
+  }finally{engine.dispose();rmSync(dir,{recursive:true,force:true});}
+});

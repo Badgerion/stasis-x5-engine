@@ -26,6 +26,14 @@ export { NetworkPolicy } from './network.js';
 export const HOST_TABLE_VERSION = 2;
 export const BASE_VERSION = 2;
 export const ENGINE_ABI = 'guest-wasm-quickjs-2';
+const DEFAULT_GUEST_MEMORY = 16 * 1024 * 1024;
+function guestMemoryLimit(options = {}) {
+  const bytes = options.maxGuestMemoryBytes ?? MAX_SNAPSHOT_MEMORY_BYTES;
+  if (!Number.isSafeInteger(bytes) || bytes < DEFAULT_GUEST_MEMORY ||
+      bytes > MAX_SNAPSHOT_MEMORY_BYTES || bytes % 65536)
+    throw new RangeError('maxGuestMemoryBytes must be page-aligned between 16 MiB and 2 GiB');
+  return bytes;
+}
 const NESTED_WASM_DEFAULT_MEMORY = 16 * 1024 * 1024;
 const NESTED_WASM_MAX_MEMORY = 64 * 1024 * 1024;
 function nestedWasmMemoryLimit(options = {}) {
@@ -40,6 +48,7 @@ function authorizeNestedWasmRestore(inst, options) {
     throw new StasisSnapshotError('nested-wasm-memory-policy-mismatch','snapshot nested Wasm memory policy does not match supplied host authorization');
 }
 const INTERNAL_HOST = ['__stasisNow', '__stasisNativeLayout', '__stasisRandomBytes'];
+const MAX_HOST_BRIDGE_BYTES = 64 * 1024 * 1024;
 const here = dirname(fileURLToPath(import.meta.url));
 
 let cachedWasm = null;
@@ -85,20 +94,36 @@ function secureRandomBytes(length, ...extra) {
 async function makeInstance(slot, options = {}) {
   let memory = null;
   let cache = null;
+  const maxGuestMemoryBytes=guestMemoryLimit(options);
+  const wasmBytes=guestWasmBytes(options);
+  const module=await WebAssembly.compile(wasmBytes);
+  const importedMemory=WebAssembly.Module.imports(module).some(i=>i.module==='env' && i.name==='memory' && i.kind==='memory');
+  if (!importedMemory && maxGuestMemoryBytes!==MAX_SNAPSHOT_MEMORY_BYTES)
+    throw new StasisSnapshotError('guest-memory-policy', 'guest binary does not support host-selected memory ceiling');
+  if (importedMemory) memory=new WebAssembly.Memory({initial:DEFAULT_GUEST_MEMORY/65536,maximum:maxGuestMemoryBytes/65536});
   const imports = {
     env: {
+      ...(importedMemory?{memory}:{}),
       stasis_now: () => slot.clock(),
       stasis_host_call: (seq, id, argsPtr, argsLen, outPtr, outCap) => {
+        if (!memory || argsLen < 0 || outCap < 0 || argsLen > MAX_HOST_BRIDGE_BYTES) return -1;
         if (cache && cache[0] === seq && cache[2] === (slot._gen || 0)) {
           const bytes = cache[1];
           if (outCap > 0) {
             const n = Math.min(outCap, bytes.length);
+            cache = null;
+            if (outPtr < 0 || outPtr + n > memory.buffer.byteLength) return -1;
             new Uint8Array(memory.buffer, outPtr, n).set(bytes.subarray(0, n));
             return n;
           }
           return bytes.length;
         }
-        const args = JSON.parse(Buffer.from(memory.buffer, argsPtr, argsLen).toString('utf8') || '[]');
+        cache = null;
+        if (outCap !== 0 || argsPtr < 0 || argsPtr + argsLen > memory.buffer.byteLength) return -1;
+        let args;
+        try { args = JSON.parse(Buffer.from(memory.buffer, argsPtr, argsLen).toString('utf8') || '[]'); }
+        catch { return -1; }
+        if (!Array.isArray(args)) return -1;
         const names = Object.keys(slot.host || {}).sort();
         const fn = id === -2 ? secureRandomBytes : id === -1 ? (slot.layoutProvider || slot.defaultLayoutProvider || nativeLayout) : slot.host[names[id]];
         let result;
@@ -107,7 +132,13 @@ async function makeInstance(slot, options = {}) {
           const v = fn(...args);
           result = v === undefined ? { u: 1 } : { v };
         } catch (e) { result = { e: String((e && e.message) || e) }; }
-        const bytes = Buffer.from(JSON.stringify(result), 'utf8');
+        let json;
+        try { json = JSON.stringify(result); }
+        catch { json = '{"e":"host result is not JSON serializable"}'; }
+        // Native guest also enforces this bound. Check before allocating a
+        // second UTF-8 copy or retaining the response in a host cache.
+        if (Buffer.byteLength(json) > MAX_HOST_BRIDGE_BYTES) return -1;
+        const bytes = Buffer.from(json, 'utf8');
         cache = [seq, bytes, slot._gen || 0];
         return bytes.length;
       },
@@ -141,7 +172,9 @@ async function makeInstance(slot, options = {}) {
       proc_exit: code => { throw new Error(`guest proc_exit(${code})`); },
     },
   };
-  const { instance } = await WebAssembly.instantiate(guestWasmBytes(options), imports);
+  const instance = await WebAssembly.instantiate(module, imports);
+  if (importedMemory && instance.exports.memory!==memory)
+    throw new StasisSnapshotError('guest-memory-policy','guest does not export the policy-bound memory');
   memory = instance.exports.memory;
   const ex = instance.exports;
   if (ex._initialize) ex._initialize();
@@ -167,7 +200,7 @@ async function makeInstance(slot, options = {}) {
   // Same reserved host name, ID and registration order as native Rust.
   register('__stasisNativeLayout', -1);
   register('__stasisRandomBytes', -2);
-  return { instance, memory, ex, fingerprint: guestFingerprint(options), wasmBytes: guestWasmBytes(options), clearHostCache: () => { cache = null; } };
+  return { instance, memory, ex, fingerprint: guestFingerprint(options), wasmBytes, maxGuestMemoryBytes, clearHostCache: () => { cache = null; } };
 }
 
 const baseCache = new Map();
@@ -253,10 +286,34 @@ class Engine {
     if (status !== 0 || envelope.e) throw new Error(`guest error: ${envelope.e || 'guest error'}`);
     return envelope.u ? undefined : envelope.v;
   }
-  tick() { return this.eval('__stasisRunTimers()'); }
+  tick() {
+    this._assertUsable();
+    // Preserve a real microtask checkpoint between worker tasks. Running
+    // multiple native callbacks inside a single guest eval would reorder
+    // promise jobs. The trusted export never runs guest code; old custom
+    // Wasm images without it keep their original single-tick behavior.
+    const pressure=this._inst.ex.stasis_worker_pressure;
+    if(typeof pressure!=='function')return this.eval('__stasisRunTimers()');
+    let budget=8,extra=0;
+    const drain=()=>{
+      while(budget>0&&pressure()>=32){
+        budget--;
+        const worked=this.eval('__stasisDrainWorkerPressure()');
+        if(!Number.isSafeInteger(worked)||worked<=0)break;
+        extra+=worked;
+      }
+    };
+    drain();
+    // A full mailbox must obtain headroom before new main-page timers
+    // can enqueue more work. Return a bounded pressure-only turn rather
+    // than raising quotas or invoking worker callbacks reentrantly.
+    if(extra>0&&pressure()>=64)return extra;
+    const normal=this.eval('__stasisRunTimers()');drain();
+    return extra?extra+(Number(normal)||0):normal;
+  }
   loadNativeDocument(html, { viewport, stylesheets = {} } = {}) {
     this._assertUsable();
-    const tree = (this._slot.layoutProvider || this._slot.defaultLayoutProvider || nativeLayout)(String(html), viewport, { stylesheets, nativeTransferred:false });
+    const tree = (this._slot.layoutProvider || this._slot.defaultLayoutProvider || nativeLayout)(String(html), viewport, { stylesheets, nativeTransferred:false, compactStyles:true });
     return this.eval('globalThis.__stasisLoadTransfer('+JSON.stringify(tree)+')');
   }
   registerModules(sources, base) {
@@ -336,7 +393,7 @@ class Engine {
   }
   async restore(bytesOrChain, options = {}) {
     this._assertUsable();
-    return restoreEngine(bytesOrChain, { host: this._host, clock: this._slot.clock, layoutProvider: this._slot.layoutProvider, wasmBytes: this._inst.wasmBytes, nestedWasmMemoryBytes:this._inst.ex.stasis_nested_wasm_memory_limit(), ...options });
+    return restoreEngine(bytesOrChain, { host: this._host, clock: this._slot.clock, layoutProvider: this._slot.layoutProvider, wasmBytes: this._inst.wasmBytes, maxGuestMemoryBytes:this._inst.maxGuestMemoryBytes, nestedWasmMemoryBytes:this._inst.ex.stasis_nested_wasm_memory_limit(), ...options });
   }
   dispose() {
     if (this._disposed) return;
@@ -436,7 +493,7 @@ export function compactChain(bytesOrChain, { host = {} } = {}) {
   return bytes;
 }
 
-function checkHeaders(chain, host, fingerprint = guestFingerprint()) {
+function checkHeaders(chain, host, fingerprint = guestFingerprint(), memoryLimit = MAX_SNAPSHOT_MEMORY_BYTES) {
   if (!chain.length) throw new StasisSnapshotError('empty-chain', 'snapshot chain is empty');
   if (chain.length > MAX_CHAIN_ARTIFACTS) throw new StasisSnapshotError('chain-too-deep', 'snapshot chain contains too many artifacts');
   for (const bytes of chain) {
@@ -448,6 +505,8 @@ function checkHeaders(chain, host, fingerprint = guestFingerprint()) {
     if (!Number.isSafeInteger(h.memorySize) || h.memorySize < MEMORY_BYTES ||
         h.memorySize > MAX_SNAPSHOT_MEMORY_BYTES || h.memorySize % 65536)
       throw new StasisSnapshotError('size-mismatch', 'invalid declared guest Wasm memory size');
+    if (h.memorySize > memoryLimit)
+      throw new StasisSnapshotError('guest-memory-limit', 'snapshot exceeds supplied guest memory ceiling');
   }
   const first=decodeHeader(chain[0]), last=decodeHeader(chain.at(-1));
   if (first.kind==='base' && chain.slice(1).some(bytes=>decodeHeader(bytes).baseVersion!==first.baseVersion))
@@ -457,6 +516,7 @@ function checkHeaders(chain, host, fingerprint = guestFingerprint()) {
 
 export async function restoreEngine(bytesOrChain, { host = {}, clock = () => Date.now(), base = null, pool, ...options } = {}) {
   nestedWasmMemoryLimit(options);
+  const memoryLimit=guestMemoryLimit(options);
   let chain = Array.isArray(bytesOrChain) ? [...bytesOrChain] : [bytesOrChain];
   if (base && chain.length === 1 && decodeHeader(chain[0]).kind === 'pagediff') {
     if (decodeHeader(chain[0]).baseId !== snapshotId(base)) {
@@ -464,7 +524,7 @@ export async function restoreEngine(bytesOrChain, { host = {}, clock = () => Dat
     }
     chain = [base, chain[0]];
   }
-  const { first } = checkHeaders(chain, host, guestFingerprint(options));
+  const { first } = checkHeaders(chain, host, guestFingerprint(options),memoryLimit);
   const engineBase = first.kind === 'base' ? baseInfoFromBytes(chain[0]) : null;
   let memory;
   if (engineBase && chain.length === 1) memory = Buffer.from(engineBase.memory);
@@ -512,7 +572,7 @@ function overwrite(inst, memory, slot) {
 let defaultPool = null;
 export function setDefaultPool(pool) { defaultPool = pool || null; }
 export function getDefaultPool() { return defaultPool; }
-const MEMORY_BYTES = 16 * 1024 * 1024;
+const MEMORY_BYTES = DEFAULT_GUEST_MEMORY;
 function percentile(samples, q) {
   if (!samples.length) return null;
   const sorted = [...samples].sort((a, b) => a - b);
@@ -533,7 +593,7 @@ export class StasisPool {
       created: 0, evicted: 0, disposedInstances: 0, restores: 0, pooledRestores: 0,
       checkoutSamplesMs: [], restoreSamplesMs: [] };
   }
-  _key(host, options, size = MEMORY_BYTES) { return hostTableHash(host) + ":" + guestFingerprint(options) + ":" + size; }
+  _key(host, options, size = MEMORY_BYTES) { return hostTableHash(host) + ":" + guestFingerprint(options) + ":" + size + ":" + guestMemoryLimit(options); }
   _idleCount() { return [...this._buckets.values()].reduce((a, b) => a + b.length, 0); }
   _assertOpen() { if (this._disposed) throw new Error('pool disposed'); }
   _reserve(size) {

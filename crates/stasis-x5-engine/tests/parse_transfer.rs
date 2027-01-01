@@ -341,3 +341,22 @@ fn guest_declarative_shadow_via_innerhtml() {
     );
     assert_eq!(e.eval("document.querySelector('template') === null").unwrap(), json!(true));
 }
+
+#[test]
+fn compact_styles_roundtrip_and_host_relayout() {
+    let mut html = format!("<style>body{{--theme:{}}} span{{color:red;display:inline-block;width:40px}}</style><div>", "abc".repeat(600));
+    for _ in 0..100 { html.push_str("<span>word</span>"); }
+    html.push_str("</div>");
+    let expanded=parse_html_transfer(&html,true);
+    let mut compact=expanded.clone();
+    compact.compact_styles();
+    assert!(serde_json::to_vec(&compact).unwrap().len() < serde_json::to_vec(&expanded).unwrap().len()/3);
+    let mut e=create_engine(no_host(),system_clock()).unwrap();
+    e.eval(&load_transfer_js(&compact)).unwrap();
+    assert_eq!(e.eval("globalThis.a=document.querySelector('span');globalThis.b=a.nextElementSibling; [a.offsetWidth,getComputedStyle(a).getPropertyValue('--theme').length,a._computedStyle===b._computedStyle&&Object.isFrozen(a._computedStyle)]").unwrap(),json!([40,1800,true]));
+    e.eval("a.style.width='50px';document.body.style.setProperty('--theme','coral')").unwrap();
+    assert_eq!(e.eval("[a.offsetWidth,b.offsetWidth,getComputedStyle(a).getPropertyValue('--theme')]").unwrap(),json!([50,40,"coral"]));
+    let snap=e.snapshot_full();
+    let mut r=restore_engine(&[&snap],None,no_host(),system_clock()).unwrap();
+    assert_eq!(r.eval("a.style.width='60px';[a.offsetWidth,b.offsetWidth,a===document.querySelector('span'),getComputedStyle(b).getPropertyValue('--theme')]").unwrap(),json!([60,40,true,"coral"]));
+}

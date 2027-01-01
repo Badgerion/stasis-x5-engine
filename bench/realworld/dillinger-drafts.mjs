@@ -8,6 +8,7 @@ import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 import {createEngine,restoreEngine,moduleResolverHostEntry,classicWorkerImportHostEntry,NetworkPolicy} from '../../src/index.js';
+import {createNativeLayoutProvider} from '../../src/native-layout.js';
 
 const phase=process.argv[2]||'freeze',fromDraft=process.argv.includes('--editor-from-draft'),editorMode=fromDraft||process.argv.includes('--editor'),prefix=fromDraft?'editor-after-draft':editorMode?'editor':'draft';
 if(!['freeze','restore'].includes(phase))throw new Error('Expected freeze or restore');
@@ -19,8 +20,24 @@ const result={phase,pid:process.pid,url:page.href,editorMode,modules:[],network:
 const helper=process.env.STASIS_REALWORLD_NATIVE_LAYOUT_HELPER;
 const layoutTimeout=Number(process.env.STASIS_REALWORLD_LAYOUT_TIMEOUT_MS||20000);
 assert.ok(Number.isSafeInteger(layoutTimeout)&&layoutTimeout>=1000&&layoutTimeout<=120000,'invalid optional native helper timeout');
-const layoutProvider=helper?((tree,viewport,extras)=>{const q=spawnSync(helper,[],{input:JSON.stringify([tree,viewport,extras]),maxBuffer:64*1024*1024,timeout:layoutTimeout});if(q.status!==0)throw new Error('native layout helper failed: '+String(q.error||q.stderr));const d=JSON.parse(q.stdout);if(d.e)throw new Error(d.e);return d.v;}):undefined;
+const suppliedLayout=helper?((tree,viewport,extras)=>{const q=spawnSync(helper,[],{input:JSON.stringify([tree,viewport,extras]),maxBuffer:64*1024*1024,timeout:layoutTimeout});if(q.status!==0)throw new Error('native layout helper failed: '+String(q.error||q.stderr));const d=JSON.parse(q.stdout);if(d.e)throw new Error(d.e);return d.v;}):undefined;
 result.layoutProvider=helper?'same-source-native-helper':'portable-native-wasm';
+// Optional measurements of the actual native transfer (not substituted
+// layout). Retain aggregate counts/bytes only, not captured page contents.
+const diagnostics=process.env.STASIS_REALWORLD_LAYOUT_DIAGNOSTIC==='1';
+const stats={calls:0,maxInputBytes:0,maxOutputBytes:0,maxMs:0,totalMs:0,maxPairs:0,maxStyles:0};
+const provider=diagnostics?(suppliedLayout||createNativeLayoutProvider()):suppliedLayout;
+const layoutProvider=diagnostics?((tree,viewport,extras)=>{
+  const start=performance.now();
+  const output=provider(tree,viewport,extras);
+  const ms=Math.round(performance.now()-start), input=Buffer.byteLength(JSON.stringify([tree,viewport,extras])), wire=Buffer.byteLength(JSON.stringify(output));
+  stats.calls++;stats.maxInputBytes=Math.max(stats.maxInputBytes,input);stats.maxOutputBytes=Math.max(stats.maxOutputBytes,wire);
+  stats.maxMs=Math.max(stats.maxMs,ms);stats.totalMs+=ms;
+  stats.maxPairs=Math.max(stats.maxPairs,output.styleTable?.pairs.length||0);stats.maxStyles=Math.max(stats.maxStyles,output.styleTable?.styles.length||0);
+  console.error('native layout',stats.calls,input,wire,ms);
+  return output;
+}):suppliedLayout;
+if(diagnostics){result.layoutStats=stats;result.workerPressure={maxBefore:0,maxAfter:0,pressuredTurns:0};}
 const sources=new Map(manifest.entries.filter(e=>e.src&&e.code).map(e=>[e.src,e.code]));
 const hash=u=>createHash('sha256').update(u).digest('hex');
 function allowed(url){try{const u=new URL(url);return u.protocol==='https:'&&(u.origin===page.origin||(u.origin==='https://cdn.jsdelivr.net'&&u.pathname.startsWith('/npm/monaco-editor@0.55.1/min/vs/')))&&!u.username&&!u.password}catch{return false}}
@@ -45,7 +62,13 @@ const host={
 let engine;
 function pump(){
  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30);
- engine.tick();
+ const pressure=diagnostics&&engine._inst.ex.stasis_worker_pressure;
+ if(typeof pressure==='function'){
+  const before=pressure();result.workerPressure.maxBefore=Math.max(result.workerPressure.maxBefore,before);
+  if(before>=32)result.workerPressure.pressuredTurns++;
+  engine.tick();result.workerPressure.maxAfter=Math.max(result.workerPressure.maxAfter,pressure());
+  if(before>=32)console.error('worker pressure relieved',before,pressure());
+ }else engine.tick();
  const batch=engine.drainNetwork(policy);
  for(const r of batch.requests||[]){
   const observed={url:r.url,sequence:r.sequence,method:r.method};

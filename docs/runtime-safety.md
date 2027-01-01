@@ -32,3 +32,32 @@ The JS pool also bounds its timing samples. Both hosts still allow cold
 fallback when the warm cache is full: a warm-cache byte budget is not a
 strict admission limit for active sessions, and a deployment needs a
 separate active-session resource policy.
+
+### Per-session hard outer memory ceiling
+
+Node accepts `maxGuestMemoryBytes` and Rust accepts
+`GuestResourceLimits { max_guest_memory_bytes, nested_wasm_memory_bytes }`
+with `create_engine_with_limits`, `create_base_image_with_limits`,
+`restore_engine_with_limits` and `Pool::new_with_limits`. The value must
+be a Wasm-page-aligned size between 16 MiB and 2 GiB. The default remains
+2 GiB for backward-compatible workload admission. For budgeted deployments
+choose a lower value based on measured site requirements.
+
+The guest imports its outer linear memory from the host; WebAssembly's
+actual memory type enforces the supplied maximum, not a post-allocation
+heuristic. Wasmtime also installs a store resource limiter. Snapshot
+admission rejects a declared memory image larger than the receiving host's
+ceiling before decompression; a host may restore within a different outer
+ceiling as long as the heap fits and other snapshot policies match. Node
+segregates pooled instances by this maximum and Rust pool and cold
+fallback both obey the same fixed policy. These bounds cover guest linear
+memory, not total host RSS or host callbacks. Host code must still enforce
+overall concurrency, response budgets and hard process deadlines.
+
+The host bridge now checks request and response bounds (64 MiB, matching
+the native guest's existing response ceiling) and guest-memory ranges
+before copying bytes. Rust serializes responses with a bounded writer;
+Node checks UTF-8 length before allocating a second copy. The temporary
+response cache is consumed on delivery, not retained until a later guest
+call. Host callbacks must still bound their own work/returned object size;
+in-process Node JSON serialization is not a hard RSS limit.

@@ -547,6 +547,22 @@ static int eval_context(JSContext *c, const char *code, int len) {
 __attribute__((export_name("stasis_eval")))
 int stasis_eval(const char *code, int len) { return eval_context(ctx,code,len); }
 
+/* Trusted embedder-only queue pressure. It reports no messages, realm IDs
+   or data, and never runs JS. The host may schedule additional bounded
+   eval checkpoints to service pending queues before new main-page work.
+   Existing message/byte/realm quotas remain unchanged. */
+__attribute__((export_name("stasis_worker_pressure")))
+int stasis_worker_pressure(void) {
+    unsigned pressure=0;
+    for(unsigned i=0;i<WORKER_COUNT_MAX;i++){
+        WorkerState *w=&worker_slots[i];
+        if(!w->id)continue;
+        if(w->inbox.count>pressure)pressure=w->inbox.count;
+        if(w->outbox.count>pressure)pressure=w->outbox.count;
+    }
+    return (int)pressure;
+}
+
 /* Trusted embedding entry only. No page or frame JS receives this function.
    Restrict context IDs to actual live frames, not dedicated workers. */
 __attribute__((export_name("stasis_eval_frame")))

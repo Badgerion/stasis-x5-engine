@@ -1123,8 +1123,8 @@ static int get_class_atom(REParseState *s, REStringList *cr,
     case '^':
     case '`':
     case '~':
-        if (s->unicode_sets && p[1] == c) {
-            /* forbidden double characters */
+        if (inclass && s->unicode_sets && p[1] == c) {
+            /* forbidden double characters only inside a class set */
             return re_parse_error(s, "invalid class set operation in regular expression");
         }
         goto normal_char;
@@ -1138,8 +1138,8 @@ static int get_class_atom(REParseState *s, REStringList *cr,
     case '/':
     case '-':
     case '|':
-        if (s->unicode_sets) {
-            /* invalid characters in unicode sets */
+        if (inclass && s->unicode_sets) {
+            /* invalid characters only inside a UnicodeSets class */
             return re_parse_error(s, "invalid character in class in regular expression");
         }
         goto normal_char;

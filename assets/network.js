@@ -2,11 +2,11 @@
 // is stored in the guest. The embedder drains requests, persists the
 // leased checkpoint and durable operation ledger, then performs I/O and
 // explicitly delivers the result. Promise resolvers are guest heap data.
-function __stasisInstallNetworkRealm(workerRealm) {
+function __stasisInstallNetworkRealm(workerRealm,isolatedRealm,capturedLookup) {
   'use strict';
   const MAX_BODY = 1024 * 1024, MAX_RESPONSE = 4 * MAX_BODY, MAX_PENDING = 32, MAX_HEADERS = 64;
   const pending = new Map(), cancellations = [];
-  let nextId = 1, documentBase = workerRealm ? String(globalThis.__stasisWorkerEntryURL) : 'about:blank', documentScope = null;
+  let nextId = 1, documentBase = workerRealm ? String(globalThis.__stasisWorkerEntryURL) : isolatedRealm ? String(globalThis.location.href) : 'about:blank', documentScope = null;
   let workersEnabled = false;
   const workerSubmit=workerRealm?globalThis.__stasisWorkerNetworkSubmit:null;
   const workerCancel=workerRealm?globalThis.__stasisWorkerNetworkCancel:null;
@@ -656,6 +656,29 @@ function __stasisInstallNetworkRealm(workerRealm) {
 
   Object.assign(globalThis, {Headers,Request,Response,ReadableStream,DecompressionStream,AbortSignal,AbortController,XMLHttpRequest,fetch:requestFetch});
   Object.assign(globalThis,{TextEncoder,TextDecoder});
+  if(isolatedRealm) {
+    const deny=()=>{throw new DOMException('This isolated realm has no ambient external I/O','SecurityError');};
+    globalThis.fetch=(input,options)=>Promise.resolve().then(()=>{
+      if(typeof capturedLookup!=='function')throw new DOMException('Frame network disabled','SecurityError');
+      let req;try{req=new Request(input,options);}catch(_){return deny();}
+      req.signal.throwIfAborted();
+      if(req.method!=='GET'||req.credentials==='include'||req._bytes!==null||Array.from(req.headers).length)deny();
+      const value=capturedLookup(req.url,req.mode);
+      if(!value)deny();
+      const binary=atob(value.bodyBase64);
+      if(binary.length>MAX_BODY)deny();
+      const bytes=new Uint8Array(binary.length);
+      for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);
+      // Capture stores decoded bytes. Each Response receives an independent
+      // body and header copy, without any native broker or lease.
+      const r=Object.create(Response.prototype);
+      Object.assign(r,{status:200,statusText:'OK',headers:new Headers(value.headers),_bytes:bytes,
+        url:value.url,redirected:false,type:value.type,bodyUsed:false});
+      return r;
+    });
+    globalThis.XMLHttpRequest=class {constructor(){deny();}};
+    return;
+  }
   // The worker realm only receives its private result delivery primitive.
   // It cannot configure/drain/complete other routes in the page broker.
   if(workerRealm) {
