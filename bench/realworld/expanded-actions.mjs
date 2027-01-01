@@ -13,7 +13,7 @@ export function state(e,name){
  codemirror:`({ready:typeof editor!=='undefined'&&!!editor?.getValue,value:typeof editor!=='undefined'&&editor?.getValue?editor.getValue():null,history:typeof editor!=='undefined'&&editor?.historySize?editor.historySize():null,rendered:document.querySelectorAll('.CodeMirror-code .CodeMirror-line').length})`,
  stopwatch:`({app:document.querySelector('#app')?.textContent.trim().slice(0,1000),buttons:Array.from(document.querySelectorAll('#app button')).map(x=>[x.textContent.trim(),x.className])})`,
  paint:`({canvas:Array.from(document.querySelectorAll('canvas')).map(c=>[c.width,c.height,c.className]),title:document.title,menus:document.querySelectorAll('[role=menuitem]').length})`,
- osm:`({map:document.querySelector('#map')?.className,zoom:Array.from(document.querySelectorAll('.leaflet-control-zoom a')).map(n=>n.title),tiles:document.querySelectorAll('.leaflet-tile').length})`,
+ osm:`(()=>{const map=document.querySelector('#map'),control=map?.querySelector('[aria-label="Zoom In"]'),hash=location.hash,parts=hash.match(/^#map=(\\d+)\\/([^/]+)\\/([^&]+)/);return {map:map?.className,zoom:parts?Number(parts[1]):null,center:parts?parts.slice(2):null,hash,control:!!control,tileUrls:Array.from(map?.querySelectorAll('.leaflet-tile')||[]).map(n=>n.getAttribute('src')).filter(Boolean).sort(),mapIdentity:!!globalThis.__osmMapOriginal&&__osmMapOriginal===map,controlIdentity:!!globalThis.__osmControlOriginal&&__osmControlOriginal===control}})()`,
  mermaid:`({editor:document.querySelectorAll('.monaco-editor,.cm-editor').length,svg:document.querySelectorAll('svg').length,textarea:document.querySelectorAll('textarea').length})`,
  markdown:`({editor:document.querySelectorAll('.monaco-editor,.cm-editor,.ace_editor').length,editable:document.querySelectorAll('[contenteditable=true],textarea').length,text:document.body.textContent.slice(0,250)})`,
  json:`({editor:document.querySelectorAll('.jse-main,.cm-editor,.ace_editor,.monaco-editor').length,editable:document.querySelectorAll('[contenteditable=true],textarea').length,text:document.body.textContent.slice(0,250)})`
@@ -60,6 +60,17 @@ export function action(e,name,second,pump){
   e.eval(`editor.replaceRange(${JSON.stringify(value)},{line:0,ch:0});editor.setCursor({line:1,ch:0})`);
   pump(2);return {before,after:state(e,name),adapter:'public CodeMirror API'};
  }
+ if(name==='osm'){
+  const before=state(e,name);
+  if(!before.control||!Number.isInteger(before.zoom)||!before.tileUrls.length)return {why:'real map or zoom control did not mount',before};
+  const clicked=e.eval(`(()=>{const map=document.querySelector('#map'),button=map?.querySelector('[aria-label="Zoom In"]');
+   if(!button)return false;if(!${second}){globalThis.__osmMapOriginal=map;globalThis.__osmControlOriginal=button;}
+   button.click();return true})()`);
+  // The original Leaflet handler drives the map, hash and tile selection.
+  // No private map object is substituted and no remote editing is invoked.
+  pump(12);
+  return {clicked,before,after:state(e,name)};
+ }
  if(name==='stopwatch'){
   return e.eval(`(()=>{const btn=Array.from(document.querySelectorAll('#app button')).find(b=>${second?'/lap|split/i':'/^start$/i'}.test(b.textContent.trim()));if(!btn)return {why:'requested actual stopwatch button missing'};btn.click();return {button:btn.textContent.trim()}})()`);
  }
@@ -73,6 +84,14 @@ export function outcome(name,f,r){
  if(!a||!b||!c||JSON.stringify(a)!==JSON.stringify(b))return false;
  if(name==='sqljs')return !!(r.editorIdentity&&a.resultSets?.some(t=>JSON.stringify(t.rows)==='["stasis_total","20"]')&&c.resultSets?.some(t=>!a.resultSets.some(old=>old.id===t.id)&&JSON.stringify(t.rows)==='["stasis_total","42"]')&&!a.error&&!c.error);
  if(name==='sqlite')return !!(a.output?.split(/\r?\n/).some(l=>l.trim()==='20')&&c.output?.split(/\r?\n/).some(l=>l.trim()==='42')&&f.action?.sql&&r.action?.sql);
+ if(name==='osm'){
+   const matchingTiles=x=>x?.tileUrls?.length>=4&&x.tileUrls.every(u=>{try{return new URL(u).pathname.startsWith('/'+x.zoom+'/')}catch(_){return false}});
+   const first=f.action?.before;
+   return !!(f.action?.clicked&&r.action?.clicked&&first?.control&&first.zoom+1===a.zoom&&a.zoom+1===c.zoom&&
+     JSON.stringify(first.center)===JSON.stringify(a.center)&&JSON.stringify(a.center)===JSON.stringify(c.center)&&
+     matchingTiles(a)&&matchingTiles(c)&&JSON.stringify(a.tileUrls)!==JSON.stringify(c.tileUrls)&&a.mapIdentity&&r.preActionState.mapIdentity&&
+     r.preActionState.controlIdentity&&c.mapIdentity&&c.controlIdentity);
+ }
  if(name==='2048')return !!(a.game&&c.game&&f.action?.key&&r.action?.key&&JSON.stringify(a.game)!==JSON.stringify(c.game)&&a.tiles.length&&c.tiles.length&&JSON.stringify(a.tiles)!==JSON.stringify(c.tiles));
  if(name==='lit'&&!(a.style?.fontSize==='24px'&&a.style.paddingLeft==='60px'&&a.style.width>0&&a.style.height>0&&a.style.adopted>0&&c.style?.fontSize==='24px'&&c.style.paddingLeft==='60px'&&c.style.width>0))return false;
  if(name==='backbone'||name==='lit')return a.items?.some(t=>t.includes('Stasis local first task'))&&c.items?.some(t=>t.includes('Stasis local first task'))&&c.items?.some(t=>t.includes('Stasis local second task'))&&c.checkboxes?.[0]===true;

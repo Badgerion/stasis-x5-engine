@@ -3,7 +3,7 @@
 function __stasisInstallNestedWasmRealm() {
   const compileNative=globalThis.__stasisWasmCompile,metadataNative=globalThis.__stasisWasmMetadata,instantiateNative=globalThis.__stasisWasmInstantiate;
   const call=globalThis.__stasisWasmCall,buffer=globalThis.__stasisWasmBuffer,grow=globalThis.__stasisWasmGrow,globalValue=globalThis.__stasisWasmGlobal;
-  const funcRef=globalThis.__stasisWasmFuncRef,tableNative=globalThis.__stasisWasmTable;
+  const funcRef=globalThis.__stasisWasmFuncRef,funcArity=globalThis.__stasisWasmFuncArity,tableNative=globalThis.__stasisWasmTable;
   if(typeof compileNative!=='function')return;
   const modules=new WeakMap(),instances=new WeakMap(),memoryHandles=new WeakMap(),globalHandles=new WeakMap(),tableHandles=new WeakMap(),functionHandles=new WeakMap(),functionCaches=new WeakMap(),token={};
   class CompileError extends Error {constructor(m){super(m);this.name='CompileError';}}
@@ -36,7 +36,9 @@ function __stasisInstallNestedWasmRealm() {
   function wrapFunc(handle,ref){
     let cache=functionCaches.get(handle);if(!cache)functionCaches.set(handle,cache=new Map());
     if(!cache.has(ref)){
-      const fn=function(...args){try{return call(handle,0x80000000+ref,args);}catch(err){throw translateError(err);}};
+      const index=0x80000000+ref;
+      const fn=(...args)=>{try{return call(handle,index,args);}catch(err){throw translateError(err);}};
+      Object.defineProperty(fn,'length',{value:funcArity(handle,index),configurable:true});
       functionHandles.set(fn,{handle,ref});cache.set(ref,fn);
     }
     return cache.get(ref);

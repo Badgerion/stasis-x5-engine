@@ -116,3 +116,33 @@ fn worker_source_and_io_cannot_cross_main_origin_or_host_boundary() {
     assert_eq!(e.eval("results").unwrap(),json!([["NotSupportedError","TypeError","undefined"]]));
     assert_eq!(*calls.lock().unwrap(),vec![format!("{URL}worker.js")]);
 }
+
+#[test]
+fn local_message_channel_queue_cross_node_rust_node() {
+    let dir=std::env::temp_dir().join(format!("stasis-channel-interop-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a=dir.join("js-to-rust.bin");let b=dir.join("rust-to-js.bin");
+    node(r#"
+       import {createEngine} from './src/index.js';import fs from 'node:fs';import assert from 'node:assert/strict';
+       const e=await createEngine({clock:()=>12345,pool:false});
+       e.eval("globalThis.started=new MessageChannel;globalThis.paused=new MessageChannel;globalThis.log=[];globalThis.saved=started.port2;started.port2.onmessage=e=>log.push([Array.from(e.data),e.target===saved]);paused.port2.addEventListener('message',e=>log.push(e.data));globalThis.buf=new Uint8Array([42]);started.port1.postMessage(buf,[buf.buffer]);paused.port1.postMessage('paused')");
+       assert.deepEqual(e.eval('[buf.byteLength,log.length]'),[0,0]);
+       fs.writeFileSync(process.argv[1],e.snapshotFull());e.dispose();
+    "#,&[a.to_str().unwrap()]);
+    let bytes=std::fs::read(&a).unwrap();
+    let mut r=restore_engine(&[&bytes],None,host_table(vec![]),Arc::new(||0.0)).unwrap();
+    tick(&mut r,2);
+    assert_eq!(r.eval("log").unwrap(),json!([[[42],true]]));
+    r.eval("paused.port2.start();started.port1.postMessage(new Uint8Array([43]))").unwrap();
+    std::fs::write(&b,r.snapshot_full()).unwrap();r.dispose();
+    node(r#"
+       import {restoreEngine} from './src/index.js';import fs from 'node:fs';import assert from 'node:assert/strict';
+       const e=await restoreEngine(fs.readFileSync(process.argv[1]),{clock:()=>0,pool:false});
+       assert.deepEqual(e.eval('log'),[[[42],true]]);assert.equal(e.eval('started.port2===saved'),true);
+       e.tick();assert.deepEqual(e.eval('log.at(-1)'),'paused');
+       e.tick();assert.deepEqual(e.eval('log.at(-1)'),[[43],true]);
+       e.eval('started.port1.postMessage(new Uint8Array([44]))');e.tick();
+       assert.deepEqual(e.eval('log.at(-1)'),[[44],true]);e.dispose();
+    "#,&[b.to_str().unwrap()]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

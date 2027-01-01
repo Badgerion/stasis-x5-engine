@@ -23,6 +23,7 @@
     const setValues=Set.prototype.values,setAdd=Set.prototype.add;
     const dateTime=Date.prototype.getTime;
     const MAX_NODES=16000,MAX_PROPERTIES=131072;
+    let rejectObjects=()=>false;
     function bad(message) { return new ERROR(message,'DataCloneError'); }
     function transfers(option) {
       const value=Array.isArray(option)?option:option?.transfer;
@@ -40,7 +41,7 @@
       let properties=0;
       function ref(v) {
         if(v===null || typeof v==='undefined'||typeof v==='boolean'||typeof v==='number'||typeof v==='string'||typeof v==='bigint') return [0,v];
-        if(typeof v!=='object' || (domNode && v instanceof domNode)) throw bad('Value cannot be structured-cloned');
+        if(typeof v!=='object' || (domNode && v instanceof domNode)||rejectObjects(v)) throw bad('Value cannot be structured-cloned');
         if(refs.has(v)) return [1,refs.get(v)];
         const classId=cls(v);
         if(classId!==objectClass && classId!==arrayClass && classId!==dateClass && classId!==regexClass &&
@@ -144,12 +145,166 @@
       try{return native(...args,graph,list);}catch(e){throw bad(String(e?.message||e));}
     }
     function clone(value,option) {return decode(send(cloneNative,[],value,option));}
-    return {encode,decode,send,clone,bad};
+    // Produce an isolated serialized graph now, but defer decoding until a
+    // MessagePort's asynchronous event task. The native writer independently
+    // enforces its exact 8 MiB limit. Charge a conservative JS graph estimate
+    // against pending-port quotas before transfers can detach sender buffers.
+    function copyForPort(value,option,validateQuota) {
+      const list=transfers(option),graph=encode(value),pending=[graph];let cost=0;
+      while(pending.length) {
+        const item=pending.pop();
+        if(Array.isArray(item)){cost+=32+item.length*8;for(let i=0;i<item.length;i++)pending.push(item[i]);}
+        else if(typeof item==='string')cost+=16+item.length*2;
+        else if(typeof item==='bigint')cost+=16+String(item).length*2;
+        else if(item!==null&&typeof item==='object'&&cls(item)===bufferClass)cost+=32+item.byteLength;
+        else cost+=16;
+        if(cost>32*1024*1024)throw bad('MessagePort clone exceeds pending graph limit');
+      }
+      validateQuota(cost);
+      let copy;
+      try{copy=cloneNative(graph,list);}catch(e){throw bad(String(e?.message||e));}
+      return {graph:copy,cost};
+    }
+    return {encode,decode,send,clone,bad,copyForPort,rejectWith(fn){rejectObjects=fn;}};
+  }
+
+  // Local, entangled message ports in one realm. The pair, pending cloned
+  // message graphs, handlers, ready task queue and scheduler preference are
+  // entirely guest-owned. No host timers, sockets or realm object exchange.
+  function installMessageChannels(codec,childRealm=false) {
+    const ports=new WeakMap(),channels=new WeakMap(),secret={};
+    const base=globalThis.EventTarget, Message=globalThis.MessageEvent, Exception=globalThis.DOMException;
+    const add=base.prototype.addEventListener, remove=base.prototype.removeEventListener, dispatch=base.prototype.dispatchEvent;
+    const MAX_PENDING_MESSAGES=childRealm?256:1024,MAX_PENDING_BYTES=(childRealm?8:64)*1024*1024;
+    const MAX_PORT_MESSAGES=128,MAX_PORT_BYTES=Math.min(16*1024*1024,MAX_PENDING_BYTES);
+    let ready=[],pendingCount=0,pendingBytes=0,seq=0,preferPort=true;
+    // Quotas charge every port, including disabled queues. Held ledgers do
+    // not reference their ports, so unreachable/unstarted queues may still
+    // be reclaimed. Until a collection callback runs their reservations
+    // remain conservative; explicit close releases them immediately.
+    function release(ledger,count,bytes){
+      ledger.count-=count;ledger.bytes-=bytes;pendingCount-=count;pendingBytes-=bytes;
+    }
+    function releaseAll(ledger){release(ledger,ledger.count,ledger.bytes);}
+    const reclaimed=new FinalizationRegistry(releaseAll);
+    // A realm's structured clone never degrades privileged port/interface
+    // objects to ordinary records. Only ArrayBuffer transfer is implemented.
+    codec.rejectWith(value=>ports.has(value)||channels.has(value));
+    function state(port){const s=ports.get(port);if(!s)throw new TypeError('Illegal invocation');return s;}
+    function quota(message){throw new Exception(message,'QuotaExceededError');}
+    function reserve(s,cost){
+      const ledger=s.ledger;
+      if(ledger.count>=MAX_PORT_MESSAGES||cost>MAX_PORT_BYTES-ledger.bytes)quota('MessagePort pending queue capacity exceeded');
+      if(pendingCount>=MAX_PENDING_MESSAGES||cost>MAX_PENDING_BYTES-pendingBytes)quota('MessagePort aggregate pending queue capacity exceeded');
+      ledger.count++;ledger.bytes+=cost;pendingCount++;pendingBytes+=cost;
+    }
+    function enable(s){
+      if(s.started||s.closed)return;
+      s.started=true;
+      for(const task of s.pending)ready.push(task);
+      if(s.pending.length)ready.sort((a,b)=>a.seq-b.seq);
+      s.pending=[];
+    }
+    function setHandler(port,type,fn) {
+      const s=state(port),previous=s.handlers[type];
+      if(typeof fn!=='function'){
+        if(previous)remove.call(port,type,previous.wrapper,false);
+        s.handlers[type]=null;
+      }else if(previous)previous.callback=fn;
+      else {
+        const entry={callback:fn,wrapper:null};
+        entry.wrapper=function(event){if(s.handlers[type]===entry)entry.callback.call(port,event);};
+        add.call(port,type,entry.wrapper,false);
+        s.handlers[type]=entry;
+      }
+      // Setting onmessage (even null) enables its port message task source.
+      // Adding listeners, or assigning onmessageerror, does not.
+      if(type==='message')enable(s);
+    }
+    class MessagePort extends base {
+      constructor(token){
+        super();if(token!==secret)throw new TypeError('Illegal constructor');
+        const ledger={count:0,bytes:0};
+        ports.set(this,{port:this,peer:null,started:false,closed:false,pending:[],ledger,handlers:Object.create(null)});
+        reclaimed.register(this,ledger,ledger);
+      }
+      postMessage(message,option=undefined){
+        if(arguments.length===0)throw new TypeError('MessagePort.postMessage requires a message');
+        const from=state(this),to=from.peer;
+        let copy,charged=0;
+        try{
+          copy=codec.copyForPort(message,option,cost=>{
+            if(!to||to.closed)return;
+            reserve(to,cost);charged=cost;
+          });
+        }catch(error){
+          if(charged&&!to.closed)release(to.ledger,1,charged);
+          throw error;
+        }
+        // Serialization is performed even when disconnected, including
+        // transfer validation/detachment, as for browser MessagePorts.
+        if(!to||to.closed)return;
+        const task={to,graph:copy.graph,cost:copy.cost,seq:++seq};
+        if(to.started)ready.push(task);else to.pending.push(task);
+      }
+      start(){enable(state(this));}
+      close(){
+        const s=state(this);if(s.closed)return;
+        s.closed=true;
+        const other=s.peer;s.peer=null;
+        if(other&&other.peer===s)other.peer=null;
+        // Closing the destination discards its pending tasks. Closing only
+        // the sender does not revoke messages it has already sent.
+        if(s.started)ready=ready.filter(task=>task.to!==s);
+        s.pending=[];releaseAll(s.ledger);reclaimed.unregister(s.ledger);
+      }
+      get onmessage(){return state(this).handlers.message?.callback||null;}
+      set onmessage(fn){setHandler(this,'message',fn);}
+      get onmessageerror(){return state(this).handlers.messageerror?.callback||null;}
+      set onmessageerror(fn){setHandler(this,'messageerror',fn);}
+    }
+    class MessageChannel {
+      constructor(){
+        const port1=new MessagePort(secret),port2=new MessagePort(secret),s1=state(port1),s2=state(port2);
+        s1.peer=s2;s2.peer=s1;channels.set(this,{port1,port2});
+      }
+      get port1(){const s=channels.get(this);if(!s)throw new TypeError('Illegal invocation');return s.port1;}
+      get port2(){const s=channels.get(this);if(!s)throw new TypeError('Illegal invocation');return s.port2;}
+    }
+    for(const [proto,keys] of [[MessagePort.prototype,['onmessage','onmessageerror']],[MessageChannel.prototype,['port1','port2']]])
+      for(const key of keys)Object.defineProperty(proto,key,{enumerable:true});
+    Object.defineProperty(MessagePort.prototype,Symbol.toStringTag,{value:'MessagePort',configurable:true});
+    Object.defineProperty(MessageChannel.prototype,Symbol.toStringTag,{value:'MessageChannel',configurable:true});
+    globalThis.MessagePort=MessagePort;globalThis.MessageChannel=MessageChannel;
+    function pumpOne(){
+      const task=ready.shift();if(!task)return 0;
+      release(task.to.ledger,1,task.cost);
+      if(task.to.closed)return 1;
+      let data,type='message';
+      try{data=codec.decode(task.graph);}catch(_){type='messageerror';data=null;}
+      const event=new Message(type,{data,origin:'',source:null});
+      Object.defineProperty(event,'ports',{value:Object.freeze([]),enumerable:true,writable:false,configurable:false});
+      dispatch.call(task.to.port,event);
+      return 1;
+    }
+    // One channel task per cooperative turn (microtasks drain before the
+    // next tick); alternate with the realm's other task sources to ensure a
+    // continuous posted-message loop cannot starve timers or native queues.
+    // Work posted by another source during this tick is not run inline.
+    function run(other){
+      const pending=ready.length>0;
+      if(pending&&preferPort){preferPort=false;return pumpOne();}
+      const worked=other();
+      if(worked){preferPort=true;return worked;}
+      if(pending){preferPort=false;return pumpOne();}
+      return 0;
+    }
+    return {run};
   }
 
   // This function runs in a newly created native JSContext. Its own function
   // declarations/prototypes/closures are distinct from the page's realm.
-  function workerRealmBootstrap(makeCodec,URLCtor,URLSearchParamsCtor,installNetwork,installWasm) {
+  function workerRealmBootstrap(makeCodec,URLCtor,URLSearchParamsCtor,installNetwork,installWasm,installChannels) {
     const now=globalThis.__stasisNow, read=globalThis.__stasisWorkerRead, resolve=globalThis.__stasisWorkerResolve;
     const classicEval=globalThis.__stasisEvalClassic, post=globalThis.__stasisWorkerPost;
     const ready=globalThis.__stasisWorkerReady, closeNative=globalThis.__stasisWorkerClose;
@@ -244,7 +399,8 @@
     function unsupported(){throw new DOMException('This worker I/O API is not implemented','NotSupportedError');}
     installNetwork(true);
     installWasm();
-    for(const key of ['WebSocket','EventSource','Worker','SharedWorker','MessageChannel','BroadcastChannel'])globalThis[key]=class {constructor(){unsupported();}};
+    for(const key of ['WebSocket','EventSource','Worker','SharedWorker','BroadcastChannel'])globalThis[key]=class {constructor(){unsupported();}};
+    const channels=installChannels(codec,true);
     globalThis.importScripts=(...urls)=>{
       if(isModule)throw new TypeError('importScripts is not available in module workers');
       for(let spec of urls){spec=String(spec);if(!/^[A-Za-z][A-Za-z0-9+.-]*:|^(\/|\.\.?\/|\?|#)/.test(spec))spec='./'+spec;
@@ -265,11 +421,13 @@
           const event=new Event('unhandledrejection',{cancelable:true});event.promise=x.promise;event.reason=x.reason;
           if(globalThis.dispatchEvent(event))report(formatError(x.reason),false);
         }
-        if(!timers.length)return false;
+        return channels.run(()=>{
+        if(!timers.length)return 0;
         const at=now();let index=-1;
         for(let i=0;i<timers.length;i++)if(timers[i].due<=at&&(index<0||timers[i].due<timers[index].due||(timers[i].due===timers[index].due&&timers[i].id<timers[index].id)))index=i;
-        if(index<0)return false;const timer=timers[index];if(timer.interval)timer.due=at+timer.interval;else timers.splice(index,1);
-        timer.fn.apply(globalThis,timer.args);return true;
+        if(index<0)return 0;const timer=timers[index];if(timer.interval)timer.due=at+timer.interval;else timers.splice(index,1);
+        timer.fn.apply(globalThis,timer.args);return 1;
+        })>0;
       }}
     });
     function formatError(error){return String(error?.name||'Error')+': '+String(error?.message??error);}
@@ -283,7 +441,7 @@
   const workerList=new Map(), brands=new WeakMap();
   const URLCtor=globalThis.URL;
   const normalizeModule=__stasisModuleURL, addressModule=__stasisModuleAddress;
-  const bootstrapCode='(()=>{'+StasisURLSearchParams.toString()+';'+StasisURL.toString()+';('+workerRealmBootstrap.toString()+')('+makeCloneCodec.toString()+',StasisURL,StasisURLSearchParams,'+__stasisInstallNetworkRealm.toString()+','+__stasisInstallNestedWasmRealm.toString()+');})()';
+  const bootstrapCode='(()=>{'+StasisURLSearchParams.toString()+';'+StasisURL.toString()+';('+workerRealmBootstrap.toString()+')('+makeCloneCodec.toString()+',StasisURL,StasisURLSearchParams,'+__stasisInstallNetworkRealm.toString()+','+__stasisInstallNestedWasmRealm.toString()+','+installMessageChannels.toString()+');})()';
   const blobRead=()=>globalThis.__stasisReadBlobWorker;
   function docAddress(){return String(document.baseURI||globalThis.location.href);}
   function getOrigin(url){
@@ -314,6 +472,7 @@
   }
   if(typeof globalThis.MessageEvent!=='function')globalThis.MessageEvent=MessageEvent;
   if(typeof globalThis.ErrorEvent!=='function')globalThis.ErrorEvent=ErrorEvent;
+  const channels=installMessageChannels(codec);
   class Worker extends EventTarget {
     constructor(scriptURL,options={}){
       super();
@@ -363,7 +522,8 @@
   }
   Object.defineProperty(globalThis,'__stasisPumpWorkers',{value:pump});
   const runTimers=globalThis.__stasisRunTimers;
-  globalThis.__stasisRunTimers=function(){return runTimers()+pump();};
+  const runWithoutChannels=()=>runTimers()+pump();
+  globalThis.__stasisRunTimers=()=>channels.run(runWithoutChannels);
   // Sandboxed inline browsing contexts. They deliberately use the same
   // bounded native data-only queues as dedicated workers, but the native
   // frame constructor supplies an independent DOM realm, not worker I/O.
@@ -386,7 +546,7 @@
       let u;try{u=new URLCtor(t);if(u.origin==='null')throw new Error();}catch(_){throw new DOMException('Invalid target origin','SyntaxError');}
       return u.origin===target&&target!=='null';
     }
-    function frameRealmBootstrap(makeCodec,html,scriptAllowed,parentOrigin) {
+    function frameRealmBootstrap(makeCodec,html,scriptAllowed,parentOrigin,installChannels) {
       const codec=makeCodec(), post=globalThis.__stasisWorkerPost;
       const report=globalThis.__stasisWorkerFail, unhandled=globalThis.__stasisTakeUnhandledRejections;
       // No native resolver, broker or host functions (other than pure layout
@@ -428,6 +588,7 @@
         constructor(type,options={}){super(type,options);this.data=Object.prototype.hasOwnProperty.call(options,'data')?options.data:null;this.origin=options.origin||'';this.source=options.source||null;this.ports=[];this.lastEventId='';}
       }
       globalThis.MessageEvent=MessageEvent;
+      const channels=installChannels(codec,true);
       Object.defineProperty(globalThis,'onmessage',{configurable:true,get(){return globalThis._onHandlers?.message||null;},set(fn){setHandlerImpl(globalThis,'message',fn);}});
       globalThis.CustomElementRegistry=class CustomElementRegistry {};
       const registry=globalThis.customElements;
@@ -447,7 +608,7 @@
             const e=new Event('unhandledrejection',{cancelable:true});e.reason=item.reason;e.promise=item.promise;
             if(dispatchEvent(e))report(String(item.reason),false);
           }
-          return __stasisRunTimers()>0;
+          return channels.run(()=>__stasisRunTimers())>0;
         }},
         __stasisFrameStart:{value:()=>{
           // Parser-produced scripts do not execute on arbitrary DOM insert;
@@ -479,7 +640,7 @@
       const html=el.getAttribute('srcdoc');
       if(html.length>512*1024)throw new DOMException('Inline frame exceeds source limit','QuotaExceededError');
       const hasScript=el.getAttribute('sandbox').split(/\s+/).includes('allow-scripts');
-      const boot=frameDOMSource+'\n;('+frameRealmBootstrap.toString()+')('+makeCloneCodec.toString()+','+JSON.stringify(html)+','+JSON.stringify(hasScript)+','+JSON.stringify(origin())+');';
+      const boot=frameDOMSource+'\n;('+frameRealmBootstrap.toString()+')('+makeCloneCodec.toString()+','+JSON.stringify(html)+','+JSON.stringify(hasScript)+','+JSON.stringify(origin())+','+installMessageChannels.toString()+');';
       // Native bootstrap limit includes srcdoc contents. The child receives
       // no main globals or function objects.
       const id=frameCreate('about:srcdoc','__stasisFrameStart()',boot,false);
@@ -528,6 +689,10 @@
       }
       return fired;
     }
+    // Frame bootstrap is installed after the other guest bootstrap assets.
+    // Preserve any intervening wrapper (notably IndexedDB's task pump)
+    // instead of calling the workers-only closure again. The current
+    // wrapper already schedules at most one main port task per turn.
     const run=globalThis.__stasisRunTimers;
     globalThis.__stasisRunTimers=()=>run()+pumpFrames();
   }

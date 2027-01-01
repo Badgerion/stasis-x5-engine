@@ -132,3 +132,19 @@ grid and tile state. SQL probes require actual local database queries and
 results, not just a mounted editor. Other entries report diagnostic
 readiness until their feature is proven. See the [observed baseline and
 prioritized incompatibilities](../../docs/expanded-application-verification.md).
+
+## Deployed Next application interactions
+
+```sh
+python3 bench/realworld/prepare.py react markdown
+node bench/realworld/next-hydration.mjs freeze
+STASIS_REALWORLD_REUSE_CACHE=1 node bench/realworld/next-hydration.mjs restore
+node bench/realworld/dillinger-drafts.mjs freeze
+STASIS_REALWORLD_REUSE_CACHE=1 node bench/realworld/dillinger-drafts.mjs restore
+```
+
+These exercise the actual deployed React docs outer-site theme controls
+and optional router transition, and actual Dillinger local document
+creation/title/save controls. They do not report a Sandpack iframe
+gallery, Monaco editor, or markdown preview pass. See
+[the Next hydration evidence](../../docs/next-hydration.md).

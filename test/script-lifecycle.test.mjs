@@ -82,3 +82,36 @@ test('live attribute nodes and NamedNodeMap survive mutation, removal, and cold 
   }finally{r.dispose()}
  }finally{e.dispose()}
 });
+
+test('live getElementsByName and ARIA reflections follow DOM ownership across cold restoration',async()=>{
+ const e=await createEngine({pool:false});let r;
+ try{
+  e.loadNativeDocument('<input name=target id=a><div name=target id=b></div><template><input name=target></template><section id=host></section>');
+  assert.deepEqual(e.eval(`globalThis.names=document.getElementsByName('target');
+   document.querySelector('#host').attachShadow({mode:'open'}).innerHTML='<input name=target>';
+   globalThis.announcer=document.createElement('div');announcer.ariaLive='assertive';announcer.role='alert';document.body.appendChild(announcer);
+   [names instanceof NodeList,names.length,names[0].id,names.item(1).id,names.item(2),Array.from(names,n=>n.id),announcer.getAttribute('aria-live'),announcer.getAttribute('role')]`),[true,2,'a','b',null,['a','b'],'assertive','alert']);
+  e.eval("document.querySelector('#a').setAttribute('name','other');announcer.setAttribute('name','target');announcer.id='c'");
+  assert.deepEqual(e.eval("Array.from(names.entries(),([i,n])=>[i,n.id])"),[[0,'b'],[1,'c']]);
+  const snap=e.snapshotFull();e.dispose();r=await restoreEngine(snap,{pool:false});
+  assert.deepEqual(r.eval("[names.length,names[1]===announcer,announcer.ariaLive,announcer.role]"),[2,true,'assertive','alert']);
+  assert.deepEqual(r.eval("announcer.remove();announcer.ariaLive=null;[names.length,names[0].id,announcer.hasAttribute('aria-live')]"),[1,'b',false]);
+ }finally{if(r)r.dispose();else e.dispose()}
+});
+
+test('real text control selection uses UTF-16, clamps positions, retains direction and queued select events through restore',async()=>{
+ const e=await createEngine({clock:()=>0,pool:false});let r;
+ try{
+  e.loadNativeDocument('<input id=i type=text><textarea id=t>abc</textarea><input id=n type=number>');
+  assert.deepEqual(e.eval(`globalThis.input=document.getElementById('i');globalThis.textarea=document.getElementById('t');globalThis.hits=[];
+   input.value='A😀B';textarea.value='hello';
+   input.addEventListener('select',()=>hits.push([input.selectionStart,input.selectionEnd]));
+   input.select();textarea.setSelectionRange(1,4,'backward');
+   [input.selectionStart,input.selectionEnd,input.selectionDirection,textarea.selectionStart,textarea.selectionEnd,textarea.selectionDirection,document.getElementById('n').selectionStart]`),[0,4,'none',1,4,'backward',null]);
+  assert.throws(()=>e.eval("document.getElementById('n').setSelectionRange(0,1)"),/not supported/);
+  const snap=e.snapshotFull();e.dispose();r=await restoreEngine(snap,{clock:()=>0,pool:false});r.tick();
+  assert.deepEqual(r.eval('[input.selectionStart,input.selectionEnd,textarea.selectionDirection,hits]'),[0,4,'backward',[[0,4]]]);
+  assert.deepEqual(r.eval("input.selectionStart=9;textarea.selectionEnd=0;[input.selectionStart,input.selectionEnd,textarea.selectionStart,textarea.selectionEnd]"),[4,4,0,0]);
+  assert.deepEqual(r.eval("input.value='new';[input.selectionStart,input.selectionEnd]"),[3,3]);
+ }finally{if(r)r.dispose();else e.dispose()}
+});

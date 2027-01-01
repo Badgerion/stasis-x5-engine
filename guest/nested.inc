@@ -13,6 +13,7 @@ extern void sn_module_free(void*);
 extern void *sn_instantiate(void*,uintptr_t,uint64_t*,size_t);
 extern void sn_instance_free(void*);
 extern int sn_func_ref(void*,size_t,void*);
+extern int sn_func_arity(void*,size_t,void*);
 extern int sn_table_len(void*,size_t,void*);
 extern int sn_table_get(void*,size_t,void*,uint32_t);
 extern int sn_table_write(void*,size_t,void*,uint32_t,int32_t,int32_t);
@@ -227,6 +228,13 @@ static JSValue nested_func_ref(JSContext *c,JSValueConst self,int argc,JSValueCo
     int r=sn_func_ref(n->live,index,n->caller);
     return r<0?nested_failure(c,n,"RuntimeError"):JS_NewInt32(c,r);
 }
+static JSValue nested_func_arity(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
+    (void)self;if(argc!=2)return JS_ThrowTypeError(c,"Wasm function arguments required");
+    Nested *n=nested_checked(c,argv[0]);if(!n)return JS_EXCEPTION;
+    uint32_t index;if(JS_ToUint32(c,&index,argv[1])<0)return JS_EXCEPTION;
+    int r=sn_func_arity(n->live,index,n->caller);
+    return r<0?nested_failure(c,n,"RuntimeError"):JS_NewInt32(c,r);
+}
 static JSValue nested_table(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
     (void)self;if(argc<2||argc>5)return JS_ThrowTypeError(c,"Wasm table arguments required");
     Nested *n=nested_checked(c,argv[0]);if(!n)return JS_EXCEPTION;
@@ -244,7 +252,7 @@ static void install_nested_api(JSContext *c,JSValue global){
 #define NESTED_DEF(name,fn,n) JS_DefinePropertyValueStr(c,global,name,JS_NewCFunction(c,fn,name,n),0)
     NESTED_DEF("__stasisWasmCompile",nested_compile,1);NESTED_DEF("__stasisWasmMetadata",nested_metadata,1);
     NESTED_DEF("__stasisWasmInstantiate",nested_instantiate,2);NESTED_DEF("__stasisWasmCall",nested_call,3);
-    NESTED_DEF("__stasisWasmFuncRef",nested_func_ref,2);NESTED_DEF("__stasisWasmTable",nested_table,2);
+    NESTED_DEF("__stasisWasmFuncRef",nested_func_ref,2);NESTED_DEF("__stasisWasmFuncArity",nested_func_arity,2);NESTED_DEF("__stasisWasmTable",nested_table,2);
     NESTED_DEF("__stasisWasmBuffer",nested_buffer,1);NESTED_DEF("__stasisWasmGrow",nested_grow,2);NESTED_DEF("__stasisWasmGlobal",nested_global,3);
 #undef NESTED_DEF
 }
