@@ -443,11 +443,8 @@
           document.readyState='loading';
           if(htmlEl) {
             document.replaceChild(htmlEl,document.documentElement);
-            document.documentElement=htmlEl;
-            document.head=htmlEl.children.find(n=>n.localName==='head')||document.createElement('head');
-            if(!document.head.parentNode)htmlEl.prepend(document.head);
-            document.body=htmlEl.children.find(n=>n.localName==='body')||document.createElement('body');
-            if(!document.body.parentNode)htmlEl.appendChild(document.body);
+            if(!document.head)htmlEl.prepend(document.createElement('head'));
+            if(!document.body)htmlEl.appendChild(document.createElement('body'));
             document.activeElement=document.body;
           } else {
             document.body.textContent='';

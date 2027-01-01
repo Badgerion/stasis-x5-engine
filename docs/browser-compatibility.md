@@ -29,3 +29,24 @@ Production React, Vue and Svelte must also pass the framework-resume regressions
 The browser guest restores Annex-B RegExp constructor statics that are absent in baseline QuickJS: `RegExp.$1`–`$9`, `lastMatch`, `lastParen`, `input`, contexts and aliases. A wrapper calls the actual native `RegExp.prototype.exec` once, reads its captures only after successful matches, and preserves the last successful result when a match fails. No match behavior is fabricated or site-specific. The state is in the guest heap and resumes across snapshots.
 
 This is needed by deployed graphics libraries such as roughjs that tokenize SVG paths using `String.match()` followed by `RegExp.$1.length`; without it, actual Excalidraw element rendering fails even though its shape data and canvas objects survive. The public-site probe confirmed the corrected guest rendered changed bitmap content after pointer interactions.
+
+## Inert HTML documents
+
+`document.implementation.createHTMLDocument(title)` builds a separate inert
+HTML document with its own doctype, head, body, base URL, node ownership and
+event path. Its defaultView is null. Creating, importing, cloning, adopting,
+and editing nodes in that document do not execute scripts or start stylesheet
+fetches; adopting into the active document preserves node identity and
+reassigns ownership. Parser-inserted scripts stay inert. Actual resource
+requests remain subject to the host resolver and live-document checks.
+Detached document and node ownership state survive cold restoration.
+
+The real [jQuery UI Datepicker](https://jqueryui.com/resources/demos/datepicker/default.html)
+now passes the existing expanded feature gate: actual jQuery 3.7.1 and UI
+1.14.2 initialize, select a date, freeze in one OS process, restore the same
+selection in another, and select a different date in the following month.
+The deterministic test used 01/05/1970 and 02/11/1970; no script errors,
+rejections or step errors. Snapshot 1,908,830 bytes, restore 141 ms in one
+local observation. JS Paint and OpenStreetMap progress beyond their jQuery
+startup errors but have subsequent independent browser API gaps. This is
+not full site parity or a complete DOM Level 2 implementation.
