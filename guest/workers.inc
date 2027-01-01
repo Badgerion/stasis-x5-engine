@@ -136,6 +136,12 @@ static JSValue worker_native_class(JSContext *c, JSValueConst t, int argc, JSVal
     return JS_NewInt32(c, argc ? JS_GetClassID(argv[0]) : 0);
 }
 
+static JSValue worker_native_view(JSContext *c, JSValueConst t, int argc, JSValueConst *argv)
+{
+    (void)t;
+    return JS_StasisArrayBufferViewInfo(c, argc ? argv[0] : JS_UNDEFINED);
+}
+
 static int worker_queue_room(WorkerQueue *q, size_t size)
 {
     return q->count < WORKER_QUEUE_MAX && size <= WORKER_MSG_MAX &&
@@ -1058,6 +1064,7 @@ static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSV
     worker_def(child,g,"__stasisEvalClassic",eval_classic,2);
     worker_def(child,g,"__stasisTakeUnhandledRejections",drain_rejections,0);
     worker_def(child,g,"__stasisNativeCloneClass",worker_native_class,1);
+    worker_def(child,g,"__stasisNativeCloneView",worker_native_view,1);
     worker_def(child,g,"__stasisNativeClone",worker_clone,3);
     worker_def(child,g,"__stasisNativePortPair",port_pair,0);
     worker_def(child,g,"__stasisNativePortClose",port_close,1);
@@ -1246,6 +1253,7 @@ static void install_worker_main_api(JSContext *c, JSValue global)
     worker_arraybuffer_class=JS_GetClassID(sample);
     JS_FreeValue(c,sample);
     worker_def(c,global,"__stasisNativeCloneClass",worker_native_class,1);
+    worker_def(c,global,"__stasisNativeCloneView",worker_native_view,1);
     worker_def(c,global,"__stasisNativeClone",worker_clone,3);
     worker_def(c,global,"__stasisNativePortPair",port_pair,0);
     worker_def(c,global,"__stasisNativePortClose",port_close,1);

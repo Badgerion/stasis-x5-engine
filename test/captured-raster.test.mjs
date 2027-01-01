@@ -53,3 +53,26 @@ test('actual guest image metadata/load is deferred, exact-capture only, and surv
     assert.equal(child.status,0,child.stderr);assert.deepEqual(JSON.parse(child.stdout),[[true,true,2,false,[url]],[true,2,[url,'pending'],false,false],paintedBefore]);
   }finally{e.dispose();rmSync(dir,{recursive:true,force:true});}
 });
+
+test('captured image uses genuine null-namespace src mutation without foreign source authority',async()=>{
+  const store=createCapturedPngStore(),bytes=png();store.add(url,bytes);
+  const calls=[],host={__stasisResolveCapturedImage:u=>{calls.push(u);return store.host.__stasisResolveCapturedImage(u)}};
+  const e=await createEngine({pool:false,host});let r;
+  try{
+    e.runScripts([],'https://page.example/');
+    e.eval(`globalThis.imgNS=document.createElement('img');globalThis.loadedNS=[];
+      imgNS.onload=()=>loadedNS.push(imgNS.currentSrc);
+      imgNS.setAttributeNS('urn:foreign','src','https://images.example/not-allowed.png');
+      document.body.append(imgNS);`);
+    e.tick();assert.deepEqual(calls,[]);
+    e.eval('imgNS.src='+JSON.stringify(url));e.tick();e.tick();
+    assert.deepEqual(calls,[url]);assert.deepEqual(e.eval('[imgNS.complete,imgNS.naturalWidth,loadedNS]'),[true,2,[url]]);
+    const snapshot=e.snapshotFull();e.dispose();
+    const {restoreEngine}=await import('../src/index.js');r=await restoreEngine(snapshot,{pool:false,host});
+    r.eval("imgNS.getAttributeNodeNS('urn:foreign','src').value='https://images.example/foreign-changed.png'");
+    r.tick();assert.deepEqual(calls,[url]);assert.equal(r.eval('imgNS.naturalWidth'),2);
+    r.eval("imgNS.removeAttributeNS(null,'src')");r.tick();assert.equal(r.eval('imgNS.naturalWidth'),0);
+    r.eval('imgNS.setAttributeNS(null,"src",'+JSON.stringify(url)+')');r.tick();r.tick();
+    assert.deepEqual(calls,[url,url]);assert.deepEqual(r.eval('[imgNS.complete,imgNS.naturalWidth,loadedNS]'),[true,2,[url,url]]);
+  }finally{if(r)r.dispose();else e.dispose();}
+});

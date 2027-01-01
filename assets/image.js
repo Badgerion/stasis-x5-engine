@@ -19,7 +19,7 @@
     s.revision++;s.source=null;s.status='idle';s.width=0;s.height=0;s.raster=null;
   }
   function schedule(img) {
-    if(__stasisSuppressMutations||attempts>=4096||!img.getAttribute('src'))return;
+    if(__stasisSuppressMutations||attempts>=4096||!img.getAttributeNS(null,'src'))return;
     const url=img.src,s=state(img);
     if(s.source===url&&['pending','loaded','error'].includes(s.status))return;
     if(s.source!==url)invalidate(img);
@@ -46,20 +46,19 @@
       img.dispatchEvent(new Event('load'));
     },0);
   }
-  const proto=HTMLImageElement.prototype,originalSet=proto.setAttribute,originalRemove=proto.removeAttribute;
-  proto.setAttribute=function(name,value){
-    const old=this.getAttribute('src');
-    originalSet.call(this,name,value);
-    if(String(name).toLowerCase()==='src'&&old!==this.getAttribute('src')){invalidate(this);schedule(this);}
-  };
-  proto.removeAttribute=function(name){
-    originalRemove.call(this,name);
-    if(String(name).toLowerCase()==='src')invalidate(this);
-  };
+  const proto=HTMLImageElement.prototype;
+  // Observe the actual null-namespace src mutation, irrespective of whether
+  // it entered through setAttribute, setAttributeNS or a live Attr value.
+  // The existing exact-capture resolver and retained-byte/attempt budgets
+  // remain the sole authority; foreign-namespace attrs never call this.
+  Object.defineProperty(globalThis,'__stasisImageSourceMutation',{value:img=>{
+    if(!(img instanceof HTMLImageElement))return;
+    invalidate(img);schedule(img);
+  }});
   Object.defineProperties(proto,{
     naturalWidth:{get(){const s=state(this);return s.source===this.src?s.width:0;}},
     naturalHeight:{get(){const s=state(this);return s.source===this.src?s.height:0;}},
-    complete:{get(){const s=state(this);return !this.getAttribute('src')||(s.source===this.src&&['loaded','error'].includes(s.status));}},
+    complete:{get(){const s=state(this);return !this.getAttributeNS(null,'src')||(s.source===this.src&&['loaded','error'].includes(s.status));}},
     currentSrc:{get(){const s=state(this);return s.source===this.src&&s.status==='loaded'?s.source:'';}}
   });
   Object.defineProperty(globalThis,'__stasisTakeImageRaster',{configurable:true,value:()=>{

@@ -30,6 +30,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::{Caller, Engine as WasmEngine, Linker, Memory, MemoryType, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
 const MAX_HOST_BRIDGE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const RAW_MODULE_PREFIX: &str = "__stasisResolveLargeModule_";
+pub(crate) const MAX_RAW_MODULE_BYTES: usize = 32 * 1024 * 1024;
+fn is_raw_module_host(name: &str) -> bool {
+    name.strip_prefix(RAW_MODULE_PREFIX).is_some_and(|s| s.len()==64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
 struct BoundedHostOutput(Vec<u8>);
 impl Write for BoundedHostOutput {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -125,7 +130,7 @@ pub fn host_table_hash(host: &HostTable) -> String {
 struct HostState {
     host: HostTable,
     clock: Clock,
-    cache: Option<(i32, Vec<u8>)>,
+    cache: Option<(i32, i32, Vec<u8>)>,
     limits: StoreLimits,
     deadline: Option<Instant>,
 }
@@ -255,19 +260,40 @@ fn make_instance(host: HostTable, clock: Clock, memory_limit: usize, policy: Gue
             "env",
             "stasis_host_call",
             |mut caller: Caller<'_, HostState>, seq: i32, id: i32, args_ptr: i32, args_len: i32, out_ptr: i32, out_cap: i32| -> i32 {
-                if args_len < 0 || out_cap < 0 || args_len as usize > MAX_HOST_BRIDGE_BYTES { return -1; }
+                if args_len < 0 || args_len as usize > MAX_HOST_BRIDGE_BYTES { return -1; }
+                let raw=caller.data().host.get(id as usize).is_some_and(|(name,_)|is_raw_module_host(name));
+                if raw && out_cap == -1 {
+                    if caller.data().cache.as_ref().is_some_and(|(s,i,_)|*s==seq && *i==id){caller.data_mut().cache=None;}
+                    return 0;
+                }
+                if out_cap<0 {return -1;}
                 let Some(memory)=caller.get_export("memory").and_then(|e|e.into_memory()) else { return -1; };
-                if caller.data().cache.as_ref().is_some_and(|(cached_seq,_)|*cached_seq==seq) {
-                    if out_cap==0 { return caller.data().cache.as_ref().unwrap().1.len() as i32; }
-                    let (_,bytes)=caller.data_mut().cache.take().unwrap();
+                if caller.data().cache.as_ref().is_some_and(|(cached_seq,cached_id,_)|*cached_seq==seq && *cached_id==id) {
+                    if out_cap==0 { return caller.data().cache.as_ref().unwrap().2.len() as i32; }
+                    let (_,_,bytes)=caller.data_mut().cache.take().unwrap();
+                    if raw && out_cap as usize!=bytes.len(){return -1;}
                     let n=bytes.len().min(out_cap as usize);
                     if out_ptr<0 || memory.write(&mut caller,out_ptr as usize,&bytes[..n]).is_err() {return -1;}
                     return n as i32;
                 }
                 caller.data_mut().cache=None;
                 if out_cap!=0 || args_ptr<0 || (args_ptr as usize).checked_add(args_len as usize).is_none_or(|end|end>memory.data_size(&caller)){return -1;}
+                if raw && (args_len<1 || args_len>8192 || out_ptr<0 || out_ptr as usize>MAX_RAW_MODULE_BYTES){return -1;}
                 let mut buf=vec![0u8;args_len as usize];
                 if memory.read(&caller,args_ptr as usize,&mut buf).is_err(){return -1;}
+                if raw {
+                    let Ok(url)=String::from_utf8(buf) else{return -1;};
+                    let Some((_,f))=caller.data().host.get(id as usize) else{return -1;};
+                    let Ok(Ok(result))=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&[Value::String(url)]))) else{return -1;};
+                    let bytes=match result {
+                        Value::Null=>return -2,
+                        Value::String(text) if text.len()<=out_ptr as usize && text.len()<=MAX_RAW_MODULE_BYTES=>text.into_bytes(),
+                        _=>return -1,
+                    };
+                    let len=bytes.len() as i32;
+                    caller.data_mut().cache=Some((seq,id,bytes));
+                    return len;
+                }
                 let Ok(args)=serde_json::from_slice::<Vec<Value>>(&buf) else {return -1;};
                 #[cfg(feature = "host-parse")]
                 let internal = if id == -2 { Some(secure_random_entry()) } else if id == -1 {
@@ -288,7 +314,7 @@ fn make_instance(host: HostTable, clock: Clock, memory_limit: usize, policy: Gue
                 let mut writer=BoundedHostOutput(Vec::new());
                 if serde_json::to_writer(&mut writer,&result).is_err(){return -1;}
                 let len=writer.0.len() as i32;
-                caller.data_mut().cache=Some((seq,writer.0));
+                caller.data_mut().cache=Some((seq,id,writer.0));
                 len
             },
         )
@@ -388,7 +414,14 @@ fn register_host(inst: &mut Instance) -> Result<()> {
     // The native registration API accepts C strings; reject aliases and
     // reserved IDs before registration, including duplicate Rust entries.
     let mut names_seen=std::collections::HashSet::new();
+    let mut raw_module_hosts=0;
     for (name,_) in &inst.store.data().host {
+        if name.starts_with(RAW_MODULE_PREFIX) {
+            raw_module_hosts+=1;
+            if raw_module_hosts>1||!is_raw_module_host(name) {
+                return Err(StasisSnapshotError::new("guest-init","invalid or duplicate large-module policy"));
+            }
+        }
         if name.is_empty() || name.len()>255 || name.contains('\0') ||
             ["__stasisNow","__stasisNativeLayout","__stasisRandomBytes"].contains(&name.as_str()) ||
             !names_seen.insert(name.as_str()) {

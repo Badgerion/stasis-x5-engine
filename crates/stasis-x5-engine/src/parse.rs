@@ -819,6 +819,40 @@ pub fn module_resolver_host_entry(resolver: SharedModuleResolver) -> (String, cr
     ("__stasisResolveModuleSource".to_string(), entry)
 }
 
+/// Opt in to the private raw source bridge for a finite set of canonical
+/// HTTPS top-level module URLs. The byte budget and sorted exact URL set
+/// are hashed into the capability name, binding snapshot restore.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn large_module_resolver_host_entry(
+    allowed_urls: Vec<String>,
+    resolver: SharedModuleResolver,
+    max_source_bytes: usize,
+) -> Result<(String, crate::engine::HostFn), String> {
+    use crate::engine::{MAX_RAW_MODULE_BYTES, RAW_MODULE_PREFIX};
+    if allowed_urls.is_empty() || allowed_urls.len()>128 || max_source_bytes==0 || max_source_bytes>MAX_RAW_MODULE_BYTES {
+        return Err("invalid large-module resolver policy".into());
+    }
+    let mut urls=allowed_urls;
+    for value in &urls {
+        let parsed=classic_import_url(value,true).map_err(|_|"invalid large-module URL")?;
+        if parsed.as_str()!=value {return Err("large-module URL must be exact canonical HTTPS".into());}
+    }
+    urls.sort();
+    let allowed: std::collections::BTreeSet<_>=urls.iter().cloned().collect();
+    if allowed.len()!=urls.len(){return Err("duplicate large-module URL".into());}
+    let name=format!("{}{}",RAW_MODULE_PREFIX,crate::format::sha256_hex(json!([max_source_bytes,urls]).to_string().as_bytes()));
+    let entry:crate::engine::HostFn=std::sync::Arc::new(move |args:&[Value]| {
+        let url=args.first().and_then(Value::as_str).ok_or("module URL required")?;
+        if args.len()!=1 || !allowed.contains(url) {return Ok(Value::Null);}
+        match resolver(url) {
+            Some(source) if source.len()<=max_source_bytes=>Ok(Value::String(source)),
+            Some(_)=>Err("large-module source exceeds policy".into()),
+            None=>Ok(Value::Null),
+        }
+    });
+    Ok((name,entry))
+}
+
 /// Exact, credential-free URL validation at the trusted host boundary.
 #[cfg(not(target_arch = "wasm32"))]
 fn classic_import_url(value: &str, https_only: bool) -> Result<url::Url, String> {

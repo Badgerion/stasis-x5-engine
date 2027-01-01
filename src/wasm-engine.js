@@ -49,6 +49,10 @@ function authorizeNestedWasmRestore(inst, options) {
 }
 const INTERNAL_HOST = ['__stasisNow', '__stasisNativeLayout', '__stasisRandomBytes'];
 const MAX_HOST_BRIDGE_BYTES = 64 * 1024 * 1024;
+const RAW_MODULE_PREFIX = '__stasisResolveLargeModule_';
+const MAX_RAW_MODULE_BYTES = 32 * 1024 * 1024;
+const isRawModuleHost = name => typeof name === 'string' && /^__stasisResolveLargeModule_[0-9a-f]{64}$/.test(name);
+
 const here = dirname(fileURLToPath(import.meta.url));
 
 let cachedWasm = null;
@@ -90,10 +94,13 @@ function guestFingerprint(options = {}) {
 // snapshot validation, so caller-owned maps cannot change the checked table.
 function captureHostTable(host) {
   const table=Object.create(null);
+  let rawModuleHosts=0;
   for(const name of Object.keys(host || {})) {
     const bytes=Buffer.from(name,'utf8');
     if(!bytes.length||bytes.length>255||name.includes('\0')||bytes.toString('utf8')!==name||INTERNAL_HOST.includes(name))
       throw new TypeError('invalid or reserved host function name');
+    if(name.startsWith(RAW_MODULE_PREFIX) && (!isRawModuleHost(name) || ++rawModuleHosts>1))
+      throw new TypeError('invalid or duplicate large-module policy');
     const fn=host[name];
     if(typeof fn!=='function')throw new TypeError(`host.${name} is not a function`);
     table[name]=fn;
@@ -120,6 +127,9 @@ function secureRandomBytes(length, ...extra) {
 async function makeInstance(slot, options = {}) {
   let memory = null;
   let cache = null;
+  // Pool leases sharing this instance have exactly the same host table hash;
+  // keep the deterministic ordering rather than sorting on each transfer.
+  const names=Object.keys(slot.host || {}).sort();
   const maxGuestMemoryBytes=guestMemoryLimit(options);
   const wasmBytes=guestWasmBytes(options);
   const module=await WebAssembly.compile(wasmBytes);
@@ -132,12 +142,21 @@ async function makeInstance(slot, options = {}) {
       ...(importedMemory?{memory}:{}),
       stasis_now: () => slot.clock(),
       stasis_host_call: (seq, id, argsPtr, argsLen, outPtr, outCap) => {
-        if (!memory || argsLen < 0 || outCap < 0 || argsLen > MAX_HOST_BRIDGE_BYTES) return -1;
-        if (cache && cache[0] === seq && cache[2] === (slot._gen || 0)) {
+        if (!memory || argsLen < 0 || argsLen > MAX_HOST_BRIDGE_BYTES) return -1;
+        const raw = isRawModuleHost(names[id]);
+        // The string-free source transport is private to the native module
+        // loader. Existing host calls retain their JSON wire format.
+        if(raw && outCap===-1) {
+          if(cache&&cache[0]===seq&&cache[3]===id)cache=null;
+          return 0;
+        }
+        if(outCap<0)return -1;
+        if (cache && cache[0] === seq && cache[2] === (slot._gen || 0) && cache[3] === id) {
           const bytes = cache[1];
           if (outCap > 0) {
             const n = Math.min(outCap, bytes.length);
             cache = null;
+            if(raw && outCap!==bytes.length)return -1;
             if (outPtr < 0 || outPtr + n > memory.buffer.byteLength) return -1;
             new Uint8Array(memory.buffer, outPtr, n).set(bytes.subarray(0, n));
             return n;
@@ -146,11 +165,28 @@ async function makeInstance(slot, options = {}) {
         }
         cache = null;
         if (outCap !== 0 || argsPtr < 0 || argsPtr + argsLen > memory.buffer.byteLength) return -1;
+        if(raw){
+          // outPtr is the guest's remaining byte budget on the first
+          // (size query) call, not a pointer. Refuse before encoding.
+          if(argsLen<1||argsLen>8192||outPtr<0||outPtr>MAX_RAW_MODULE_BYTES)return -1;
+          try {
+            const urlBytes=Buffer.from(memory.buffer,argsPtr,argsLen);
+            const url=urlBytes.toString('utf8');
+            if(!Buffer.from(url,'utf8').equals(urlBytes))return -1;
+            const source=slot.host[names[id]](url);
+            if(source==null)return -2; // this exact URL not admitted
+            if(typeof source!=='string'||/[\ud800-\udfff]/u.test(source))return -1;
+            const len=Buffer.byteLength(source);
+            if(len>outPtr||len>MAX_RAW_MODULE_BYTES)return -1;
+            const bytes=Buffer.from(source,'utf8');
+            cache=[seq,bytes,slot._gen||0,id];
+            return len;
+          } catch { return -1; }
+        }
         let args;
         try { args = JSON.parse(Buffer.from(memory.buffer, argsPtr, argsLen).toString('utf8') || '[]'); }
         catch { return -1; }
         if (!Array.isArray(args)) return -1;
-        const names = Object.keys(slot.host || {}).sort();
         const fn = id === -2 ? secureRandomBytes : id === -1 ? (slot.layoutProvider || slot.defaultLayoutProvider || nativeLayout) : slot.host[names[id]];
         let result;
         try {
@@ -165,7 +201,7 @@ async function makeInstance(slot, options = {}) {
         // second UTF-8 copy or retaining the response in a host cache.
         if (Buffer.byteLength(json) > MAX_HOST_BRIDGE_BYTES) return -1;
         const bytes = Buffer.from(json, 'utf8');
-        cache = [seq, bytes, slot._gen || 0];
+        cache = [seq, bytes, slot._gen || 0, id];
         return bytes.length;
       },
     },
@@ -443,6 +479,36 @@ export function moduleResolverHostEntry(resolver) {
     if (typeof source !== "string" || Buffer.byteLength(source) > 8*1024*1024) throw new TypeError("invalid module source");
     return source;
   } };
+}
+
+/**
+ * Opt in to direct UTF-8 transfer for a finite set of top-level module URLs.
+ * The policy digest is part of the registered host name and thus the
+ * snapshot's host table hash. No ambient fetching, redirects or credentials.
+ */
+export function largeModuleResolverHostEntry(allowedUrls, resolver, {maxSourceBytes=MAX_RAW_MODULE_BYTES}={}){
+  if(!Array.isArray(allowedUrls)||!allowedUrls.length||allowedUrls.length>128||typeof resolver!=='function'||
+      !Number.isSafeInteger(maxSourceBytes)||maxSourceBytes<1||maxSourceBytes>MAX_RAW_MODULE_BYTES)
+    throw new TypeError('invalid large-module resolver policy');
+  const urls=allowedUrls.map(value=>{
+    if(typeof value!=='string'||!value.length||Buffer.byteLength(value)>8192||/[\s\x00-\x1f\x7f\\]/.test(value))
+      throw new TypeError('invalid large-module URL');
+    const u=new URL(value);
+    if(u.protocol!=='https:'||u.username||u.password||u.hash||value.includes('#')||u.href!==value)
+      throw new TypeError('large-module URL must be exact canonical HTTPS without credentials');
+    return u.href;
+  }).sort();
+  const allowed=new Set(urls);
+  if(allowed.size!==urls.length)throw new TypeError('duplicate large-module URL');
+  const name=RAW_MODULE_PREFIX+sha256Hex(Buffer.from(JSON.stringify([maxSourceBytes,urls])));
+  return {[name](url){
+    if(!allowed.has(url))return null;
+    const source=resolver(url);
+    if(source==null)return null;
+    if(typeof source!=='string'||/[\ud800-\udfff]/u.test(source)||Buffer.byteLength(source)>maxSourceBytes)
+      throw new RangeError('large-module source exceeds policy or is not valid UTF-8 text');
+    return source;
+  }};
 }
 
 // An independent, exact-URL classic worker script authorization. No network

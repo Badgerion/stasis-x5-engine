@@ -113,6 +113,11 @@ export interface ScriptEntry {
 }
 export declare function moduleResolverHostEntry(resolver: (url: string) => string | null | undefined): Record<string, (...args: any[]) => unknown>;
 
+/** Explicit exact HTTPS URLs for private top-level native module loading.
+ * The source budget and URL set are bound to snapshot restore by host table hash.
+ * Optional maxSourceBytes (default 32 MiB) cannot exceed 32 MiB. */
+export declare function largeModuleResolverHostEntry(allowedUrls: readonly string[], resolver: (url: string) => string | null | undefined, options?: {maxSourceBytes?: number}): Record<string, (...args: any[]) => unknown>;
+
 /** Explicit host authorization of canonical external HTTPS classic worker script URLs.
  * Resolver supplies script text; the engine does not perform network requests. */
 export declare function classicWorkerImportHostEntry(documentUrl: string, allowedUrls: readonly string[], resolver: (url: string) => string | null | undefined): Record<string, (...args: any[]) => unknown>;
