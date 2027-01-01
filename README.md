@@ -108,6 +108,15 @@ and [browser compatibility](docs/browser-compatibility.md). Run
 opt-in public-site smoke suite. Complex editor/canvas sites and hard host
 resource deadlines are still incomplete; this is not full browser parity.
 
+## Dedicated Workers and software Canvas 2D
+
+The engine now includes true isolated native worker realms in its snapshotable
+heap, bounded structured clone and ArrayBuffer transfers, Blob/object URLs,
+actual software Canvas 2D and PNG output, and stateful pointer capture.
+See [worker and canvas readiness](docs/worker-canvas-readiness.md) for public
+fresh-process proof and deliberately unsupported browser features.
+Workers are cooperative, not parallel; no external graphics runtime is added.
+
 ## Architecture (reference JavaScript host)
 
 - **Engine (`src/engine.js`)**: guest runtime lifecycle. `createEngine`,

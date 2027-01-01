@@ -121,6 +121,7 @@ class StasisURL {
     this.search = m[5] || '';
     this.hash = m[6] || '';
     this.origin = this.host ? this.protocol + '//' + this.host : 'null';
+    if (this.protocol === 'blob:') { try { const inner = new StasisURL(this.pathname); if (inner.protocol === 'http:' || inner.protocol === 'https:') this.origin = inner.origin; } catch (_) {} }
     this.searchParams = new StasisURLSearchParams(this.search);
   }
   get href() {

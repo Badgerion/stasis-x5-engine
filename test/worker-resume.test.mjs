@@ -1,0 +1,187 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createEngine, restoreEngine, moduleResolverHostEntry, createPool, createBaseImage } from '../src/index.js';
+
+const base='https://worker.example/app/';
+async function tab(options={}) {
+  const e=await createEngine(options);
+  e.runScripts([],base);
+  return e;
+}
+function register(e, sources) {
+  e.registerModules(Object.fromEntries(Object.entries(sources).map(([k,v])=>[new URL(k,base).href,v])),base);
+}
+function tick(e,n=1){for(let i=0;i<n;i++)e.tick();}
+const diagnostics=e=>e.eval("globalThis.events");
+
+test('dedicated worker is an isolated realm, not main-document eval',async()=>{
+  const e=await tab({host:{secretHost:()=>99},clock:()=>0});
+  try{
+    register(e,{'worker.js':`
+      let count=0;
+      postMessage({type:typeof document,window:typeof window,host:typeof secretHost,parent:typeof mainSecret,
+        self:self===globalThis,name,href:location.href});
+      onmessage=e=>{count++;postMessage([count,e.data,typeof mainSecret]);};
+    `});
+    e.eval("globalThis.events=[];globalThis.mainSecret=42;globalThis.count='main'; globalThis.worker=new Worker('worker.js',{name:'fixture'});worker.onmessage=e=>events.push(e.data);worker.postMessage('one');worker.postMessage('two')");
+    assert.deepEqual(diagnostics(e),[],'constructor must not evaluate worker source synchronously');
+    tick(e,4);
+    assert.deepEqual(diagnostics(e),[
+      {type:'undefined',window:'undefined',host:'undefined',parent:'undefined',self:true,name:'fixture',href:base+'worker.js'},
+      [1,'one','undefined'],[2,'two','undefined']
+    ]);
+    assert.equal(e.eval('count'),'main');
+    assert.equal(e.eval("typeof self.onmessage"),'undefined');
+    assert.equal(e.eval('worker instanceof EventTarget'),true);
+  }finally{e.dispose();}
+});
+
+test('structured clone preserves graph identity, sparse keys and binary ownership across workers',async()=>{
+  const e=await tab({clock:()=>0});
+  try {
+    register(e,{'clone.js':`
+      onmessage=({data:x})=>{
+        const before=x.bytes[0];x.bytes[0]=42;
+        postMessage({before,cycle:x===x.self,aliases:x.bytes.buffer===x.buf&&x.dv.buffer===x.buf,
+          dataView:x.dv.getUint8(0),typed:x.bytes instanceof Uint8Array,workerPrototype:Object.getPrototypeOf(x)===Object.prototype,
+          sparse:!(0 in x.sparse)&&x.sparse[1]===x&&x.sparse.length===3&&x.sparse.extra===2,
+          backref:x.map.get(x)===x.set&&x.set.has(x),date:x.date.getTime(),regexp:x.re.source,regexpIndex:x.re.lastIndex,
+          big:x.big===12345678901234567890n,nan:Number.isNaN(x.nan),minusZero:Object.is(x.neg,-0)});
+        postMessage(x.buf,[x.buf]);postMessage(x.buf.byteLength);
+      };
+    `});
+    e.eval(`globalThis.events=[];globalThis.worker=new Worker('clone.js');worker.onmessage=e=>events.push(e.data);
+      globalThis.buf=new ArrayBuffer(4);globalThis.view=new Uint8Array(buf);view[0]=7;
+      const x={buf,bytes:view,dv:new DataView(buf),sparse:new Array(3),map:new Map(),set:new Set(),date:new Date(123),
+        re:/hello/gi,big:12345678901234567890n,nan:NaN,neg:-0};
+      x.self=x;x.sparse[1]=x;x.sparse.extra=2;x.map.set(x,x.set);x.set.add(x);x.re.lastIndex=5;
+      worker.postMessage(x,[buf]);`);
+    assert.deepEqual(e.eval('[buf.byteLength,view.byteLength]'),[0,0],'successful transfer detaches sender and every view');
+    let snap=e.snapshotFull();e.dispose();const r=await restoreEngine(snap,{clock:()=>0});
+    try {
+      tick(r,6);
+      assert.deepEqual(r.eval('events[0]'),{before:7,cycle:true,aliases:true,dataView:42,typed:true,workerPrototype:true,sparse:true,backref:true,date:123,regexp:'hello',regexpIndex:0,big:true,nan:true,minusZero:true});
+      assert.deepEqual(r.eval('[events[1] instanceof ArrayBuffer,...new Uint8Array(events[1]),events[2]]'),[true,42,0,0,0,0]);
+      assert.equal(r.eval("(function(){const a=[];a[2]=a;a.extra=3;const b=structuredClone(a);return b!==a&&b[2]===b&&!(0 in b)&&b.extra===3})()"),true);
+      assert.equal(r.eval("(function(){const b=new ArrayBuffer(1);try{worker.postMessage({bad:()=>{}},[b]);}catch(e){return e.name==='DataCloneError'&&b.byteLength===1}})()"),true,
+        'invalid payload does not detach transfer');
+      assert.equal(r.eval("(function(){const b=new ArrayBuffer(1);try{worker.postMessage(b,[b,b]);}catch(e){return e.name==='DataCloneError'&&b.byteLength===1}})()"),true);
+      assert.equal(r.eval("(function(){try{worker.postMessage(new Proxy({},{}));}catch(e){return e.name==='DataCloneError'}})()"),true);
+      assert.equal(r.eval("(function(){const b=new ArrayBuffer(0);const c=structuredClone(b,{transfer:[b]});try{new Uint8Array(b);return false}catch(e){return c.byteLength===0}})()"),true);
+    }finally{r.dispose();}
+  }finally{e.dispose();}
+});
+
+test('module worker resolves real dependency URLs and classic importScripts stays isolated',async()=>{
+  const hits=[];
+  const host=moduleResolverHostEntry(url=>{
+    hits.push(url);
+    return ({
+      [base+'entry.js']:"import {n} from './dep.js';let total=n; onmessage=e=>{total+=e.data;postMessage([total,import.meta.url]);};",
+      [base+'dep.js']:"export const n=7;",
+      [base+'classic.js']:"importScripts('./legacy.js'); onmessage=()=>postMessage([helper(),typeof document]);",
+      [base+'legacy.js']:"function helper(){return 19;}",
+      [base+'wrong.js']:"import('https://other.example/escape.js').catch(e=>postMessage('blocked'));"
+    })[url]??null;
+  });
+  const e=await tab({host,clock:()=>0});
+  try {
+    e.eval("globalThis.events=[];globalThis.worker=new Worker(new URL('entry.js',location.href),{type:'module'});worker.addEventListener('message',e=>events.push(e.data));worker.postMessage(3)");
+    tick(e,5);
+    assert.deepEqual(diagnostics(e),[[10,base+'entry.js']]);
+    e.eval("globalThis.legacy=new Worker('classic.js');legacy.onmessage=e=>events.push(e.data);legacy.postMessage(null)");
+    tick(e,3);
+    assert.deepEqual(diagnostics(e),[[10,base+'entry.js'],[19,'undefined']]);
+    e.eval("globalThis.wrong=new Worker('wrong.js');wrong.onmessage=e=>events.push(e.data)");
+    tick(e,3);
+    assert.equal(e.eval('events.at(-1)'),'blocked');
+    assert.equal(hits.includes('https://other.example/escape.js'),false,'cross-origin import must not reach resolver');
+    assert.equal(e.eval("typeof helper"),'undefined');
+    assert.throws(()=>e.eval("new Worker('https://other.example/escape.js')"),/Cross-origin worker resource denied/);
+  }finally{e.dispose();}
+});
+
+test('worker queues, closures, timers and listeners resume in a fresh OS process',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'stasis-worker-'));
+  const path=join(dir,'checkpoint.bin');
+  const e=await tab({clock:()=>100});
+  try {
+    register(e,{'worker.js':`
+      let counter=40;postMessage('first');postMessage('queued outbound');
+      onmessage=({data})=>{const n=++counter;setTimeout(()=>postMessage([n,data]),25);};
+    `});
+    e.eval("globalThis.events=[];globalThis.w=new Worker('./worker.js');w.onmessage=e=>events.push(e.data);w.postMessage('timer 1')");
+    tick(e); // boot, first outbound delivered; second still in queue
+    assert.deepEqual(diagnostics(e),['first']);
+    tick(e); // first inbound consumed, timer pending; second outbound delivered
+    e.eval("w.postMessage('queued inbound');w.postMessage('third')");
+    assert.deepEqual(diagnostics(e),['first','queued outbound']);
+    writeFileSync(path,e.snapshotFull());e.dispose();
+    const script=`
+      import {restoreEngine} from './src/index.js';
+      import {readFileSync} from 'node:fs';
+      import assert from 'node:assert/strict';
+      let time=100;const e=await restoreEngine(readFileSync(process.argv[1]),{clock:()=>time});
+      for(let n=0;n<4;n++)e.tick();
+      assert.deepEqual(e.eval('events'),['first','queued outbound']);
+      time=130;for(let n=0;n<8;n++)e.tick();
+      e.eval("w.postMessage('after')");for(let n=0;n<3;n++)e.tick();
+      time=160;for(let n=0;n<4;n++)e.tick();
+      console.log(JSON.stringify({pid:process.pid,results:e.eval('events')}));e.dispose();
+    `;
+    const child=spawnSync(process.execPath,['--input-type=module','-e',script,path],{encoding:'utf8',timeout:20000});
+    assert.equal(child.status,0,child.stderr||String(child.error));
+    const result=JSON.parse(child.stdout.trim());assert.notEqual(result.pid,process.pid);
+    assert.deepEqual(result.results,['first','queued outbound',[41,'timer 1'],[42,'queued inbound'],[43,'third'],[44,'after']]);
+  }finally{e.dispose();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('worker close/terminate discard pending work and propagate errors without exposing main host',async()=>{
+  const hits=[];
+  const host=moduleResolverHostEntry(url=>{
+    hits.push(url);
+    return ({
+      [base+'close.js']:"onmessage=()=>{postMessage('before close');Promise.resolve().then(()=>import('./late.js'));close();setTimeout(()=>postMessage('late'),0);}",
+      [base+'late.js']:"postMessage('late module');",
+      [base+'error.js']:"throw new Error('worker boot failure')",
+      [base+'unsupported.js']:"onmessage=async()=>{try{await fetch('/should-not-call')}catch(e){postMessage(e.name)};try{new Worker('x.js')}catch(e){postMessage(e.name)}}"
+    })[url]??null;
+  });
+  const e=await tab({host,clock:()=>0});
+  try{
+    e.eval("globalThis.events=[];globalThis.w=new Worker('close.js');w.onmessage=e=>events.push(e.data);w.postMessage(0)");
+    tick(e,6);
+    assert.deepEqual(diagnostics(e),['before close']);
+    assert.equal(hits.includes(base+'late.js'),false,'termination prevents subsequent native promise job/import');
+    e.eval("globalThis.closedBeforeStart=new Worker('error.js');closedBeforeStart.onerror=e=>events.push(e.message);closedBeforeStart.terminate()");
+    tick(e,2);assert.deepEqual(diagnostics(e),['before close']);
+    e.eval("globalThis.bad=new Worker('error.js');bad.onerror=e=>events.push(e.message)");
+    tick(e,2);assert.match(e.eval('events.at(-1)'),/worker boot failure/);
+    e.eval("globalThis.noio=new Worker('unsupported.js');noio.onmessage=e=>events.push(e.data);noio.postMessage(1)");
+    tick(e,5);
+    assert.deepEqual(e.eval('events.slice(-2)'),['NotSupportedError','NotSupportedError']);
+    assert.equal(hits.includes(base+'should-not-call'),false);
+    assert.deepEqual(e.eval('__stasisTakeUnhandledRejections().rejections'),[]);
+  }finally{e.dispose();}
+});
+
+test('worker state is isolated when a pooled runtime is restored for another tenant',async()=>{
+  const pool=createPool({size:1}),baseImage=await createBaseImage({clock:()=>0});
+  const one=await pool.fork({base:baseImage,clock:()=>0});
+  try{
+    one.runScripts([],base);
+    register(one,{'worker.js':"let total=1;onmessage=e=>postMessage(total+=e.data);"});
+    one.eval("globalThis.events=[];globalThis.w=new Worker('./worker.js');w.onmessage=e=>events.push(e.data);w.postMessage(9)");
+    tick(one,2);assert.deepEqual(diagnostics(one),[10]);
+    const frozen=one.snapshotFull();one.dispose();
+    const clean=await pool.fork({base:baseImage,clock:()=>0});
+    assert.equal(clean.eval('typeof w'),'undefined'); assert.equal(clean.tick(),0); clean.dispose();
+    const restored=await restoreEngine(frozen,{pool,clock:()=>0});
+    restored.eval('w.postMessage(20)');tick(restored,2);
+    assert.deepEqual(diagnostics(restored),[10,30]);restored.dispose();
+  }finally{one.dispose();pool.dispose();}
+});

@@ -4,7 +4,7 @@ let incomplete = false;
 for (const name of sites) {
  const read = phase => { try{return JSON.parse(readFileSync('realworld-results/'+name+'/'+phase+'.json'));}catch{return null} };
  const f=read('freeze'),r=read('restore');
- const outcome={name,bytes:f?.snapshotBytes,freezeMs:f?.freezeMs,restoreMs:r?.restoreMs,freezeAction:f?.action,restoreAction:r?.action,freezeState:f?.appState,restoredState:r?.preActionState,afterRestore:r?.appState,errors:[...(f?.steps??[]),...(r?.steps??[])].filter(x=>x.error).map(x=>x.error),scriptErrors:f?.before?.scripts?.filter(x=>x.status==='error').map(x=>({src:x.src,error:x.error})),fatal:f?.fatal||r?.fatal};
+ const outcome={name,bytes:f?.snapshotBytes,freezeMs:f?.freezeMs,restoreMs:r?.restoreMs,freezeAction:f?.action,restoreAction:r?.action,freezeState:f?.appState,restoredState:r?.preActionState,afterRestore:r?.appState,errors:[...(f?.steps??[]),...(r?.steps??[])].filter(x=>x.error).map(x=>x.error),scriptErrors:f?.before?.scripts?.filter(x=>x.status==='error').map(x=>({src:x.src,error:x.error})),rejections:f?.rejections?.rejections?.map(x=>x.reason),fatal:f?.fatal||r?.fatal};
  let pass=false;
  const differentProcess=!!(f&&r&&f.pid!==r.pid&&r.identity===true&&!outcome.fatal);
  if (differentProcess && name==='w3')pass=f.appState?.selected===1&&r.preActionState?.selected===1&&r.appState?.selected===2;
@@ -16,8 +16,17 @@ for (const name of sites) {
  }
  if(differentProcess && name==='calc')pass=f.action?.adapter==='native click'&&r.action?.adapter==='native click'&&r.appState?.internal===23&&r.appState?.output?.trim()==='23';
  if(differentProcess && name==='hn')pass=f.appState?.query==='QuickJS'&&r.preActionState?.query==='QuickJS'&&r.appState?.query==='WebAssembly'&&f.appState?.results?.length>0&&r.appState?.results?.length>0&&JSON.stringify(f.appState.results)!==JSON.stringify(r.appState.results);
- // No geometry-only or boot-only success for canvas/editor sites. Add actual app-specific assertions first.
- outcome.result=pass?'FEATURE_PASS':differentProcess?'NOT_PROVEN':'BOOT_OR_RESTORE_FAIL';
+ // Excalidraw must change its actual saved scene AND draw pixels; scene-only
+ // progress is reported honestly as partial, not a canvas rendering pass.
+ let partial=false;
+ if(differentProcess && name==='excalidraw'){
+   const count=x=>x?.scenes?.find(s=>s.key==='excalidraw')?.elements;
+   const sceneProgress=count(f.action?.before)===0&&count(f.appState)===1&&count(r.preActionState)===1&&count(r.appState)===2;
+   pass=sceneProgress&&f.action.before.hash!==f.appState.hash&&r.preActionState.hash!==r.appState.hash&&f.appState.hash===r.preActionState.hash&&!outcome.errors.length;
+   partial=sceneProgress&&!pass;
+ }
+ // No geometry-only or boot-only success for other canvas/editor sites.
+ outcome.result=pass?'FEATURE_PASS':partial?'PARTIAL_SCENE_PASS':differentProcess?'NOT_PROVEN':'BOOT_OR_RESTORE_FAIL';
  if(!pass)incomplete=true;
  console.log(JSON.stringify(outcome));
 }

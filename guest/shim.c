@@ -93,6 +93,7 @@ static JSValue host_fn(JSContext *c, JSValueConst this_val, int argc, JSValueCon
 #define STASIS_REJECTION_LIMIT 64
 static struct {
   JSValue promise, reason;
+  JSContext *realm;
 } rejections[STASIS_REJECTION_LIMIT];
 static unsigned rejection_count, rejection_dropped;
 
@@ -101,7 +102,7 @@ static void rejection_tracker(JSContext *c, JSValueConst promise,
   (void)opaque;
   if (handled) {
     for (unsigned i = 0; i < rejection_count; i++) {
-      if (JS_VALUE_GET_PTR(rejections[i].promise) != JS_VALUE_GET_PTR(promise))
+      if (rejections[i].realm != c || JS_VALUE_GET_PTR(rejections[i].promise) != JS_VALUE_GET_PTR(promise))
         continue;
       JS_FreeValue(c, rejections[i].promise);
       JS_FreeValue(c, rejections[i].reason);
@@ -113,9 +114,10 @@ static void rejection_tracker(JSContext *c, JSValueConst promise,
     return;
   }
   if (rejection_count == STASIS_REJECTION_LIMIT) {
-    if (rejection_dropped < UINT_MAX) rejection_dropped++;
+    if (c == ctx && rejection_dropped < UINT_MAX) rejection_dropped++;
     return;
   }
+  rejections[rejection_count].realm = c;
   rejections[rejection_count].promise = JS_DupValue(c, promise);
   rejections[rejection_count].reason = JS_DupValue(c, reason);
   rejection_count++;
@@ -127,7 +129,9 @@ static JSValue drain_rejections(JSContext *c, JSValueConst this_val, int argc, J
   if (JS_IsException(result)) return result;
   JSValue list = JS_NewArray(c);
   if (JS_IsException(list)) { JS_FreeValue(c, result); return list; }
+  unsigned output_count = 0;
   for (unsigned i = 0; i < rejection_count; i++) {
+    if (rejections[i].realm != c) continue;
     JSValue item = JS_NewObject(c);
     if (JS_IsException(item)) goto fail;
     if (JS_SetPropertyStr(c, item, "promise", JS_DupValue(c, rejections[i].promise)) < 0 ||
@@ -135,19 +139,23 @@ static JSValue drain_rejections(JSContext *c, JSValueConst this_val, int argc, J
       JS_FreeValue(c, item);
       goto fail;
     }
-    if (JS_SetPropertyUint32(c, list, i, item) < 0) goto fail;
+    if (JS_SetPropertyUint32(c, list, output_count++, item) < 0) goto fail;
   }
-  if (JS_SetPropertyStr(c, result, "dropped", JS_NewUint32(c, rejection_dropped)) < 0)
+  if (JS_SetPropertyStr(c, result, "dropped", JS_NewUint32(c, c == ctx ? rejection_dropped : 0)) < 0)
     goto fail;
   if (JS_SetPropertyStr(c, result, "rejections", list) < 0) {
     JS_FreeValue(c, result);
     return JS_EXCEPTION;
   }
+  unsigned retained = 0;
   for (unsigned i = 0; i < rejection_count; i++) {
-    JS_FreeValue(c, rejections[i].promise);
-    JS_FreeValue(c, rejections[i].reason);
+    if (rejections[i].realm == c) {
+      JS_FreeValue(c, rejections[i].promise);
+      JS_FreeValue(c, rejections[i].reason);
+    } else rejections[retained++] = rejections[i];
   }
-  rejection_count = rejection_dropped = 0;
+  rejection_count = retained;
+  if (c == ctx) rejection_dropped = 0;
   return result;
 fail:
   JS_FreeValue(c, list);
@@ -313,6 +321,8 @@ static JSModuleDef *module_loader(JSContext *c, const char *name, void *opaque, 
   return m;
 }
 
+#include "workers.inc"
+
 __attribute__((export_name("stasis_init")))
 int stasis_init(void) {
   if (ctx) return 0;
@@ -331,6 +341,7 @@ int stasis_init(void) {
       JS_NewCFunction(ctx, eval_classic, "__stasisEvalClassic", 2), 0);
   JS_DefinePropertyValueStr(ctx, global, "__stasisTakeUnhandledRejections",
       JS_NewCFunction(ctx, drain_rejections, "__stasisTakeUnhandledRejections", 0), 0);
+  install_worker_main_api(ctx, global);
   JS_FreeValue(ctx, global);
   return ctx ? 0 : -1;
 }
@@ -392,15 +403,21 @@ static void set_exception_result(JSContext *c) {
 static int run_jobs(void) {
   JSContext *c2 = NULL;
   for (unsigned i = 0; i < STASIS_JOB_LIMIT; i++) {
+    worker_reap_closed();
     int r = JS_ExecutePendingJob(rt, &c2);
     if (r == 0) return 0;
-    if (r < 0) { set_exception_result(c2 ? c2 : ctx); return -1; }
+    if (r < 0) {
+      WorkerState *worker = worker_for_context(c2);
+      if (worker && interrupt_polls != 0) worker_report_exception(worker);
+      else { set_exception_result(c2 ? c2 : ctx); return -1; }
+    }
     if (interrupt_polls == 0) {
       const char error[] = "{\"e\":\"guest microtask execution interrupted\"}";
       set_result(error, sizeof(error)-1);
       return -1;
     }
   }
+  worker_reap_closed();
   if (JS_IsJobPending(rt)) {
     const char error[] = "{\"e\":\"guest microtask checkpoint limit exceeded\"}";
     set_result(error, sizeof(error)-1);

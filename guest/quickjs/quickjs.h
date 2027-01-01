@@ -966,6 +966,9 @@ typedef JSValue JSJobFunc(JSContext *ctx, int argc, JSValueConst *argv);
 int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func, int argc, JSValueConst *argv);
 
 JS_BOOL JS_IsJobPending(JSRuntime *rt);
+/* Drop queued jobs belonging to an isolated realm before releasing it.
+   The currently executing job, if any, is not in the queue. */
+void JS_DiscardContextJobs(JSContext *ctx);
 int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx);
 
 /* Object Writer/Reader (currently only used to handle precompiled code) */

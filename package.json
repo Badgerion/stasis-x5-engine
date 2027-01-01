@@ -3,7 +3,7 @@
   "version": "0.7.0",
   "description": "Stasis X5 Engine: freeze a running JavaScript runtime and revive it in another process. Own QuickJS guest in WebAssembly, JS host for Node and Vercel serverless, snapshotable linear memory, guest DOM.",
   "scripts": {
-    "test": "node --test test/engine.test.mjs test/dom.test.mjs test/base.test.mjs test/pool.test.mjs test/wasm-package.test.mjs test/network-guest.test.mjs test/layout-wasm.test.mjs test/live-layout-package.test.mjs test/framework-resume.test.mjs test/crypto-resume.test.mjs test/timing-resume.test.mjs test/browser-compat.test.mjs",
+    "test": "node --test test/engine.test.mjs test/dom.test.mjs test/base.test.mjs test/pool.test.mjs test/wasm-package.test.mjs test/network-guest.test.mjs test/layout-wasm.test.mjs test/live-layout-package.test.mjs test/framework-resume.test.mjs test/crypto-resume.test.mjs test/timing-resume.test.mjs test/browser-compat.test.mjs test/blob-resume.test.mjs test/pointer-resume.test.mjs test/canvas-resume.test.mjs test/worker-resume.test.mjs",
     "bench": "node bench/benchmark.mjs",
     "bench:pagesize": "node bench/pagesize.mjs",
     "bench:pool": "node bench/pool.mjs",
@@ -54,7 +54,11 @@
     "src/native-layout.js",
     "assets/layout.wasm",
     "assets/crypto.js",
-    "assets/timing.js"
+    "assets/timing.js",
+    "assets/blob.js",
+    "assets/canvas.js",
+    "assets/input.js",
+    "assets/workers.js"
   ],
   "engines": {
     "node": ">=18"
