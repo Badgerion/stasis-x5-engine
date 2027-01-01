@@ -450,6 +450,7 @@ function isConnectedNode(node) {
 }
 function fireConnected(node) {
   if (node.tagName==='SCRIPT') __stasisPrepareDynamicScript(node);
+  if (node.tagName==='LINK') __stasisPrepareStylesheet(node);
   if (node.nodeType === 1 && node._isCustom && !node._connectedFired) {
     node._connectedFired = true;
     if (typeof node.connectedCallback === 'function') node.connectedCallback();
@@ -912,6 +913,9 @@ class StasisElement extends StasisNode {
     queueMutation({ type: 'attributes', target: this, attributeName: name, oldValue: old, addedNodes: [], removedNodes: [], previousSibling: null, nextSibling: null });
     this._attributeChanged(name, old, value);
     if (this.tagName==='SCRIPT' && this.isConnected && (name==='src'||name==='type')) __stasisPrepareDynamicScript(this);
+    if (this.tagName==='LINK' && this.isConnected && old!==value && (name==='href'||name==='rel')) {
+      this._parserInserted=false;__stasisPrepareStylesheet(this);
+    }
   }
   getAttribute(name) {
     name = this._attributeName(name);
@@ -929,6 +933,7 @@ class StasisElement extends StasisNode {
     if (name === 'selected' && '_selected' in this) this._selected = false;
     queueMutation({ type: 'attributes', target: this, attributeName: name, oldValue: old, addedNodes: [], removedNodes: [], previousSibling: null, nextSibling: null });
     this._attributeChanged(name, old, null);
+    if(this.tagName==='LINK'&&(name==='rel'||name==='href'))this._stylesheetRequest=null;
   }
   toggleAttribute(name, force) {
     const has = this.hasAttribute(name);
@@ -1390,6 +1395,28 @@ class StasisHTMLFormElement extends StasisHTMLElement {
 class StasisHTMLAnchorElement extends StasisHTMLElement {
   get href() { return __stasisReflectURL(this,'href'); }
   set href(v) { this.setAttribute('href', v); }
+  _url() { try {return this.hasAttribute('href')?new URL(this.href):null;}catch(_){return null;} }
+  _urlPart(name) {return this._url()?.[name]||'';}
+  _setURLPart(name,value) {
+    const u=this._url();if(!u)return;
+    let v=String(value);
+    if(name==='protocol'){if(!v.endsWith(':'))v+=':';if(!/^[A-Za-z][A-Za-z0-9+.-]*:$/.test(v))return;}
+    else if(name==='pathname'&&u.host&&!v.startsWith('/'))v='/'+v;
+    else if(name==='search'&&v&&!v.startsWith('?'))v='?'+v;
+    else if(name==='hash'&&v&&!v.startsWith('#'))v='#'+v;
+    if(name==='hostname')u.host=v+(u.port?':'+u.port:'');
+    else if(name==='port')u.host=u.hostname+(v?':'+v:'');
+    else u[name]=v;
+    this.href=u.protocol+(u.host?'//'+u.host:'')+u.pathname+u.search+u.hash;
+  }
+  get protocol(){return this._urlPart('protocol');} set protocol(v){this._setURLPart('protocol',v);}
+  get host(){return this._urlPart('host');} set host(v){this._setURLPart('host',v);}
+  get hostname(){return this._urlPart('hostname');} set hostname(v){this._setURLPart('hostname',v);}
+  get port(){return this._urlPart('port');} set port(v){this._setURLPart('port',v);}
+  get pathname(){return this._urlPart('pathname');} set pathname(v){this._setURLPart('pathname',v);}
+  get search(){return this._urlPart('search');} set search(v){this._setURLPart('search',v);}
+  get hash(){return this._urlPart('hash');} set hash(v){this._setURLPart('hash',v);}
+  get origin(){return this._urlPart('origin');}
   get target() { return this._attrs.target || ''; }
   set target(v) { this.setAttribute('target', v); }
   get rel() { return this._attrs.rel || ''; }
@@ -1413,6 +1440,8 @@ class StasisHTMLLinkElement extends StasisHTMLElement {
   get rel() { return this._attrs.rel||''; } set rel(v) { this.setAttribute('rel',v); }
   get as() { return this._attrs.as||''; } set as(v) { this.setAttribute('as',v); }
   get media() { return this._attrs.media||''; } set media(v) { this.setAttribute('media',v); }
+  get integrity() { return this._attrs.integrity||''; } set integrity(v) { this.setAttribute('integrity',v); }
+  get crossOrigin() { return this.getAttribute('crossorigin'); } set crossOrigin(v) { this.setAttribute('crossorigin',v); }
 }
 class StasisHTMLImageElement extends StasisHTMLElement {
   get src() { return __stasisReflectURL(this,'src'); } set src(v) { this.setAttribute('src',v); }
@@ -1891,7 +1920,7 @@ function parseHTML(html, doc, contextTag) {
         const inSvg = tag==='SVG' || (parent ? parent.namespaceURI==='http://www.w3.org/2000/svg' && !['foreignObject','desc','title'].includes(parent.localName) : contextTag==='svg');
         const lower=open[1].toLowerCase();
         const el = inSvg&&doc ? doc.createElementNS('http://www.w3.org/2000/svg',__stasisSVGTagAdjust[lower]||lower) : createElementInternal(open[1], doc);
-        if (tag==='SCRIPT') el._parserInserted=true; // Fragment/parser scripts are never implicit executions.
+        if (tag==='SCRIPT'||tag==='LINK') el._parserInserted=true; // Fragment/parser scripts are never implicit executions.
         const attrSrc = open[2] || '';
         const attrRe = /([^\s\/>=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*)))?/g;
         let m;
@@ -2527,7 +2556,7 @@ globalThis.__stasisLoadTransfer = function (tree) {
     const el = node.namespace
       ? doc.createElementNS(node.namespace, node.name)
       : doc.createElement(node.name);
-    if (el.tagName==='SCRIPT') el._parserInserted=true;
+    if (el.tagName==='SCRIPT'||el.tagName==='LINK') el._parserInserted=true;
     __stasisSuppressMutations++;
     try {
       for (const pair of node.attributes || []) el.setAttribute(pair[0], pair[1]);
@@ -2756,12 +2785,57 @@ function __stasisPrepareDynamicScript(script) {
     setTimeout(()=>{import(filename).then(loaded,fail)},0);
   } else if(src!==null) {
     setTimeout(()=>{
-      try{__stasisEvalClassicSource(__stasisModuleSource(filename),filename,script);loaded();}
-      catch(err){fail(err);}
+      try{__stasisEvalClassicSource(__stasisModuleSource(filename),filename,script);}
+      catch(err){fail(err);return;}
+      loaded();
     },0);
   } else {
     try{__stasisEvalClassicSource(code,filename,script);}catch(err){fail(err);}
   }
+}
+
+function __stasisPrepareStylesheet(link) {
+  // Initial transfer/fragment links are owned by the embedder's existing
+  // stylesheet source map. Only DOM-created stylesheet resources start here.
+  if (!link.isConnected || link._parserInserted || __stasisSuppressMutations>0) return;
+  const rel=link.rel.toLowerCase().split(/\s+/);
+  const raw=link.getAttribute('href');
+  if(!rel.includes('stylesheet')||raw===null||!raw.trim()) {
+    link._stylesheetRequest=null;return;
+  }
+  const url=link.href;
+  if(link._stylesheetRequest===url)return;
+  link._stylesheetRequest=url;
+  setTimeout(()=>{
+    if(link._stylesheetRequest!==url)return;
+    // Do not attach stale content after removal or a concurrent href/rel change.
+    if(!link.isConnected||link.href!==url||!link.rel.toLowerCase().split(/\s+/).includes('stylesheet')){
+      link._stylesheetRequest=null;return;
+    }
+    try{
+      if(link.integrity)throw new DOMException('Stylesheet integrity verification requires host support','NotSupportedError');
+      if(!/^(https?|stasis):\/\//i.test(url))throw new TypeError('Unsupported stylesheet URL');
+      const doc=link.ownerDocument;
+      if(!doc||!doc._nativeLayoutInitialized)throw new DOMException('Native stylesheet provider required','NotSupportedError');
+      const existing=doc._stylesheetSources||{};
+      let text=Object.prototype.hasOwnProperty.call(existing,url)?existing[url]:undefined;
+      if(typeof text!=='string' && typeof globalThis.__stasisResolveModuleSource==='function')text=globalThis.__stasisResolveModuleSource(url);
+      if(typeof text!=='string')throw new TypeError('Stylesheet source unavailable: '+url);
+      if(text.length>8*1024*1024)throw new RangeError('Stylesheet resource capacity exceeded');
+      const cache=Object.assign(Object.create(null),existing);
+      cache[raw]=text;cache[url]=text;
+      if(Object.keys(cache).length>1024||Object.values(cache).reduce((total,source)=>total+(typeof source==='string'?source.length:0),0)>64*1024*1024)
+        throw new RangeError('Stylesheet cache capacity exceeded');
+      doc._stylesheetSources=cache;
+      __stasisInvalidateLayout();
+    }catch(err){
+      link._stylesheetError=String(err?.message||err);
+      console.error('Stylesheet failed:',link._stylesheetError);
+      link.dispatchEvent(new StasisEvent('error'));
+      return;
+    }
+    link.dispatchEvent(new StasisEvent('load'));
+  },0);
 }
 
 // Execute scripts in deterministic order: classic in document order, then

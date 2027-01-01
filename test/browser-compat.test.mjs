@@ -20,6 +20,10 @@ test('browser API types, focus/form reflection, inline handlers and URL state pe
       return [a.checked,a.defaultChecked,a.hasAttribute('checked')]})()`),[false,true,true]);
     assert.deepEqual(e.eval(`[new URL('..',location).href,new URL('#next',location).href]`),
       ['https://app.example/','https://app.example/docs/current?x=1#next']);
+    assert.deepEqual(e.eval(`(()=>{const a=document.createElement('a');a.href='../guide?q=term#x';return [a.origin,a.pathname,a.search,a.hash]})()`),
+      ['https://app.example','/guide','?q=term','#x']);
+    assert.equal(e.eval(`(()=>{const a=document.createElement('a');a.href='/guide?q=term#x';a.pathname='/next';a.hash='result';return a.href})()`),
+      'https://app.example/next?q=term#result');
     e.eval("history.pushState({page:2},'','../next#part')");
     assert.deepEqual(e.eval('[location.href,location.pathname,location.hash,history.state.page]'),
       ['https://app.example/next#part','/next','#part',2]);
@@ -103,5 +107,24 @@ test('classic external script retains its URL for native dynamic imports after r
   const r=await restoreEngine(snapshot,{host,pool:false});
   try{
     r.eval('launch()');r.tick();assert.equal(r.eval('result'),42);
+  }finally{r.dispose()}
+});
+
+test('dynamic stylesheet load applies actual authorized CSS after restore',async()=>{
+  const requests=[];
+  const host=moduleResolverHostEntry(url=>{requests.push(url);return url==='https://app.example/theme.css'?'#box {width:137px;height:20px}':null});
+  const e=await createEngine({host,pool:false});
+  e.loadNativeDocument('<!doctype html><main id="box" style="display:block"></main>',{viewport:{width:800,height:500}});
+  e.configureNetwork(new NetworkPolicy('https://app.example/doc','dynamic-css'));
+  e.eval(`globalThis.ready=0;globalThis.link=document.createElement('link');link.rel='stylesheet';link.href='/theme.css';link.onload=()=>ready++;document.head.append(link);`);
+  assert.equal(e.eval('ready'),0);assert.deepEqual(requests,[]);
+  const bytes=e.snapshotFull();e.dispose();
+  const r=await restoreEngine(bytes,{host,pool:false});
+  try{
+    r.tick();
+    assert.deepEqual(r.eval("[ready,document.querySelector('#box').getBoundingClientRect().width]"),[1,137]);
+    assert.deepEqual(requests,['https://app.example/theme.css']);
+    r.eval('link.remove()');
+    assert.notEqual(r.eval("document.querySelector('#box').getBoundingClientRect().width"),137);
   }finally{r.dispose()}
 });
