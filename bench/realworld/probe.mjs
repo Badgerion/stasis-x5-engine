@@ -5,9 +5,13 @@ const out={name,phase,url:m.url,pid:process.pid,scriptAssets:m.entries.filter(e=
 const policy=new NetworkPolicy(docurl,'realworld-'+name);
 if(name==='svelte'||name==='desmos')policy.allowWorkerNetwork?.();
 let e;
+let tracedLayoutCalls=0;
 const layoutProvider=process.env.STASIS_REALWORLD_TRACE_LAYOUT==='1'?((tree,viewport,extras)=>{
+ const id=++tracedLayoutCalls, start=performance.now();
+ if(process.env.STASIS_REALWORLD_TRACE==='1')console.error('native layout begin',id,typeof tree==='string'?'HTML':'live DOM');
  try{return nativeLayout(tree,viewport,extras)}
  catch(error){fs.writeFileSync(path.join(dir,'failed-layout.json'),JSON.stringify([tree,viewport,extras]));console.error('native layout failure',error?.stack||error);throw error;}
+ finally{if(process.env.STASIS_REALWORLD_TRACE==='1')console.error('native layout end',id,Math.round(performance.now()-start)+'ms')}
 }):undefined;
 function step(label,fn){if(process.env.STASIS_REALWORLD_TRACE==='1')console.error(name,phase,'begin',label);let t=performance.now();try{let v=fn();out.steps.push({label,ms:Math.round(performance.now()-t)});if(process.env.STASIS_REALWORLD_TRACE==='1')console.error(name,phase,'done',label,Math.round(performance.now()-t)+'ms');return v}catch(err){out.steps.push({label,ms:Math.round(performance.now()-t),error:String(err).slice(0,500)});return null}}
 function allowed(s){try{let u=new URL(s);return u.origin===url.origin&&u.protocol==='https:'&&!u.username&&!u.password}catch{return false}}

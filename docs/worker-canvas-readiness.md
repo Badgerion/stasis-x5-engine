@@ -76,7 +76,7 @@ or exact system font shaping.
   anchor identity resolves a subsequent route API error. Actual editor model now initializes and resumes edits; caret range geometry
   and compiled iframe preview remain unproven.
 - Desmos advances beyond the prior WASM stack trap and missing entropy API,
-  but its current deployed boot still requires `Intl`.
+  and now has bounded English Intl support. Heavy native layout during startup remains unproven.
 
 Previous W3C tabs, React/Vue/Svelte TodoMVC and Calculator.net feature gates
 remain in the public smoke suite. The deterministic framework tests still run

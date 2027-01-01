@@ -46,7 +46,6 @@ Real HTTP worker tests also validate the local loopback transport with actual
 requests completed once after cold restore, plus Node → Rust → Node transfer
 with top-level await. No public site source or heap images are committed.
 
-Next gates include complete editor text geometry/preview, broader Intl/Desmos
-startup, persistent browser-wide databases, worker storage and remaining
+Next gates include complete editor text geometry/preview, broader locale data and Desmos startup/layout performance, persistent browser-wide databases, worker storage and remaining
 graphics/rendering parity. Trusted host operations still need external
 resource limits.

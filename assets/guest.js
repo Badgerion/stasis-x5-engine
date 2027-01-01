@@ -418,9 +418,25 @@ function queueMutation(record) {
 class StasisMutationObserver {
   constructor(callback) { this._callback = callback; this._targets = []; this._queue = []; this._scheduled = false; }
   observe(target, options) {
-    options = options || {};
-    if (!options.childList && !options.attributes && !options.characterData) {
-      throw new TypeError('MutationObserver.observe requires childList, attributes, or characterData');
+    if (!(target instanceof StasisNode)) throw new TypeError('MutationObserver target must be a Node');
+    const input = options || {};
+    const hasFilter = input.attributeFilter !== undefined;
+    const hasAttributeOldValue = input.attributeOldValue !== undefined;
+    const hasCharacterOldValue = input.characterDataOldValue !== undefined;
+    options = {
+      childList:!!input.childList,subtree:!!input.subtree,
+      attributes:input.attributes===undefined ? hasFilter||hasAttributeOldValue : !!input.attributes,
+      characterData:input.characterData===undefined ? hasCharacterOldValue : !!input.characterData,
+      attributeOldValue:!!input.attributeOldValue,characterDataOldValue:!!input.characterDataOldValue
+    };
+    if (hasFilter) {
+      if (input.attributeFilter==null || typeof input.attributeFilter[Symbol.iterator]!=='function') throw new TypeError('attributeFilter must be iterable');
+      options.attributeFilter=Array.from(input.attributeFilter,String);
+    }
+    if ((!options.attributes && (options.attributeOldValue||hasFilter)) ||
+        (!options.characterData && options.characterDataOldValue) ||
+        (!options.childList && !options.attributes && !options.characterData)) {
+      throw new TypeError('Invalid MutationObserver options');
     }
     this._targets = this._targets.filter(t => t.target !== target);
     this._targets.push({ target, options });
@@ -1110,6 +1126,8 @@ class StasisElement extends StasisNode {
   scrollIntoView() { const r=this.getBoundingClientRect(); globalThis.scrollTo(globalThis.scrollX||0,r.top+(globalThis.scrollY||0)); }
 }
 class StasisHTMLElement extends StasisElement {
+  get lang() { return this.getAttribute('lang') || ''; }
+  set lang(v) { this.setAttribute('lang',v); }
   constructor() { super('div'); }
   get title() { return this._attrs.title || ''; }
   set title(v) { this.setAttribute('title', v); }
@@ -2365,8 +2383,11 @@ class StasisDocument extends StasisNode {
     } finally { __stasisSuppressMutations--; }
     this.activeElement = this.body;
     this._hasFocus = true; // Active virtual browsing surface.
+    this._visibilityState = 'visible';
   }
   hasFocus() { return this===globalThis.document && this._hasFocus; }
+  get visibilityState() { return this._visibilityState; }
+  get hidden() { return this._visibilityState==='hidden'; }
   get defaultView() { return this===globalThis.document ? globalThis.window : null; }
   get location() { return this===globalThis.document ? globalThis.location : null; }
   get URL() { return this.location ? this.location.href : 'about:blank'; }
@@ -3168,6 +3189,14 @@ globalThis.__stasisSetDocumentFocus = function (focused) {
   if (doc._hasFocus!==value) {
     doc._hasFocus=value;
     globalThis.dispatchEvent(new StasisFocusEvent(value?'focus':'blur'));
+  }
+  return value;
+};
+globalThis.__stasisSetDocumentVisibility = function (state) {
+  const value=String(state),doc=globalThis.document;
+  if(value!=='visible'&&value!=='hidden')throw new TypeError('Invalid document visibility');
+  if(doc._visibilityState!==value){
+    doc._visibilityState=value;doc.dispatchEvent(new StasisEvent('visibilitychange'));
   }
   return value;
 };
