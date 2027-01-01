@@ -60,7 +60,12 @@ revived.eval("document.getElementById('b').click(); n")?;      // 1
 CLI: `stasis-x5 eval|base|snapshot|restore|fork|restore-diff|info`.
 Compiled guest module is disk-cached under `~/.cache/stasis-x5`
 (`STASIS_X5_CACHE_DIR` overrides), so repeat CLI runs start in about 20 ms
-instead of about 1 s of cranelift compilation.
+instead of about 1 s of cranelift compilation. This directory contains
+trusted native executable artifacts, not untrusted tenant snapshots. Keep
+it private to the embedding service, never accept uploaded `.cwasm` files,
+and set `STASIS_X5_DISABLE_CACHE=1` if no trusted cache location is available.
+New entries are published atomically to avoid readers mapping a partial
+artifact during simultaneous starts.
 
 Measured Rust vs JavaScript host, same machine, median:
 small tab diff 8.6 KiB (JS 10.0 KiB), freeze 5.1 ms (JS about 7.8 to 10 ms),

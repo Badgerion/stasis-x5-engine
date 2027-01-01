@@ -77,3 +77,26 @@ fn policy_validation_and_recoverable_guest_exception() {
     assert!(!guest.poisoned());
     assert_eq!(guest.eval("42").unwrap(), json!(42));
 }
+
+#[test]
+fn independent_concurrent_stores_share_epoch_but_not_each_others_deadlines(){
+    use std::sync::Barrier;
+    let host=host_table(vec![("slowHost".into(),Arc::new(|_|{std::thread::sleep(Duration::from_millis(350));Ok(json!(80))}))]);
+    let clock:Clock=Arc::new(||0.0);
+    let base=create_base_image(host.clone(),clock.clone()).unwrap();
+    let mut short=restore_engine_with_execution_policy(&[&base],None,host.clone(),clock.clone(),GuestResourceLimits::default(),deadline(100)).unwrap();
+    let mut long=restore_engine_with_execution_policy(&[&base],None,host,clock,GuestResourceLimits::default(),deadline(3000)).unwrap();
+    short.eval("globalThis.secret='short'").unwrap();long.eval("globalThis.secret='long'").unwrap();
+    let b=Arc::new(Barrier::new(2));let other=b.clone();
+    let worker=std::thread::spawn(move||{
+        b.wait();let started=Instant::now();let result=short.eval("while(true){}").unwrap_err();
+        assert_eq!(result.code,"guest-deadline");assert!(short.poisoned());assert!(started.elapsed()<Duration::from_secs(5));
+        println!("short store deadline retired_ms={}",started.elapsed().as_millis());
+    });
+    other.wait();let started=Instant::now();
+    assert_eq!(long.eval("[secret,slowHost()+1]").unwrap(),json!(["long",81]));
+    assert!(!long.poisoned());assert!(started.elapsed()>=Duration::from_millis(350));
+    assert_eq!(long.eval("secret").unwrap(),json!("long"));
+    println!("healthy concurrent long store ms={}",started.elapsed().as_millis());
+    worker.join().unwrap();
+}

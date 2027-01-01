@@ -44,7 +44,7 @@ function sessionConfig(options,restore,snapshot){
 }
 
 class HostSession{
-  #child;#settings;#state='starting';#poisoned=false;#pending=null;#id=0;#exited;#exitResolve;#release;
+  #child;#settings;#state='starting';#poisoned=false;#pending=null;#serializing=false;#id=0;#exited;#exitResolve;#release;
   constructor(settings,release){
     this.#settings=settings;this.#release=release;
     this.#exited=new Promise(resolve=>{this.#exitResolve=resolve;});
@@ -128,13 +128,21 @@ class HostSession{
   #request(op,args,ms=this.#settings.deadlineMs){
     if(this.#state!=='active'&&!(this.#state==='starting'&&op==='init'))
       return Promise.reject(error('host-session-closed','isolated host unavailable; restore a previous checkpoint in a new session'));
-    if(this.#pending)return Promise.reject(error('host-session-busy','one operation per isolated session; await it before issuing another'));
+    if(this.#pending||this.#serializing)return Promise.reject(error('host-session-busy','one operation per isolated session; await it before issuing another'));
     // Prepare a bounded transport frame in the trusted caller process.
     // The elapsed child operation is measured after serialization, since
     // arbitrary caller-defined getters cannot be preempted in this process.
     let frame;
+    // V8 serialization may execute enumerable getters on trusted caller
+    // objects. Reserve the operation while encoding as well as while it
+    // is in flight: a reentrant request must not reuse the same wire ID.
+    this.#serializing=true;
     try{frame=encodeHostFrame({id:this.#id+1,op,args},this.#settings.maxMessageBytes);}
     catch(err){return Promise.reject(err);}
+    finally{this.#serializing=false;}
+    // A getter may have explicitly closed the session or manager.
+    if(this.#state!=='active'&&!(this.#state==='starting'&&op==='init'))
+      return Promise.reject(error('host-session-closed','isolated host unavailable; restore a previous checkpoint in a new session'));
     return new Promise((resolve,reject)=>{
       const pending={id:++this.#id,op,ms,deadline:performance.now()+ms,resolve,reject,timer:null};
       this.#pending=pending;

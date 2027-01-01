@@ -168,3 +168,38 @@ The alternate Wasmtime engine compiles epoch checks into the outer guest Wasm, i
 On expiry, `guest-deadline` retires the entire instance, including pooled stores, instead of returning a potentially inconsistent guest heap. Fallible snapshot methods refuse it; restore the last successfully completed checkpoint with explicitly chosen host policy. Deadline policy is not guest data and is not stored in the image. A normal cooperative guest exception remains recoverable.
 
 This is a **guest-execution deadline, not a process watchdog or strict kernel SLA**: Wasmtime checks at instrumented guest function/backedge points, subject to host scheduling. A blocking native Rust host callback (including host layout, clock, or application callbacks) cannot be preempted by epochs. If it eventually returns after the deadline, the result is rejected and the store is retired; if it never returns, the caller is still blocked. Host I/O and all native host computation need their own deadlines or process supervision. Epoch execution does not bound process memory/RSS or provide active-session admission. Use an external supervisor and OS isolation for those constraints; the Node subprocess manager above is a separate supported host path.
+
+The single-operation reservation includes trusted caller serialization:
+V8 may invoke enumerable getters while encoding an object, so a reentrant
+session operation receives `host-session-busy` rather than sharing a
+wire ID with the original request. If a getter closes the session, its
+original request is not dispatched. As before, this synchronous parent
+serialization is not covered by the child deadline and is not untrusted
+code execution isolation.
+
+An additional process-level regression runs two independent active tenants
+inside one two-slot manager, triggers the external 2,500ms timeout in the
+first child's noncooperative host callback, verifies that the healthy child
+continues independently, and refuses a replacement until the retiring
+process actually exits. The former tenant's original 1,614,295-byte guest
+snapshot is then restored into a new PID, and both tenant values and host
+factory callback counters remain independent. Another regression admits a
+16 MiB and a 64 MiB capped child concurrently; the smaller guest cannot
+allocate 32 MiB, and a 45,940,736-byte expanded guest image (compressed
+1,612,313 bytes in the local fixture) cannot be restored under the smaller
+cap. The healthy larger child retains its actual array contents. These
+checks measure Wasm linear-memory admission, not total child RSS; stale
+snapshots must remain authenticated and access-controlled by the embedder.
+
+The simultaneous Rust deadline regression uses independent stores on the
+same epoch ticker. The 100ms short store executing a guest infinite loop
+was retired after 220ms in the local scheduled run; the 3,000ms long store
+completed its genuine native 350ms host callback after 361ms and retained
+its own active guest state. This verifies independence and late-result
+rejection rather than an exact timing SLA. The compiled Wasmtime cache
+publication test concurrently reads the same cache path while writers
+replace complete files, observing only complete old/new byte images. The
+exact supervisor review passed 11/11 Node process tests, 50/50 Rust unit
+tests and 4/4 Rust deadline integration tests. The native compiled cache is
+trusted executable data and requires an embedder-controlled private cache
+location; disable disk caching if that assumption cannot be guaranteed.

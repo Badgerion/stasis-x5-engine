@@ -81,8 +81,49 @@ rejects the known denial image and identical viewport sources. The optional
 `STASIS_REALWORLD_NATIVE_LAYOUT_HELPER` same-source layout helper can accelerate
 this gate.
 
-**Remaining release gate:** obtain authorized actual geographic PNG tile bytes
+**Remaining original-provider gate:** obtain authorized actual geographic PNG tile bytes
 from an approved provider/host capture, validate the real Leaflet image load
 lifecycle, compose the visible native geometry with attribution present,
 compare exact rendered pixels across a fresh process and confirm a genuine pan
 or zoom changes them. Do not treat returned error artwork as map content.
+
+## Independent self-rendered geographic fixture
+
+The default tile server denial remains binding. Instead of retrying it or
+using another proxy, obtain the separate, openly offered [simplified land
+polygon dataset](https://osmdata.openstreetmap.de/data/land-polygons.html).
+The exact 24,454,466-byte Jan 1, 2027 Mercator shapefile archive had SHA-256
+`99ea84fe03cdd854a59322daa621d1a699bbb5bf179dcbcdd2b27a29e55ab72c`.
+Its ODbL source is © OpenStreetMap contributors. The offline renderer
+`osm-self-rendered.py` reads checked polygon records and rasterizes actual
+land/water geometry at the twelve viewport z/x/y coordinates, using
+original colors and an explicit manifest. It does not fetch, proxy, or
+reproduce the tile provider's artwork. It is coastline-only, not roads or
+labels, and it is a separate fixture path explicitly labeled as such.
+
+The unmodified public Leaflet app consumed those host-approved locally
+rendered fixtures under `--self-rendered-geography`: six visible natural
+256×256 PNGs and the authentic attribution. Across a fresh process it
+preserved the map/control identities, exact tile geometry, and the
+409×548 geographic raster with 224,132 painted pixels. The genuine Zoom
+In advanced 5→6 with six different tile coordinates and changed raster
+SHA-256 from `3bbc78c9de6e8df7e7b3eb9a662cb89b004c8b1978106527790445d3e68ad04d`
+to `09e2b0259d0e651f340182034a6eaf107326c77d151e257ca1f466955a922bbc`.
+Result: `OSM_SELF_RENDERED_GEOGRAPHY_COLD_PASS`. Real geographic rendering,
+interaction and resumption are proven for the self-rendered geographic
+fixture; original provider tile delivery remains externally unavailable.
+
+To reproduce, download the licensed polygon archive once from its official
+source and supply a JSON list of the twelve observed tile URLs as coordinate
+identifiers (the first six above and the corresponding z6 tiles x31,32,
+y20,21,22). No tile HTTP request is made:
+
+```sh
+python3 bench/realworld/osm-self-rendered.py simplified-land.zip /tmp/geographic-fixture urls.json
+STASIS_OSM_CAPTURE_MANIFEST=/tmp/geographic-fixture/manifest.json node bench/realworld/osm-raster.mjs freeze --self-rendered-geography
+STASIS_OSM_CAPTURE_MANIFEST=/tmp/geographic-fixture/manifest.json node bench/realworld/osm-raster.mjs restore --self-rendered-geography
+```
+
+No geographic dataset or tile binaries are committed; separate operator
+provenance is retained locally and the gate never asserts the generated
+fixtures are provider responses.

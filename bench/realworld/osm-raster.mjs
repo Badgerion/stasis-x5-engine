@@ -9,14 +9,17 @@ import {createHash} from 'node:crypto';
 import {deflateSync} from 'node:zlib';
 import assert from 'node:assert/strict';
 import {createEngine,restoreEngine,moduleResolverHostEntry,NetworkPolicy,createCapturedPngStore} from '../../src/index.js';
-const mode=process.argv[2],synthetic=process.argv.includes('--synthetic-fixture');
+const mode=process.argv[2],synthetic=process.argv.includes('--synthetic-fixture'),selfRendered=process.argv.includes('--self-rendered-geography');
 if(!['freeze','restore'].includes(mode))throw Error('Specify freeze or restore');
 const manifestPath=process.env.STASIS_OSM_CAPTURE_MANIFEST;
 if(!synthetic&&!manifestPath)throw Error('Approved local tile manifest required (no ambient tile transport)');
+if(synthetic&&selfRendered)throw Error('Select only one fixture mode');
 if(synthetic&&manifestPath)throw Error('Select only one capture source');
 const captures=synthetic?{}:JSON.parse(fs.readFileSync(manifestPath,'utf8'));
+const provenance=selfRendered?JSON.parse(fs.readFileSync(path.join(path.dirname(manifestPath),'provenance.json'),'utf8')):null;
+if(selfRendered){assert.equal(provenance.scope,'locally rendered geographic land/water only; no provider tile responses');assert.match(provenance.sourceSha256,/^[0-9a-f]{64}$/);assert.match(provenance.license,/OpenStreetMap contributors/);}
 const dir=path.resolve('realworld-results/osm'),m=JSON.parse(fs.readFileSync(path.join(dir,'input.json'),'utf8'));
-const proofFile=path.join(dir,'host-raster-'+(synthetic?'synthetic':'approved'));
+const proofFile=path.join(dir,'host-raster-'+(synthetic?'synthetic':selfRendered?'self-rendered':'approved'));
 const page=new URL(m.url),policy=new NetworkPolicy(page.href,'osm-host-raster');
 const src=new Map(m.entries.filter(x=>x.src&&x.code).map(x=>[x.src,x.code]));
 const hash=s=>createHash('sha256').update(s).digest('hex');
@@ -103,7 +106,7 @@ try {
     const s=state(),raster=draw(s);assert.ok(s.mapIdentity&&s.controlIdentity);
     const bytes=e.snapshot();fs.writeFileSync(proofFile+'.bin',bytes);
     fs.writeFileSync(proofFile+'.json',JSON.stringify({now,state:s,raster,sources:[...added.values()]}));
-    console.log(JSON.stringify({status:'FROZEN',synthetic,snapshotBytes:bytes.length,state:s,raster}));
+    console.log(JSON.stringify({status:'FROZEN',synthetic,selfRendered,provenance,snapshotBytes:bytes.length,state:s,raster}));
   } else {
     const before=state();assert.deepEqual(before,prior.state);assert.deepEqual(draw(before),prior.raster);
     assert.ok(before.mapIdentity&&before.controlIdentity);
@@ -111,6 +114,6 @@ try {
     const after=settle(before.zoom+1),raster=draw(after);
     assert.ok(after.mapIdentity&&after.controlIdentity);assert.notEqual(raster.hash,prior.raster.hash);
     assert.notDeepEqual(after.tiles.map(x=>x.url).sort(),before.tiles.map(x=>x.url).sort());
-    console.log(JSON.stringify({status:synthetic?'OSM_SYNTHETIC_CAPTURE_COLD_PASS':'OSM_OPERATOR_CAPTURE_RASTER_COLD_PASS',before:prior.raster,after:raster,zoom:after.zoom,sources:[...added.values()]}));
+    console.log(JSON.stringify({status:synthetic?'OSM_SYNTHETIC_CAPTURE_COLD_PASS':selfRendered?'OSM_SELF_RENDERED_GEOGRAPHY_COLD_PASS':'OSM_OPERATOR_CAPTURE_RASTER_COLD_PASS',before:prior.raster,after:raster,zoom:after.zoom,provenance,sources:[...added.values()]}));
   }
 } finally {e.dispose()}

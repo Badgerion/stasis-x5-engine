@@ -4,7 +4,7 @@ import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {performance} from 'node:perf_hooks';
-import {createHostSessionManager,StasisSnapshotError} from '../src/index.js';
+import {createHostSessionManager,StasisSnapshotError,decodeHeader} from '../src/index.js';
 import {HostFrameReader,encodeHostFrame} from '../src/host-session-protocol.js';
 
 const code=expected=>err=>err instanceof StasisSnapshotError&&err.code===expected;
@@ -170,4 +170,62 @@ test('length-framed pipe parser bounds allocation and handles partial frames in 
   assert.deepEqual(seen,[{a:Buffer.from([1,2])},{b:9}]);
   const bad=Buffer.alloc(4);bad.writeUInt32BE(limit+1);
   assert.throws(()=>r.push(bad),code('host-message-limit'));
+});
+
+test('request encoding reserves the wire ID against reentrant trusted getters and respects a close during serialization',async()=>{
+  const m=createHostSessionManager({maxActiveSessions:1,deadlineMs:10000});
+  try{
+    const e=await m.create();let nested,closing;
+    const opts={get stylesheets(){nested=e.eval('globalThis.unexpected=true').then(()=>null,err=>err);return {};}};
+    await e.loadNativeDocument('<p id="first">valid</p>',opts);
+    assert.equal((await nested).code,'host-session-busy');
+    assert.equal(await e.eval('typeof unexpected'),'undefined');
+    assert.equal(await e.eval('document.querySelector("#first").textContent'),'valid');
+    const closeOpts={get stylesheets(){closing=e.close();return {};}};
+    await assert.rejects(e.loadNativeDocument('<p>not executed</p>',closeOpts),code('host-session-closed'));
+    await closing;assert.equal(m.stats().active,0);assert.equal(e.poisoned,false);
+  }finally{await m.close()}
+});
+
+test('two active isolated tenant processes: one deadline cannot poison the other or prematurely free admission',async()=>{
+ const {path,cleanup}=fixture(),m=createHostSessionManager({maxActiveSessions:2,deadlineMs:2500,startupDeadlineMs:30000});
+ try{
+  const [a,b]=await Promise.all([m.create({hostModule:path,hostConfig:{seed:100}}),m.create({hostModule:path,hostConfig:{seed:200}})]);
+  assert.notEqual(a.pid,b.pid);assert.equal(m.stats().active,2);
+  await a.eval('globalThis.secret="A";localStorage.setItem("key",secret)');
+  await b.eval('globalThis.secret="B";localStorage.setItem("key",secret)');
+  const snapshotA=await a.snapshotFull();
+  const timed=assert.rejects(a.eval('stall()'),code('host-deadline'));
+  assert.deepEqual(await b.eval('[secret,localStorage.getItem("key"),bump()]'),['B','B',201]);
+  await assert.rejects(m.create(),code('host-admission-limit'));
+  const started=performance.now();await timed;
+  assert.equal(a.state,'terminating');assert.equal(m.stats().active,2);
+  await assert.rejects(m.create(),code('host-admission-limit'));
+  await a.waitForExit();assert.equal(m.stats().active,1);assert.equal(b.poisoned,false);
+  const c=await m.restore(snapshotA,{hostModule:path,hostConfig:{seed:100}});
+  assert.notEqual(c.pid,a.pid);assert.deepEqual(await c.eval('[secret,localStorage.getItem("key"),bump()]'),['A','A',101]);
+  assert.deepEqual(await b.eval('[secret,localStorage.getItem("key"),bump()]'),['B','B',202]);
+  console.log('concurrent tenant deadline test',JSON.stringify({deadlineMs:2500,waitAfterHealthyMs:Math.round(performance.now()-started),active:m.stats().active,snapshotBytes:snapshotA.length}));
+ }finally{await m.close();cleanup()}
+ assert.equal(m.stats().active,0);
+});
+
+test('separate child heap admission: smaller guest cap denies growth and cannot restore an expanded tenant snapshot',async()=>{
+ const MiB=1024*1024,m=createHostSessionManager({maxActiveSessions:2,deadlineMs:15000});
+ try{
+  const [small,larger]=await Promise.all([
+    m.create({engineOptions:{maxGuestMemoryBytes:16*MiB}}),
+    m.create({engineOptions:{maxGuestMemoryBytes:64*MiB}})
+  ]);
+  await assert.rejects(small.eval('globalThis.big=new ArrayBuffer(32*1024*1024);true'));
+  if(!small.poisoned)assert.equal(decodeHeader(await small.snapshotFull()).memorySize,16*MiB);
+  await larger.eval('globalThis.big=new Uint8Array(32*1024*1024);big[big.length-1]=91;true');
+  const snapshot=await larger.snapshotFull(),memory=decodeHeader(snapshot).memorySize;
+  assert.ok(memory>16*MiB&&memory<=64*MiB);
+  await small.close();assert.equal(m.stats().active,1);
+  await assert.rejects(m.restore(snapshot,{engineOptions:{maxGuestMemoryBytes:16*MiB}}),code('guest-memory-limit'));
+  assert.deepEqual(await larger.eval('[big.length,big[big.length-1]]'),[32*MiB,91]);
+  console.log('isolated heap admission',JSON.stringify({smallLimit:16*MiB,largerLimit:64*MiB,admittedMemory:memory,snapshotBytes:snapshot.length}));
+ }finally{await m.close()}
+ assert.equal(m.stats().active,0);
 });
