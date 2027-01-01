@@ -500,6 +500,7 @@ static JSModuleDef *module_loader(JSContext *c, const char *name, void *opaque, 
 #include "nested.inc"
 #include "fonts.inc"
 #include "sample_color_raster.inc"
+#include "collator.inc"
 #include "workers.inc"
 
 __attribute__((export_name("stasis_init")))
@@ -528,6 +529,7 @@ int stasis_init(void) {
       JS_NewCFunction(ctx, drain_rejections, "__stasisTakeUnhandledRejections", 0), 0);
   install_worker_main_api(ctx, global);
   install_font_api(ctx,global);
+  install_collator_api(ctx,global);
   install_sample_color_api(ctx,global);
   install_nested_api(ctx,global);
   JS_FreeValue(ctx, global);

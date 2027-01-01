@@ -375,7 +375,70 @@ function Segmenter(locales,options){
 Segmenter.supportedLocalesOf=supportedLocalesOf;
 Segmenter.prototype.resolvedOptions=function(){return {locale:this._cfg.locale,granularity:this._cfg.granularity};};
 Segmenter.prototype.segment=function(value){const input=String(value);if(input.length>524288)throw new DOMException('Intl segmentation size limit exceeded','QuotaExceededError');return new Segments(input,this._cfg.granularity==='word'?words(input):graphemes(input));};
-const intl={getCanonicalLocales:canonicalLocales,Locale,NumberFormat,DateTimeFormat,PluralRules,ListFormat,Segmenter,
+
+// ICU4X backed sorting. The native bridge has no persistent host state; the
+// ordinary JS object, resolved options and bound compare closure are snapshot
+// resident. Deliberately advertise only the verified locale inventory.
+const nativeCollator=globalThis.__stasisNativeCollator;
+delete globalThis.__stasisNativeCollator;
+const COLLATOR_LOCALES=new Set(['en','en-US','en-GB','de','de-DE','sv','sv-SE','tr','tr-TR','fr','fr-FR']);
+const colState=new WeakMap();
+function colLocale(s){
+  const t=parseTag(s);let base=tagString(t,true);
+  while(base){if(COLLATOR_LOCALES.has(base))return base;const dash=base.lastIndexOf('-');if(dash<0)break;base=base.slice(0,dash);}
+  return null;
+}
+function colSupportedLocales(list,options){
+  const requested=canonicalLocales(list),o=opts(options);option(o,'localeMatcher',['lookup','best fit'],'best fit');
+  return requested.filter(s=>colLocale(s)!==null);
+}
+function colConfig(locales,options){
+  const requested=canonicalLocales(locales),o=opts(options);
+  const usage=option(o,'usage',['sort','search'],'sort');
+  option(o,'localeMatcher',['lookup','best fit'],'best fit');
+  if(usage==='search')throw unsupported('Intl.Collator search usage is not installed');
+  const selected=requested.find(s=>colLocale(s)!==null)||'en-US';
+  const matched=colLocale(selected)||'en-US',t=parseTag(selected);
+  const locale=matched==='en-US'?matched:matched.split('-')[0];
+  // Only default collation is advertised; valid unavailable collations
+  // fall back to default, as ResolveLocale does for unsupported values.
+  const requestedCollation=o.collation;
+  if(requestedCollation!==undefined&&!/^[a-zA-Z0-9]{3,8}(?:-[a-zA-Z0-9]{3,8})*$/.test(String(requestedCollation)))throw invalid('Invalid collation');
+  const extNumeric=uGet(t,'kn'),extCase=uGet(t,'kf');
+  const optNumeric=o.numeric;
+  const numeric=optNumeric===undefined?extNumeric==='true':Boolean(optNumeric);
+  const caseFirst=option(o,'caseFirst',['upper','lower','false'],['upper','lower','false'].includes(extCase)?extCase:'false');
+  const sensitivity=option(o,'sensitivity',['base','accent','case','variant'],'variant');
+  const ignorePunctuation=Boolean(o.ignorePunctuation);
+  const extensions=[];
+  if(extCase===caseFirst)extensions.push('kf',caseFirst);
+  if(extNumeric==='true'&&numeric||extNumeric==='false'&&!numeric)extensions.push('kn',...(numeric?[]:['false']));
+  const resolved={locale:locale+(extensions.length?'-u-'+extensions.join('-'):''),usage,sensitivity,ignorePunctuation,collation:'default',numeric,caseFirst};
+  const flags=['base','accent','case','variant'].indexOf(sensitivity)+(numeric?4:0)+({'false':0,upper:8,lower:16}[caseFirst])+(ignorePunctuation?32:0);
+  return {locale,flags,resolved};
+}
+function Collator(locales,options){
+  if(!new.target)return new Collator(locales,options);
+  const c=colConfig(locales,options);
+  if(typeof nativeCollator!=='function')throw unsupported('Intl collation provider unavailable');
+  nativeCollator(c.locale,c.flags,'',''); // Validate real data at construction.
+  const compare=(a,b)=>{
+    if(typeof a==='symbol'||typeof b==='symbol')throw new TypeError('Cannot convert a Symbol value to a string');
+    a=String(a);b=String(b);
+    if(a.length>65536||b.length>65536)throw new DOMException('Intl collation input exceeds size limit','QuotaExceededError');
+    return nativeCollator(c.locale,c.flags,a,b);
+  };
+  colState.set(this,{compare,resolved:c.resolved});
+}
+function stateForCollator(self){const state=colState.get(self);if(!state)throw new TypeError('Invalid Intl.Collator receiver');return state;}
+Object.defineProperties(Collator.prototype,{
+  compare:{get:function(){return stateForCollator(this).compare;},configurable:true},
+  resolvedOptions:{value:function(){return {...stateForCollator(this).resolved};},writable:true,configurable:true},
+  [Symbol.toStringTag]:{value:'Intl.Collator',configurable:true},
+});
+Object.defineProperty(Collator,'supportedLocalesOf',{value:colSupportedLocales,writable:true,configurable:true});
+
+const intl={Collator,getCanonicalLocales:canonicalLocales,Locale,NumberFormat,DateTimeFormat,PluralRules,ListFormat,Segmenter,
   supportedValuesOf(key){
     switch(String(key)){
       case 'calendar':return ['gregory'];
@@ -391,6 +454,7 @@ for(const k of Object.keys(intl))Object.defineProperty(intl,k,{value:intl[k],wri
 Object.defineProperty(intl,Symbol.toStringTag,{value:'Intl',configurable:true});
 Object.defineProperty(globalThis,'Intl',{value:intl,writable:true,configurable:true});
 function bindMethod(proto,name,fn){Object.defineProperty(proto,name,{value:fn,writable:true,configurable:true});}
+bindMethod(String.prototype,'localeCompare',function(that,l,o){if(this==null)throw new TypeError('Invalid localeCompare receiver');return new Collator(l,o).compare(this,that);});
 bindMethod(Number.prototype,'toLocaleString',function(l,o){return new NumberFormat(l,o).format(Number.prototype.valueOf.call(this));});
 bindMethod(BigInt.prototype,'toLocaleString',function(l,o){return new NumberFormat(l,o).format(BigInt.prototype.valueOf.call(this));});
 function dateLocale(value,l,o,kind){

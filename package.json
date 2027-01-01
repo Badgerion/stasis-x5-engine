@@ -3,14 +3,15 @@
   "version": "0.7.0",
   "description": "Stasis X5 Engine: freeze a running JavaScript runtime and revive it in another process. Own QuickJS guest in WebAssembly, JS host for Node and Vercel serverless, snapshotable linear memory, guest DOM.",
   "scripts": {
-    "test": "node --test test/engine.test.mjs test/dom.test.mjs test/base.test.mjs test/pool.test.mjs test/wasm-package.test.mjs test/network-guest.test.mjs test/layout-wasm.test.mjs test/live-layout-package.test.mjs test/framework-resume.test.mjs test/crypto-resume.test.mjs test/timing-resume.test.mjs test/browser-compat.test.mjs test/blob-resume.test.mjs test/pointer-resume.test.mjs test/canvas-resume.test.mjs test/offscreen-transfer-resume.test.mjs test/image-bitmap-resume.test.mjs test/canvas-raster-fast.test.mjs test/fonts-resume.test.mjs test/worker-resume.test.mjs test/message-channel-resume.test.mjs test/regexp-legacy.test.mjs test/upstream-quickjs.test.mjs test/template-anchor-resume.test.mjs test/worker-network.test.mjs test/indexeddb-resume.test.mjs test/intl-resume.test.mjs test/dom-observer-inference.test.mjs test/range-layout.test.mjs test/gzip-stream-resume.test.mjs test/iframe-resume.test.mjs test/external-iframe-resume.test.mjs test/frame-workers-resume.test.mjs test/frame-data-resume.test.mjs test/svelte-preview-resume.test.mjs test/nested-wasm-resume.test.mjs test/detached-documents.test.mjs test/script-lifecycle.test.mjs test/cssom-resume.test.mjs test/dom-parser-resume.test.mjs test/text-codec-resume.test.mjs test/media-element-resume.test.mjs test/broadcast-channel-resume.test.mjs test/hit-testing-resume.test.mjs test/captured-raster.test.mjs test/host-session.test.mjs test/animation-resume.test.mjs test/svg-geometry-resume.test.mjs test/software-shader-stage.test.mjs test/software-shader-raster-inner.test.mjs test/software-shader-native-raster.test.mjs test/software-webgl2.test.mjs test/software-webgl2-worker.test.mjs test/worker-raf-resume.test.mjs test/large-module-resume.test.mjs test/webidl-reflection-resume.test.mjs test/namespace-attributes-resume.test.mjs test/namespace-authority.test.mjs test/websocket-resume.test.mjs test/compiler-global-index.test.mjs test/source-position-resume.test.mjs",
+    "test": "node --test test/engine.test.mjs test/dom.test.mjs test/base.test.mjs test/pool.test.mjs test/wasm-package.test.mjs test/network-guest.test.mjs test/layout-wasm.test.mjs test/live-layout-package.test.mjs test/framework-resume.test.mjs test/crypto-resume.test.mjs test/timing-resume.test.mjs test/browser-compat.test.mjs test/blob-resume.test.mjs test/pointer-resume.test.mjs test/canvas-resume.test.mjs test/offscreen-transfer-resume.test.mjs test/image-bitmap-resume.test.mjs test/canvas-raster-fast.test.mjs test/fonts-resume.test.mjs test/worker-resume.test.mjs test/message-channel-resume.test.mjs test/regexp-legacy.test.mjs test/upstream-quickjs.test.mjs test/template-anchor-resume.test.mjs test/worker-network.test.mjs test/indexeddb-resume.test.mjs test/intl-resume.test.mjs test/dom-observer-inference.test.mjs test/range-layout.test.mjs test/gzip-stream-resume.test.mjs test/iframe-resume.test.mjs test/external-iframe-resume.test.mjs test/frame-workers-resume.test.mjs test/frame-data-resume.test.mjs test/svelte-preview-resume.test.mjs test/nested-wasm-resume.test.mjs test/detached-documents.test.mjs test/script-lifecycle.test.mjs test/cssom-resume.test.mjs test/dom-parser-resume.test.mjs test/text-codec-resume.test.mjs test/media-element-resume.test.mjs test/broadcast-channel-resume.test.mjs test/hit-testing-resume.test.mjs test/captured-raster.test.mjs test/host-session.test.mjs test/animation-resume.test.mjs test/svg-geometry-resume.test.mjs test/software-shader-stage.test.mjs test/software-shader-raster-inner.test.mjs test/software-shader-native-raster.test.mjs test/software-webgl2.test.mjs test/software-webgl2-worker.test.mjs test/worker-raf-resume.test.mjs test/large-module-resume.test.mjs test/webidl-reflection-resume.test.mjs test/namespace-attributes-resume.test.mjs test/namespace-authority.test.mjs test/websocket-resume.test.mjs test/compiler-global-index.test.mjs test/source-position-resume.test.mjs test/dom-collections-resume.test.mjs test/nested-wasm-memory-import.test.mjs test/collator-resume.test.mjs test/console-resume.test.mjs test/intl-mixed-date-resume.test.mjs",
     "bench": "node bench/benchmark.mjs",
     "bench:pagesize": "node bench/pagesize.mjs",
     "bench:pool": "node bench/pool.mjs",
     "test:wasm": "node --test test/wasm-package.test.mjs",
     "pack:check": "npm pack --dry-run",
     "test:frameworks": "node --test test/framework-resume.test.mjs",
-    "bench:realworld": "sh bench/realworld/run.sh"
+    "bench:realworld": "sh bench/realworld/run.sh",
+    "test:session-transport": "node --test test/session-transport.test.mjs"
   },
   "keywords": [
     "javascript",
@@ -29,7 +30,11 @@
       "types": "./src/index.d.ts",
       "default": "./src/index.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./session-transport": {
+      "types": "./src/session-transport.d.ts",
+      "default": "./src/session-transport.js"
+    }
   },
   "devDependencies": {
     "dompurify": "3.5.1",
@@ -80,11 +85,16 @@
     "assets/indexeddb.js",
     "assets/intl-data.js",
     "assets/intl.js",
+    "docs/intl-collator.md",
+    "docs/console-diagnostics.md",
     "src/host-session.js",
     "src/host-session-worker.js",
     "src/host-session-protocol.js",
     "docs/host-sessions.md",
-    "guest/quickjs/QUICKJS_NG_NOTICE.md"
+    "guest/quickjs/QUICKJS_NG_NOTICE.md",
+    "src/session-transport.js",
+    "src/session-transport.d.ts",
+    "docs/anonymous-session-transport.md"
   ],
   "engines": {
     "node": ">=18"
@@ -92,5 +102,8 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Badgerion/stasis-x5-engine.git"
+  },
+  "optionalDependencies": {
+    "tough-cookie": "6.1.1"
   }
 }

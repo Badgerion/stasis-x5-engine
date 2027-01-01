@@ -51,9 +51,65 @@ globalThis.requestAnimationFrame = function (fn) {
   return __stasisSchedule(function () { fn(__stasisNow()); }, 16, false, []);
 };
 globalThis.cancelAnimationFrame = globalThis.clearTimeout;
-if (typeof globalThis.console === 'undefined') {
-  globalThis.console = { log: function () {}, warn: function () {}, error: function () {}, info: function () {}, debug: function () {} };
+// Realm-owned developer diagnostics. Console presentation is host-defined;
+// this bounded primitive-only ring survives a guest checkpoint but never
+// retains application objects or mutates another realm/host's logs.
+function __stasisInstallConsoleRealm(){
+  if(typeof globalThis.console!=='undefined')return;
+  const maxRecords=128,maxLength=4096,maxArgs=32;
+  const records=[],primitiveString=String,cut=Function.call.bind(String.prototype.slice);
+  let cleared=0,dropped=0;
+  const text=value=>value===null?'null':typeof value==='object'?'[Object]':typeof value==='function'?'[Function]':cut(primitiveString(value),0,maxLength);
+  function write(level,args){
+    if(!args.length)return;
+    let message='',i=0;
+    const append=value=>{message+=cut(value,0,maxLength-message.length);};
+    // Bounded primitive formatting, without invoking application object
+    // coercion/getters. Object inspection is deliberately unavailable.
+    if(typeof args[0]==='string'&&args.length>1){
+      i=1;const format=cut(args[0],0,maxLength);
+      for(let j=0;j<format.length&&message.length<maxLength;j++){
+        const token=format[j+1];
+        if(format[j]==='%'&&token==='%'){append('%');j++;continue;}
+        if(format[j]==='%'&&token&&'sdifoOc'.includes(token)&&i<args.length&&i<maxArgs){
+          const a=args[i++];j++;
+          if(token==='c')continue;
+          if('dif'.includes(token)){
+            const s=text(a);let n;
+            try{n=typeof a==='object'||typeof a==='function'||typeof a==='symbol'?NaN:token==='f'?parseFloat(s):parseInt(s,10);}catch{n=NaN;}
+            append(primitiveString(n));
+          }else append(text(a));
+          continue;
+        }
+        append(format[j]);
+      }
+    }
+    for(;i<args.length&&i<maxArgs&&message.length<maxLength;i++){
+      if(i&&message.length)append(' ');
+      append(text(args[i]));
+    }
+    if(args.length>maxArgs&&message.length<maxLength)append(' [more arguments]');
+    if(records.length===maxRecords){records.shift();dropped=Math.min(Number.MAX_SAFE_INTEGER,dropped+1);}
+    records.push({level,message});
+  }
+  const consoleObject={
+    log(...args){write('log',args);},info(...args){write('info',args);},warn(...args){write('warn',args);},
+    error(...args){write('error',args);},debug(...args){write('debug',args);},
+    assert(condition,...args){
+      if(condition)return;
+      if(typeof args[0]==='string')args[0]='Assertion failed: '+cut(args[0],0,maxLength-18);
+      else args.unshift('Assertion failed:');
+      write('error',args);
+    },
+    clear(){
+      records.length=0;dropped=0;cleared=Math.min(Number.MAX_SAFE_INTEGER,cleared+1);
+    }
+  };
+  Object.defineProperty(consoleObject,Symbol.toStringTag,{value:'console',configurable:true});
+  Object.defineProperty(globalThis,'console',{value:consoleObject,writable:true,configurable:true});
+  Object.defineProperty(globalThis,'__stasisReadConsoleLog',{value:()=>({records:records.map(x=>({...x})),cleared,dropped})});
 }
+__stasisInstallConsoleRealm();
 
 // ---- Small platform basics real bundles expect ----
 function __stasisInstallBase64() {
@@ -451,6 +507,56 @@ const __stasisObservers = [];
 // base href mutation invalidates the owning document's candidate. Invalidate
 // even during suppressed parser/transfer mutations.
 const __stasisBaseCandidates=new WeakMap();
+// Shared realm-local bounded cache, stricter than a per-document cap: no
+// collection query can retain an unbounded number of node references.
+// Every DOM structure/attribute mutation clears it before observers or
+// custom reactions can read a live collection, even during parser transfer.
+const __stasisLiveQueryCache=new Map();
+const __stasisLiveQueryMaxEntries=64,__stasisLiveQueryMaxNodes=32768;
+let __stasisLiveQueryNodes=0;
+function __stasisInvalidateLiveQueries(){
+  if(__stasisLiveQueryCache.size){__stasisLiveQueryCache.clear();__stasisLiveQueryNodes=0;}
+}
+function __stasisCachedLiveQuery(collect){
+  const key={};
+  return ()=>{
+    const hit=__stasisLiveQueryCache.get(key);
+    if(hit!==undefined){
+      // Keep total cache references bounded; a read only updates LRU order.
+      __stasisLiveQueryCache.delete(key);__stasisLiveQueryCache.set(key,hit);
+      return hit;
+    }
+    const nodes=collect();
+    if(nodes.length>__stasisLiveQueryMaxNodes)return nodes;
+    while(__stasisLiveQueryCache.size>=__stasisLiveQueryMaxEntries||
+          __stasisLiveQueryNodes+nodes.length>__stasisLiveQueryMaxNodes){
+      const oldest=__stasisLiveQueryCache.keys().next().value;
+      __stasisLiveQueryNodes-=__stasisLiveQueryCache.get(oldest).length;
+      __stasisLiveQueryCache.delete(oldest);
+    }
+    __stasisLiveQueryCache.set(key,nodes);__stasisLiveQueryNodes+=nodes.length;
+    return nodes;
+  };
+}
+const __stasisClassLists=new WeakMap();
+// Class membership queries are native DOM data operations, not calls to
+// application-overridable DOMTokenList getters or methods. CSS class
+// separators are ASCII whitespace, not all Unicode whitespace.
+function __stasisClassAttribute(el){
+  if(el._attributeRecords)return el._attributeRecords.find(a=>a.namespaceURI===null&&a.localName==='class')?.value||'';
+  return el._attrs?.class||'';
+}
+function __stasisClassTokens(el){
+  const value=__stasisClassAttribute(el);
+  return value?value.split(/[\t\n\f\r ]+/).filter(Boolean):[];
+}
+function __stasisAsciiLower(s){return s.replace(/[A-Z]/g,c=>c.toLowerCase());}
+function __stasisHasClasses(el,classes,quirks=false){
+  const raw=__stasisClassAttribute(el);if(!raw)return false;
+  const tokens=(quirks?__stasisAsciiLower(raw):raw).split(/[\t\n\f\r ]+/);
+  for(let i=0;i<classes.length;i++)if(!tokens.includes(classes[i]))return false;
+  return true;
+}
 function __stasisInvalidateDocumentBase(record){
   const target=record.target;
   if(record.type!=='childList'&&!(record.type==='attributes'&&!record.attributeNamespace&&target.localName==='base'&&record.attributeName==='href'))return;
@@ -469,6 +575,7 @@ function __stasisInLayoutTree(node) {
   return false;
 }
 function queueMutation(record) {
+  if(record.type==='childList'||record.type==='attributes')__stasisInvalidateLiveQueries();
   __stasisInvalidateDocumentBase(record);
   if (__stasisSuppressMutations > 0) return;
   const unchanged = record.type === 'attributes' &&
@@ -575,16 +682,16 @@ function fireConnected(node) {
     node._connectedFired = true;
     if (typeof node.connectedCallback === 'function') node.connectedCallback();
   }
-  for (const child of node.childNodes.slice()) fireConnected(child);
-  if (node._shadowRoot) for (const child of node._shadowRoot.childNodes.slice()) fireConnected(child);
+  for (const child of node._childNodes.slice()) fireConnected(child);
+  if (node._shadowRoot) for (const child of node._shadowRoot._childNodes.slice()) fireConnected(child);
 }
 function fireDisconnected(node) {
   if (node.nodeType === 1 && node._isCustom && node._connectedFired) {
     node._connectedFired = false;
     if (typeof node.disconnectedCallback === 'function') node.disconnectedCallback();
   }
-  for (const child of node.childNodes.slice()) fireDisconnected(child);
-  if (node._shadowRoot) for (const child of node._shadowRoot.childNodes.slice()) fireDisconnected(child);
+  for (const child of node._childNodes.slice()) fireDisconnected(child);
+  if (node._shadowRoot) for (const child of node._shadowRoot._childNodes.slice()) fireDisconnected(child);
 }
 // A public HTMLMetaElement.content string or a custom element's content
 // property must never be interpreted as an internal template sub-tree.
@@ -594,6 +701,7 @@ function __stasisTemplateContent(node){
 }
 function setOwnerDocumentDeep(node, doc) {
   if (node.nodeType !== 9 && node.ownerDocument!==doc) {
+    __stasisInvalidateLiveQueries();
     node.ownerDocument = doc;
     // Native geometry and style belong to the former layout tree, not
     // to a reused node under a different (possibly inert) document.
@@ -604,7 +712,7 @@ function setOwnerDocumentDeep(node, doc) {
   }
   if(node._attributeNodes)for(const attr of node._attributeNodes.values())attr.ownerDocument=doc;
   if(node._attributeRecords)for(const record of node._attributeRecords)if(record.node)record.node.ownerDocument=doc;
-  for (const child of node.childNodes) setOwnerDocumentDeep(child, doc);
+  for (const child of node._childNodes) setOwnerDocumentDeep(child, doc);
   const template=__stasisTemplateContent(node);if(template)setOwnerDocumentDeep(template, doc);
   if (node._shadowRoot) setOwnerDocumentDeep(node._shadowRoot, doc);
 }
@@ -613,7 +721,7 @@ class StasisNode extends StasisEventTarget {
     super();
     this.nodeType = nodeType;
     this.parentNode = null;
-    this.childNodes = [];
+    this._childNodes = [];
     this._listeners = {};
     this.ownerDocument = null;
   }
@@ -625,28 +733,27 @@ class StasisNode extends StasisEventTarget {
   set ownerDocument(value) { this._ownerDocument=value; }
   get parentNode() { return this._parentNode; }
   set parentNode(value) { this._parentNode=value; }
-  get childNodes() { return this._childNodes; }
-  set childNodes(value) { this._childNodes=value; }
+  get childNodes() { return __stasisSameCollection(this,"childNodes",NodeList,()=>this._childNodes); }
   get baseURI() { const doc=this.nodeType===9?this:this.ownerDocument; return doc?__stasisDocumentBase(doc):location.href; }
   get nodeValue() { return null; }
   set nodeValue(value) {}
-  get firstChild() { return this.childNodes[0] || null; }
-  get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+  get firstChild() { return this._childNodes[0] || null; }
+  get lastChild() { return this._childNodes[this._childNodes.length - 1] || null; }
   get nextSibling() {
     if (!this.parentNode) return null;
-    const i = this.parentNode.childNodes.indexOf(this);
-    return this.parentNode.childNodes[i + 1] || null;
+    const i = this.parentNode._childNodes.indexOf(this);
+    return this.parentNode._childNodes[i + 1] || null;
   }
   get previousSibling() {
     if (!this.parentNode) return null;
-    const i = this.parentNode.childNodes.indexOf(this);
-    return this.parentNode.childNodes[i - 1] || null;
+    const i = this.parentNode._childNodes.indexOf(this);
+    return this.parentNode._childNodes[i - 1] || null;
   }
   get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null; }
-  get children() { return this.childNodes.filter(c => c.nodeType === 1); }
-  get childElementCount() { return this.children.length; }
-  get firstElementChild() { return this.children[0] || null; }
-  get lastElementChild() { const c = this.children; return c[c.length - 1] || null; }
+  get children() { return __stasisSameCollection(this,"children",HTMLCollection,()=>this._childNodes.filter(c=>c.nodeType===1)); }
+  get childElementCount() { return this._childNodes.filter(c=>c.nodeType===1).length; }
+  get firstElementChild() { return this._childNodes.find(c=>c.nodeType===1)||null; }
+  get lastElementChild() { for(let i=this._childNodes.length-1;i>=0;i--)if(this._childNodes[i].nodeType===1)return this._childNodes[i];return null; }
   get nextElementSibling() {
     let n = this.nextSibling;
     while (n && n.nodeType !== 1) n = n.nextSibling;
@@ -659,7 +766,7 @@ class StasisNode extends StasisEventTarget {
   }
   get isConnected() { return isConnectedNode(this); }
   getRootNode() { return rootOf(this); }
-  hasChildNodes() { return this.childNodes.length > 0; }
+  hasChildNodes() { return this._childNodes.length > 0; }
   isSameNode(other) { return this===other; }
   isEqualNode(other) {
     if (!other || this.nodeType!==other.nodeType || this.nodeName!==other.nodeName) return false;
@@ -673,8 +780,8 @@ class StasisNode extends StasisEventTarget {
         if(keys.some(k=>this._attrs[k]!==other._attrs[k]))return false;
       }
     } else if (this.nodeValue!==other.nodeValue || this.data!==other.data) return false;
-    const a=__stasisTemplateContent(this)?.childNodes||this.childNodes;
-    const b=__stasisTemplateContent(other)?.childNodes||other.childNodes;
+    const a=__stasisTemplateContent(this)?._childNodes||this._childNodes;
+    const b=__stasisTemplateContent(other)?._childNodes||other._childNodes;
     return a.length===b.length && a.every((c,i)=>c.isEqualNode(b[i]));
   }
   contains(other) {
@@ -689,14 +796,14 @@ class StasisNode extends StasisEventTarget {
     if (child === this || child.contains(this)) throw new Error('HierarchyRequestError: cannot insert a node into itself or a descendant');
     if (child.nodeType === 11 && !child.host) {
       // DocumentFragment insertion moves its children.
-      const moved = child.childNodes.slice();
+      const moved = child._childNodes.slice();
       for (const c of moved) this.insertBefore(c, ref);
       return child;
     }
     if (child.parentNode) child.parentNode.removeChild(child);
     child.parentNode = this;
-    const i = ref ? this.childNodes.indexOf(ref) : -1;
-    if (i < 0) this.childNodes.push(child); else this.childNodes.splice(i, 0, child);
+    const i = ref ? this._childNodes.indexOf(ref) : -1;
+    if (i < 0) this._childNodes.push(child); else this._childNodes.splice(i, 0, child);
     if (this.ownerDocument) setOwnerDocumentDeep(child, this.ownerDocument);
     else if (this.nodeType === 9) setOwnerDocumentDeep(child, this);
     queueMutation({ type: 'childList', target: this, addedNodes: [child], removedNodes: [], previousSibling: child.previousSibling, nextSibling: child.nextSibling, attributeName: null, oldValue: null });
@@ -705,12 +812,12 @@ class StasisNode extends StasisEventTarget {
     return child;
   }
   removeChild(child) {
-    const i = this.childNodes.indexOf(child);
+    const i = this._childNodes.indexOf(child);
     if (i < 0) throw new Error('NotFoundError: node is not a child');
     const prev = child.previousSibling, next = child.nextSibling;
     const wasConnected = isConnectedNode(child);
     __stasisIteratorRemoving(child);
-    this.childNodes.splice(i, 1);
+    this._childNodes.splice(i, 1);
     child.parentNode = null;
     queueMutation({ type: 'childList', target: this, addedNodes: [], removedNodes: [child], previousSibling: prev, nextSibling: next, attributeName: null, oldValue: null });
     if (wasConnected) fireDisconnected(child);
@@ -736,7 +843,7 @@ class StasisNode extends StasisEventTarget {
       const n=value instanceof StasisNode?value:(doc?doc.createTextNode(String(value)):new StasisText(String(value)));
       if(n===this||n.contains(this)||n.nodeType===11&&n.host)
         throw new DOMException('Invalid hierarchy','HierarchyRequestError');
-      if(n.nodeType===11)nodes.push(...n.childNodes);
+      if(n.nodeType===11)nodes.push(...n._childNodes);
       else nodes.push(n);
     }
     // A node cannot occur twice in the final children. Moving a duplicate
@@ -759,11 +866,11 @@ class StasisNode extends StasisEventTarget {
     // Prevalidate before moving anything, then use ordinary removal for
     // other source parents (their observers, iterators and lifecycle apply).
     for(const n of nodes)if(n.parentNode&&n.parentNode!==this)n.parentNode.removeChild(n);
-    const removed=this.childNodes.slice(),connected=isConnectedNode(this);
+    const removed=this._childNodes.slice(),connected=isConnectedNode(this);
     if(!removed.length&&!nodes.length)return;
     for(const n of removed){__stasisIteratorRemoving(n);n.parentNode=null;}
-    this.childNodes=[];
-    for(const n of nodes){n.parentNode=this;setOwnerDocumentDeep(n,doc);this.childNodes.push(n);}
+    this._childNodes=[];
+    for(const n of nodes){n.parentNode=this;setOwnerDocumentDeep(n,doc);this._childNodes.push(n);}
     queueMutation({type:'childList',target:this,addedNodes:nodes.slice(),removedNodes:removed,previousSibling:null,nextSibling:null,attributeName:null,oldValue:null});
     if(connected){
       for(const n of removed)fireDisconnected(n);
@@ -797,18 +904,18 @@ class StasisNode extends StasisEventTarget {
   dispatchEvent(event) { return dispatchEventImpl(this, event); }
   get textContent() {
     if ([3,4,7,8].includes(this.nodeType)) return this.data;
-    return this.childNodes.map(c => [7,8,10].includes(c.nodeType) ? '' : c.textContent).join('');
+    return this._childNodes.map(c => [7,8,10].includes(c.nodeType) ? '' : c.textContent).join('');
   }
   set textContent(value) {
-    const removed = this.childNodes.slice();
+    const removed = this._childNodes.slice();
     for (const c of removed) { __stasisIteratorRemoving(c);c.parentNode = null; }
-    this.childNodes = [];
+    this._childNodes = [];
     const added = [];
     if (value !== '' && value !== null && value !== undefined) {
       const text = new StasisText(String(value));
       text.parentNode = this;
       text.ownerDocument = this.nodeType===9?this:this.ownerDocument;
-      this.childNodes.push(text);
+      this._childNodes.push(text);
       added.push(text);
     }
     queueMutation({ type: 'childList', target: this, addedNodes: added, removedNodes: removed, previousSibling: null, nextSibling: null, attributeName: null, oldValue: null });
@@ -822,30 +929,35 @@ class StasisNode extends StasisEventTarget {
     const rootA = rootOf(this), rootB = rootOf(other);
     if (rootA !== rootB) return 1 | 2; // disconnected + preceding (arbitrary but consistent)
     const order = [];
-    const walk = function (n) { order.push(n); for (const c of n.childNodes) walk(c); };
+    const walk = function (n) { order.push(n); for (const c of n._childNodes) walk(c); };
     walk(rootA);
     return order.indexOf(this) < order.indexOf(other) ? 4 : 2;
   }
   querySelector(selector) { return queryAll(this, selector)[0] || null; }
-  querySelectorAll(selector) { return queryAll(this, selector); }
+  querySelectorAll(selector) { const entries=queryAll(this,selector);return new NodeList(__stasisCollectionKey,()=>entries); }
   getElementsByTagName(tag) {
     const wanted=String(tag);
-    return descendants(this,[]).filter(el=>wanted==='*'||el.tagName===(el.namespaceURI==='http://www.w3.org/1999/xhtml'&&!el.ownerDocument?._xml?wanted.toUpperCase():wanted));
+    return new HTMLCollection(__stasisCollectionKey,()=>descendants(this,[]).filter(el=>wanted==='*'||el.tagName===(el.namespaceURI==='http://www.w3.org/1999/xhtml'&&!el.ownerDocument?._xml?wanted.toUpperCase():wanted)));
   }
-  getElementsByTagNameNS(ns,local) { ns=ns==null||ns===''?null:String(ns);local=String(local);return descendants(this,[]).filter(el=>(ns==='*'||el.namespaceURI===ns)&&(local==='*'||el.localName===local)); }
+  getElementsByTagNameNS(ns,local) { ns=ns==null||ns===''?null:String(ns);local=String(local);return new HTMLCollection(__stasisCollectionKey,()=>descendants(this,[]).filter(el=>(ns==='*'||el.namespaceURI===ns)&&(local==='*'||el.localName===local))); }
   getElementsByClassName(names) {
-    const wanted = String(names).split(/\s+/).filter(Boolean);
-    return descendants(this, []).filter(el => wanted.every(n => el.classList.contains(n)));
+    const wanted=String(names).split(/[\t\n\f\r ]+/).filter(Boolean);
+    return new HTMLCollection(__stasisCollectionKey,()=>{
+      if(!wanted.length)return [];
+      const quirks=(this.nodeType===9?this:this.ownerDocument)?.compatMode==='BackCompat';
+      const query=quirks?wanted.map(__stasisAsciiLower):wanted;
+      return descendants(this,[]).filter(el=>__stasisHasClasses(el,query,quirks));
+    });
   }
-  get innerHTML() { const kids = __stasisTemplateContent(this)?.childNodes || this.childNodes; return kids.map(serializeNode).join(''); }
+  get innerHTML() { const kids = __stasisTemplateContent(this)?._childNodes || this._childNodes; return kids.map(serializeNode).join(''); }
   set innerHTML(html) {
     const contextTag=this.nodeType===1?this.tagName:null;
     const owner=this.ownerDocument||(this.nodeType===9?this:null);
     const nodes=owner?._xml?__stasisXMLFragment(String(html),this,owner):parseHTML(String(html),owner,contextTag);
     const target=__stasisTemplateContent(this)||this;
-    const removed=target.childNodes.slice();
+    const removed=target._childNodes.slice();
     for(const c of removed){const was=isConnectedNode(c);__stasisIteratorRemoving(c);c.parentNode=null;if(was)fireDisconnected(c);}
-    target.childNodes=[];
+    target._childNodes=[];
     __stasisSuppressMutations++;
     try { for (const node of nodes) target.appendChild(node); }
     finally { __stasisSuppressMutations--; }
@@ -975,12 +1087,12 @@ function processDeclarativeShadow(root) {
     const host = el.parentNode;
     if (!host || host.nodeType !== 1 || host._shadowRoot) continue;
     const shadow = host.attachShadow({ mode: mode });
-    const kids = (__stasisTemplateContent(el)?.childNodes || el.childNodes).slice();
+    const kids = (__stasisTemplateContent(el)?._childNodes || el._childNodes).slice();
     __stasisSuppressMutations++;
     try { for (const kid of kids) shadow.appendChild(kid); }
     finally { __stasisSuppressMutations--; }
-    const index = host.childNodes.indexOf(el);
-    if (index >= 0) host.childNodes.splice(index, 1);
+    const index = host._childNodes.indexOf(el);
+    if (index >= 0) {host._childNodes.splice(index, 1);__stasisInvalidateLiveQueries();}
     el.parentNode = null;
   }
 }
@@ -990,7 +1102,7 @@ function cloneNodeImpl(node, deep, targetDoc=node.ownerDocument) {
     copy.compatMode=node.compatMode;
     if(deep) {
       __stasisSuppressMutations++;
-      try { for(const child of node.childNodes) copy.appendChild(cloneNodeImpl(child,true,copy)); }
+      try { for(const child of node._childNodes) copy.appendChild(cloneNodeImpl(child,true,copy)); }
       finally { __stasisSuppressMutations--; }
     }
     copy.activeElement=copy.body;
@@ -1030,17 +1142,17 @@ function cloneNodeImpl(node, deep, targetDoc=node.ownerDocument) {
   if (deep) {
     __stasisSuppressMutations++;
     try {
-      for (const child of node.childNodes) copy.appendChild(cloneNodeImpl(child, true,targetDoc));
+      for (const child of node._childNodes) copy.appendChild(cloneNodeImpl(child, true,targetDoc));
       const sourceTemplate=__stasisTemplateContent(node),copyTemplate=__stasisTemplateContent(copy);
       if (sourceTemplate && copyTemplate) {
-        for (const child of sourceTemplate.childNodes) copyTemplate.appendChild(cloneNodeImpl(child, true,targetDoc));
+        for (const child of sourceTemplate._childNodes) copyTemplate.appendChild(cloneNodeImpl(child, true,targetDoc));
       }
     } finally { __stasisSuppressMutations--; }
   }
   return copy;
 }
 function descendants(root, out) {
-  for (const child of root.childNodes) {
+  for (const child of root._childNodes) {
     if (child.nodeType === 1) { out.push(child); descendants(child, out); }
   }
   return out;
@@ -1374,7 +1486,7 @@ class StasisCSSStyleSheet {
   }
   _refresh(){
     if(!this._owner)return;
-    const source=this._ownerSource(),nodes=this._owner.tagName==='STYLE'?this._owner.childNodes:[],href=this._owner.tagName==='LINK'?this._owner.href:null;
+    const source=this._ownerSource(),nodes=this._owner.tagName==='STYLE'?this._owner._childNodes:[],href=this._owner.tagName==='LINK'?this._owner.href:null;
     if(source===this._sourceText&&href===this._sourceHref&&nodes.length===this._sourceNodes.length&&nodes.every((n,i)=>n===this._sourceNodes[i]))return;
     for(const r of this._rules)r._detach();
     this._rules=source===null?[]:__cssParse(source,this);
@@ -1826,16 +1938,17 @@ class StasisElement extends StasisNode {
     this._connectedFired = false;
   }
   get namespaceURI() {return this._namespaceURI;}
-  set namespaceURI(value){this._namespaceURI=value;}
+  set namespaceURI(value){if(this._namespaceURI!==value)__stasisInvalidateLiveQueries();this._namespaceURI=value;}
   get id() { return this.getAttributeNS(null,'id') || ''; }
   set id(v) { this.setAttributeNS(null,'id',v); }
   get className() { return this.getAttributeNS(null,'class') || ''; }
   set className(v) { this.setAttributeNS(null,'class',v); }
   get classList() {
     const el = this;
-    const read = () => (el.getAttributeNS(null,'class') || '').split(/\s+/).filter(Boolean);
+    const existing=__stasisClassLists.get(el);if(existing)return existing;
+    const read = () => [...new Set(__stasisClassTokens(el))];
     const write = (list) => { el.setAttributeNS(null,'class',list.join(' ')); };
-    return {
+    const list={
       add() { const l = read(); for (const n of arguments) if (!l.includes(n)) l.push(n); write(l); },
       remove() { const names = Array.prototype.slice.call(arguments); write(read().filter(n => !names.includes(n))); },
       contains(name) { return read().includes(name); },
@@ -1847,8 +1960,9 @@ class StasisElement extends StasisNode {
         l.push(name); write(l); return true;
       },
       get length() { return read().length; },
-      toString() { return el.getAttributeNS(null,'class') || ''; },
+      toString() { return __stasisClassAttribute(el); },
     };
+    __stasisClassLists.set(el,list);return list;
   }
   get attributes() {return this._namedAttributes||=__stasisNamedNodeMap(this);}
   getAttributeNode(name) {
@@ -2074,10 +2188,10 @@ class StasisElement extends StasisNode {
   get assignedSlot() { return assignedSlotOf(this); }
   getHTML(options) {
     const serializable = options && options.serializableShadowRoots;
-    return this.childNodes.map(n => serializeNode(n, serializable)).join('')
+    return this._childNodes.map(n => serializeNode(n, serializable)).join('')
       + (serializable && this._shadowRoot
         ? '<template shadowrootmode="' + this._shadowRoot.mode + '">'
-          + this._shadowRoot.childNodes.map(n => serializeNode(n, serializable)).join('')
+          + this._shadowRoot._childNodes.map(n => serializeNode(n, serializable)).join('')
           + '</template>'
         : '');
   }
@@ -2827,11 +2941,11 @@ class StasisHTMLSlotElement extends StasisHTMLElement {
   assignedNodes(options) {
     const root = rootOf(this);
     if (!root || root.nodeType !== 11 || !root.host) return [];
-    const assigned = root.host.childNodes.filter(n => {
+    const assigned = root.host._childNodes.filter(n => {
       const slotName = n.nodeType === 1 ? (n._attrs.slot || '') : '';
       return slotName === this.name;
     });
-    if (!assigned.length && options && options.flatten) return this.childNodes.slice();
+    if (!assigned.length && options && options.flatten) return this._childNodes.slice();
     return assigned;
   }
   assignedElements(options) { return this.assignedNodes(options).filter(n => n.nodeType === 1); }
@@ -2953,7 +3067,7 @@ function nthMatches(index1, nth) {
   return diff % nth.a === 0 && diff / nth.a >= 0;
 }
 function elementSiblings(el) {
-  return el.parentNode ? el.parentNode.children : [el];
+  return el.parentNode ? el.parentNode._childNodes.filter(n=>n.nodeType===1) : [el];
 }
 function matchCompound(el, compound, scope) {
   if (!el) return false;
@@ -2972,7 +3086,7 @@ function matchCompound(el, compound, scope) {
       if (el.id !== m[1]) return false;
       rest = rest.slice(m[0].length);
     } else if ((m = rest.match(/^\.([\w-]+)/))) {
-      if (!el.classList.contains(m[1])) return false;
+      if (!__stasisClassTokens(el).includes(m[1])) return false;
       rest = rest.slice(m[0].length);
     } else if (rest[0] === '[') {
       const end = rest.indexOf(']');
@@ -3016,7 +3130,7 @@ function matchCompound(el, compound, scope) {
         case 'only-of-type': ok = ofType.length === 1; break;
         case 'nth-of-type': ok = nthMatches(typeIndex + 1, parseNth(arg)); break;
         case 'nth-last-of-type': ok = nthMatches(ofType.length - typeIndex, parseNth(arg)); break;
-        case 'empty': ok = el.childNodes.every(c => c.nodeType === 8 || (c.nodeType === 3 && c.data === '')); break;
+        case 'empty': ok = el._childNodes.every(c => c.nodeType === 8 || (c.nodeType === 3 && c.data === '')); break;
         case 'root': ok = el.ownerDocument && el === el.ownerDocument.documentElement; break;
         case 'scope': ok = el === scope; break;
         case 'checked': ok = !!el.checked || !!el.selected; break;
@@ -3027,7 +3141,7 @@ function matchCompound(el, compound, scope) {
         case 'is': case 'where': ok = splitSelectorGroups(arg || '').some(g => matchSelector(el, g, scope)); break;
         case 'has': {
           const rel = (arg || '').trim();
-          if (rel.startsWith('>')) ok = el.children.some(c => matchSelector(c, rel.slice(1).trim(), el));
+          if (rel.startsWith('>')) ok = el._childNodes.some(c => c.nodeType===1&&matchSelector(c, rel.slice(1).trim(), el));
           else if (rel.startsWith('+')) ok = !!el.nextElementSibling && matchSelector(el.nextElementSibling, rel.slice(1).trim(), el);
           else ok = queryAll(el, rel).length > 0;
           break;
@@ -3138,7 +3252,7 @@ function defineCustomElement(name, ctor) {
   // inside shadow roots, while leaving template contents inert.
   if(globalThis.document){
     const walk=root=>{
-      for(const el of root.children.slice()){
+      for(const el of root._childNodes.filter(c=>c.nodeType===1)){
         if(el.localName===name&&!el._isCustom)__stasisUpgradeElement(el,ctor);
         walk(el);
         if(el._shadowRoot)walk(el._shadowRoot);
@@ -3211,7 +3325,7 @@ function createElementInternal(tag, doc) {
   if (ctor) {
     el = Reflect.construct(ctor, []);
     if (!el._attrs) { el._attrs = Object.create(null); }
-    if (!el.childNodes) { el.childNodes = []; el._listeners = {}; el.nodeType = 1; el.parentNode = null; }
+    if (!el._childNodes) { el._childNodes = []; el._listeners = {}; el.nodeType = 1; el.parentNode = null; }
     initElementFields(el, lower, doc || null);
     el._isCustom = true;
     if (!('_connectedFired' in el)) el._connectedFired = false;
@@ -3266,7 +3380,7 @@ function parseHTML(html, doc, contextTag) {
   const stack = [];
   const attachRaw = function (parent, node) {
     node.parentNode = parent;
-    parent.childNodes.push(node);
+    parent._childNodes.push(node);
   };
   const currentParent = function () { return stack.length ? stack[stack.length - 1] : null; };
   const attach = function (node) {
@@ -3404,15 +3518,15 @@ function serializeNode(node, serializableShadowRoots) {
   if (node.nodeType === 7) return '<?'+node.target+' '+node.data+'?>';
   if (node.nodeType === 10) return '<!DOCTYPE ' + node.name + '>';
   if (node.nodeType === 11 || node.nodeType === 9) {
-    return node.childNodes.map(n => serializeNode(n, serializableShadowRoots)).join('');
+    return node._childNodes.map(n => serializeNode(n, serializableShadowRoots)).join('');
   }
   const tag = node._qualifiedName || node.localName || node.tagName.toLowerCase();
   const attrs = __stasisAttributePairs(node).map(([name,value]) => ' ' + name + '="' + escapeAttr(value) + '"').join('');
   if (!node.ownerDocument?._xml && node.namespaceURI==='http://www.w3.org/1999/xhtml' && VOID_TAGS[node.tagName]) return '<' + tag + attrs + '>';
-  const kids = __stasisTemplateContent(node)?.childNodes || node.childNodes;
+  const kids = __stasisTemplateContent(node)?._childNodes || node._childNodes;
   const shadow = serializableShadowRoots && node._shadowRoot
     ? '<template shadowrootmode="' + node._shadowRoot.mode + '">'
-      + node._shadowRoot.childNodes.map(n => serializeNode(n, serializableShadowRoots)).join('')
+      + node._shadowRoot._childNodes.map(n => serializeNode(n, serializableShadowRoots)).join('')
       + '</template>'
     : '';
   return '<' + tag + attrs + '>' + shadow
@@ -3521,7 +3635,7 @@ function filterAccepts(walker, node) {
 }
 function preorderList(root) {
   const out = [];
-  const walk = function (n) { out.push(n); for (const c of n.childNodes) walk(c); };
+  const walk = function (n) { out.push(n); for (const c of n._childNodes) walk(c); };
   walk(root);
   return out;
 }
@@ -3567,7 +3681,7 @@ class StasisTreeWalker {
     return null;
   }
   firstChild() {
-    for (const child of this.currentNode.childNodes) {
+    for (const child of this.currentNode._childNodes) {
       if (filterAccepts(this, child) === NodeFilterImpl.FILTER_ACCEPT) { this.currentNode = child; return child; }
     }
     return null;
@@ -3731,7 +3845,7 @@ function __stasisRangeTextRects(node,start,end) {
   }
   return out;
 }
-function __stasisRangeLength(node) { return node.nodeType===3||node.nodeType===8?node.data.length:node.childNodes.length; }
+function __stasisRangeLength(node) { return node.nodeType===3||node.nodeType===8?node.data.length:node._childNodes.length; }
 // Compare boundary points in the same DOM tree (including ShadowRoot).
 function __stasisRangeCompare(a,ao,b,bo) {
   if(a===b) return Math.sign(ao-bo);
@@ -3740,9 +3854,9 @@ function __stasisRangeCompare(a,ao,b,bo) {
   let i=0;
   while(i<ap.length&&i<bp.length&&ap[i]===bp[i])i++;
   if(!i)return NaN;
-  if(i===ap.length)return ao<=a.childNodes.indexOf(bp[i])?-1:1;
-  if(i===bp.length)return bo<=b.childNodes.indexOf(ap[i])?1:-1;
-  return Math.sign(ap[i-1].childNodes.indexOf(ap[i])-ap[i-1].childNodes.indexOf(bp[i]));
+  if(i===ap.length)return ao<=a._childNodes.indexOf(bp[i])?-1:1;
+  if(i===bp.length)return bo<=b._childNodes.indexOf(ap[i])?1:-1;
+  return Math.sign(ap[i-1]._childNodes.indexOf(ap[i])-ap[i-1]._childNodes.indexOf(bp[i]));
 }
 function __stasisRangeOffset(node,offset) {
   const n=Number(offset);
@@ -3772,10 +3886,10 @@ class StasisRange {
     if(!this.startContainer||rootOf(node)!==rootOf(this.startContainer)||
         __stasisRangeCompare(this.startContainer,this.startOffset,node,offset)>0) this.collapse(false);
   }
-  setStartBefore(node) { this.setStart(node.parentNode, node.parentNode.childNodes.indexOf(node)); }
-  setStartAfter(node) { this.setStart(node.parentNode, node.parentNode.childNodes.indexOf(node) + 1); }
-  setEndBefore(node) { this.setEnd(node.parentNode, node.parentNode.childNodes.indexOf(node)); }
-  setEndAfter(node) { this.setEnd(node.parentNode, node.parentNode.childNodes.indexOf(node) + 1); }
+  setStartBefore(node) { this.setStart(node.parentNode, node.parentNode._childNodes.indexOf(node)); }
+  setStartAfter(node) { this.setStart(node.parentNode, node.parentNode._childNodes.indexOf(node) + 1); }
+  setEndBefore(node) { this.setEnd(node.parentNode, node.parentNode._childNodes.indexOf(node)); }
+  setEndAfter(node) { this.setEnd(node.parentNode, node.parentNode._childNodes.indexOf(node) + 1); }
   selectNode(node) { this.setStartBefore(node); this.setEndAfter(node); }
   selectNodeContents(node) {
     this.setStart(node, 0);
@@ -3804,12 +3918,12 @@ class StasisRange {
   }
   _coveredNodes() {
     if (this.startContainer === this.endContainer && this.startContainer.nodeType !== 3) {
-      return this.startContainer.childNodes.slice(this.startOffset, this.endOffset);
+      return this.startContainer._childNodes.slice(this.startOffset, this.endOffset);
     }
     if (this.startContainer && this.startContainer.parentNode === this.endContainer) {
       const parent = this.endContainer;
-      const startIndex = parent.childNodes.indexOf(this.startContainer);
-      return parent.childNodes.slice(startIndex, this.endOffset);
+      const startIndex = parent._childNodes.indexOf(this.startContainer);
+      return parent._childNodes.slice(startIndex, this.endOffset);
     }
     throw new Error('NotSupportedError: range contents across parents are a documented Stasis subset gap');
   }
@@ -3848,7 +3962,7 @@ class StasisRange {
     const beforeEnd=(n,o)=>__stasisRangeCompare(n,o,end,eo)<0;
     const afterStart=(n,o)=>__stasisRangeCompare(start,so,n,o)<0;
     const visit=(node,parentSelected)=>{
-      const p=node.parentNode,i=p?p.childNodes.indexOf(node):-1;
+      const p=node.parentNode,i=p?p._childNodes.indexOf(node):-1;
       if(node!==common&&(!afterStart(p,i+1)||!beforeEnd(p,i)))return;
       const selected=node!==common&&__stasisRangeCompare(start,so,p,i)<=0&&
         __stasisRangeCompare(p,i+1,end,eo)<=0;
@@ -3858,7 +3972,7 @@ class StasisRange {
         return;
       }
       if(node.nodeType===1&&selected&&!parentSelected)out.push(...node.getClientRects());
-      for(const child of node.childNodes)visit(child,parentSelected||selected);
+      for(const child of node._childNodes)visit(child,parentSelected||selected);
     };
     visit(common,false);
     return __stasisRangeRectList(out);
@@ -3939,7 +4053,7 @@ function __stasisDocumentBase(doc) {
   if(base===undefined){
     // Tree order, excluding shadow roots and template contents. Internal
     // base resolution must not invoke an application-overridden selector.
-    const pending=doc.childNodes.slice().reverse();
+    const pending=doc._childNodes.slice().reverse();
     base=null;
     while(pending.length){
       const node=pending.pop();
@@ -3947,7 +4061,7 @@ function __stasisDocumentBase(doc) {
       if(node.localName==='base'&&node.namespaceURI==='http://www.w3.org/1999/xhtml'&&node.hasAttributeNS(null,'href')){
         base=node;break;
       }
-      for(let i=node.childNodes.length-1;i>=0;i--)pending.push(node.childNodes[i]);
+      for(let i=node._childNodes.length-1;i>=0;i--)pending.push(node._childNodes[i]);
     }
     __stasisBaseCandidates.set(doc,base);
   }
@@ -3970,37 +4084,84 @@ class StasisDOMImplementation {
     return doc;
   }
   createHTMLDocument(title) {
-    const doc=new StasisDocument(true);
+    const doc=new StasisDocument(true,true);
     if(title!==undefined) doc.title=String(title);
     return doc;
   }
 }
-// Live document name collection. A NodeList is indexed and iterable, but
-// its membership is determined by the current DOM rather than retained as
-// a stale array. The query closure remains a heap object across snapshots.
-const __stasisNodeListKey={};
-class StasisNameNodeList {
-  constructor(secret,doc,name){
-    if(secret!==__stasisNodeListKey)throw new TypeError('Illegal constructor');
-    Object.defineProperties(this,{_document:{value:doc},_name:{value:name}});
-    const numeric=k=>typeof k==='string'&&/^(0|[1-9]\d*)$/.test(k);
-    return new Proxy(this,{
-      get(t,k,r){return numeric(k)?t.item(Number(k))??undefined:Reflect.get(t,k,r);},
-      has(t,k){return numeric(k)?t.item(Number(k))!==null:Reflect.has(t,k);},
-      ownKeys(t){return [...Reflect.ownKeys(t),...t._collect().map((_,i)=>String(i))];},
-      getOwnPropertyDescriptor(t,k){if(numeric(k)){const value=t.item(Number(k));return value===null?undefined:{enumerable:true,configurable:true,writable:false,value};}return Reflect.getOwnPropertyDescriptor(t,k);},
-      set(t,k,v,r){return numeric(k)?false:Reflect.set(t,k,v,r);}
-    });
-  }
-  _collect(){return descendants(this._document,[]).filter(n=>n.namespaceURI==='http://www.w3.org/1999/xhtml'&&n.getAttribute('name')===this._name);}
-  get length(){return this._collect().length;}
-  item(i){if(!arguments.length)throw new TypeError('NodeList.item requires an index');return this._collect()[Number(i)>>>0]||null;}
-  *values(){for(let i=0;i<this.length;i++)yield this.item(i);}
-  *keys(){for(let i=0;i<this.length;i++)yield i;}
-  *entries(){for(let i=0;i<this.length;i++)yield [i,this.item(i)];}
-  [Symbol.iterator](){return this.values();}
-  forEach(callback,thisArg){if(typeof callback!=='function')throw new TypeError('Expected callback');for(let i=0;i<this.length;i++)callback.call(thisArg,this.item(i),i,this);}
+// WHATWG DOM collections: stable live child lists, static selector lists,
+// and live element collections. Backing queries and proxies are guest heap
+// objects, not host handles; a cold checkpoint retains their exact identity.
+const __stasisCollectionKey={}, __stasisCollectionState=new WeakMap(), __stasisSameCollections=new WeakMap();
+function __stasisCollectionGet(value,kind){
+  const state=__stasisCollectionState.get(value);
+  if(!state||state.kind!==kind)throw new TypeError('Illegal invocation');
+  return state.collect();
 }
+function __stasisCollectionIndex(k){return typeof k==='string'&&/^(0|[1-9]\d*)$/.test(k)&&Number(k)<4294967295;}
+function __stasisCollectionNames(nodes) {
+  const names=new Map();
+  for(const element of nodes){
+    const id=element.getAttributeNS(null,'id');
+    if(id&&!names.has(id))names.set(id,element);
+    if(element.namespaceURI==='http://www.w3.org/1999/xhtml'){
+      const name=element.getAttributeNS(null,'name');
+      if(name&&!names.has(name))names.set(name,element);
+    }
+  }
+  return names;
+}
+function __stasisCollectionProxy(target,collect,kind){
+  const visibleName=(t,k)=>kind==='HTMLCollection'&&typeof k==='string'&&!Reflect.has(t,k)&&__stasisCollectionNames(collect()).has(k);
+  const indexedValue=k=>collect()[Number(k)];
+  const proxy=new Proxy(target,{
+    get(t,k,r){if(__stasisCollectionIndex(k))return indexedValue(k);if(visibleName(t,k))return __stasisCollectionNames(collect()).get(k);return Reflect.get(t,k,r);},
+    has(t,k){return __stasisCollectionIndex(k)?indexedValue(k)!==undefined:Reflect.has(t,k)||visibleName(t,k);},
+    ownKeys(t){
+      const nodes=collect(),keys=nodes.map((_,i)=>String(i));
+      if(kind==='HTMLCollection')for(const key of __stasisCollectionNames(nodes).keys())if(!__stasisCollectionIndex(key)&&!Reflect.has(t,key))keys.push(key);
+      return [...keys,...Reflect.ownKeys(t)];
+    },
+    getOwnPropertyDescriptor(t,k){
+      if(__stasisCollectionIndex(k)){const value=indexedValue(k);return value===undefined?undefined:{enumerable:true,configurable:true,writable:false,value};}
+      if(visibleName(t,k))return {enumerable:false,configurable:true,writable:false,value:__stasisCollectionNames(collect()).get(k)};
+      return Reflect.getOwnPropertyDescriptor(t,k);
+    },
+    set(t,k,v,r){return __stasisCollectionIndex(k)||visibleName(t,k)?false:Reflect.set(t,k,v,r);},
+    defineProperty(t,k,d){return __stasisCollectionIndex(k)||visibleName(t,k)?false:Reflect.defineProperty(t,k,d);},
+    deleteProperty(t,k){return __stasisCollectionIndex(k)&&indexedValue(k)!==undefined||visibleName(t,k)?false:Reflect.deleteProperty(t,k);},
+    preventExtensions(){return false;}
+  });
+  __stasisCollectionState.set(proxy,{collect,kind});
+  return proxy;
+}
+function __stasisSameCollection(owner,key,ctor,collect){
+  let cache=__stasisSameCollections.get(owner);
+  if(!cache)__stasisSameCollections.set(owner,cache=new Map());
+  if(!cache.has(key))cache.set(key,new ctor(__stasisCollectionKey,collect));
+  return cache.get(key);
+}
+class NodeList {
+  constructor(secret,collect){if(secret!==__stasisCollectionKey)throw new TypeError('Illegal constructor');return __stasisCollectionProxy(this,collect,'NodeList');}
+  get length(){return __stasisCollectionGet(this,'NodeList').length;}
+  item(index){if(!arguments.length)throw new TypeError('Expected an index');return __stasisCollectionGet(this,'NodeList')[Number(index)>>>0]??null;}
+}
+// WebIDL iterable<Node> uses the exact intrinsic Array iteration methods.
+for(const key of ['keys','values','entries','forEach'])
+  Object.defineProperty(NodeList.prototype,key,{value:Array.prototype[key],writable:true,configurable:true,enumerable:true});
+Object.defineProperty(NodeList.prototype,'length',{enumerable:true});
+Object.defineProperty(NodeList.prototype,'item',{enumerable:true});
+Object.defineProperties(NodeList.prototype,{[Symbol.iterator]:{value:Array.prototype.values,writable:true,configurable:true},[Symbol.toStringTag]:{value:'NodeList',configurable:true}});
+class HTMLCollection {
+  constructor(secret,collect){if(secret!==__stasisCollectionKey)throw new TypeError('Illegal constructor');return __stasisCollectionProxy(this,__stasisCachedLiveQuery(collect),'HTMLCollection');}
+  get length(){return __stasisCollectionGet(this,'HTMLCollection').length;}
+  item(index){if(!arguments.length)throw new TypeError('Expected an index');return __stasisCollectionGet(this,'HTMLCollection')[Number(index)>>>0]??null;}
+  namedItem(name){if(!arguments.length)throw new TypeError('Expected a name');return __stasisCollectionNames(__stasisCollectionGet(this,'HTMLCollection')).get(String(name))??null;}
+}
+Object.defineProperty(HTMLCollection.prototype,'length',{enumerable:true});
+Object.defineProperty(HTMLCollection.prototype,'item',{enumerable:true});
+Object.defineProperty(HTMLCollection.prototype,'namedItem',{enumerable:true});
+Object.defineProperties(HTMLCollection.prototype,{[Symbol.iterator]:{value:Array.prototype.values,writable:true,configurable:true},[Symbol.toStringTag]:{value:'HTMLCollection',configurable:true}});
 // Geometry-based hit-testing for the native rectangular rendering model.
 // All choices come from current guest DOM + native computed style/boxes,
 // not guessed application target ids or browser-process redirection.
@@ -4067,7 +4228,7 @@ function __stasisHitTest(doc,rawX,rawY) {
   function childrenOf(el,style) {
     // Follow the same effective shadow/slot ownership as native layout.
     // Light children of a host do not paint unless assigned to a slot.
-    let children=el._shadowRoot?el._shadowRoot.childNodes:el.childNodes;
+    let children=el._shadowRoot?el._shadowRoot._childNodes:el._childNodes;
     if(el.tagName==='SLOT'){
       const shadow=rootOf(el);
       if(shadow?.nodeType===11&&shadow.host&&typeof el.assignedNodes==='function'){
@@ -4153,7 +4314,7 @@ function __stasisHitTest(doc,rawX,rawY) {
 }
 
 class StasisDocument extends StasisNode {
-  constructor(detached=false,initialize=true) {
+  constructor(detached=true,initialize=false) {
     super(9);
     this._detached=!!detached;
     this._implementation=new StasisDOMImplementation();
@@ -4180,8 +4341,8 @@ class StasisDocument extends StasisNode {
   }
   get timeline(){return this._detached?null:__stasisDocumentTimeline;}
   get documentElement() { return this.firstElementChild; }
-  get head() { return this.documentElement?.namespaceURI==='http://www.w3.org/1999/xhtml'?this.documentElement.children.find(el=>el.namespaceURI==='http://www.w3.org/1999/xhtml'&&el.localName==='head')||null:null; }
-  get body() { return this.documentElement?.namespaceURI==='http://www.w3.org/1999/xhtml'?this.documentElement.children.find(el=>el.namespaceURI==='http://www.w3.org/1999/xhtml'&&['body','frameset'].includes(el.localName))||null:null; }
+  get head() { return this.documentElement?.namespaceURI==='http://www.w3.org/1999/xhtml'?this.documentElement._childNodes.find(el=>el.namespaceURI==='http://www.w3.org/1999/xhtml'&&el.localName==='head')||null:null; }
+  get body() { return this.documentElement?.namespaceURI==='http://www.w3.org/1999/xhtml'?this.documentElement._childNodes.find(el=>el.namespaceURI==='http://www.w3.org/1999/xhtml'&&['body','frameset'].includes(el.localName))||null:null; }
   set body(value) {
     if (!(value instanceof StasisElement)||!['BODY','FRAMESET'].includes(value.tagName)||value.namespaceURI!=='http://www.w3.org/1999/xhtml'||!this.documentElement)
       throw new DOMException('Expected a body or frameset in an HTML document','HierarchyRequestError');
@@ -4191,7 +4352,7 @@ class StasisDocument extends StasisNode {
     if(this.activeElement===old)this.activeElement=value;
   }
   get implementation() { return this._implementation; }
-  get doctype() { return this.childNodes.find(n=>n.nodeType===10)||null; }
+  get doctype() { return this._childNodes.find(n=>n.nodeType===10)||null; }
   get contentType() { return 'text/html'; }
   get characterSet() { return 'UTF-8'; }
   get charset() { return this.characterSet; }
@@ -4262,7 +4423,7 @@ class StasisDocument extends StasisNode {
   elementFromPoint(x,y) { if(arguments.length<2)throw new TypeError('elementFromPoint needs two coordinates');return __stasisHitTest(this,x,y)[0]||null; }
   elementsFromPoint(x,y) { if(arguments.length<2)throw new TypeError('elementsFromPoint needs two coordinates');return __stasisHitTest(this,x,y); }
   getElementById(id) { return descendants(this, []).find(el => el.id === id) || null; }
-  getElementsByName(name){if(!arguments.length)throw new TypeError('Expected a name');return new StasisNameNodeList(__stasisNodeListKey,this,String(name));}
+  getElementsByName(name){if(!arguments.length)throw new TypeError('Expected a name');name=String(name);return new NodeList(__stasisCollectionKey,()=>descendants(this,[]).filter(n=>n.namespaceURI==='http://www.w3.org/1999/xhtml'&&n.getAttributeNS(null,'name')===name));}
   get title() {
     const t = descendants(this, []).find(el => el.tagName === 'TITLE');
     return t ? t.textContent : '';
@@ -4276,10 +4437,10 @@ class StasisDocument extends StasisNode {
     }
     t.textContent = String(value);
   }
-  get forms() { return descendants(this, []).filter(el => el.tagName === 'FORM'); }
-  get images() { return descendants(this, []).filter(el => el.tagName === 'IMG'); }
-  get links() { return descendants(this, []).filter(el => el.tagName === 'A' && el.hasAttributeNS(null,'href')); }
-  get scripts() { return descendants(this, []).filter(el => el.tagName === 'SCRIPT'); }
+  get forms() { return __stasisSameCollection(this,'forms',HTMLCollection,()=>descendants(this,[]).filter(el=>el.namespaceURI==='http://www.w3.org/1999/xhtml'&&el.tagName==='FORM')); }
+  get images() { return __stasisSameCollection(this,'images',HTMLCollection,()=>descendants(this,[]).filter(el=>el.namespaceURI==='http://www.w3.org/1999/xhtml'&&el.tagName==='IMG')); }
+  get links() { return __stasisSameCollection(this,'links',HTMLCollection,()=>descendants(this,[]).filter(el=>el.namespaceURI==='http://www.w3.org/1999/xhtml'&&['A','AREA'].includes(el.tagName)&&el.hasAttributeNS(null,'href'))); }
+  get scripts() { return __stasisSameCollection(this,'scripts',HTMLCollection,()=>descendants(this,[]).filter(el=>el.namespaceURI==='http://www.w3.org/1999/xhtml'&&el.tagName==='SCRIPT')); }
   get cookie() {
     if(this!==globalThis.document)return '';
     const now = __stasisNow();
@@ -4483,7 +4644,7 @@ function __stasisXMLFragment(html,element,doc){
     if(n.namespaceURI)ns.set(n.prefix||'',n.namespaceURI);
     for(const a of n.attributes)if(a.namespaceURI===__stasisXMLNSDecl)ns.set(a.name==='xmlns'?'':a.localName,a.value||null);
   }
-  const f=doc.createDocumentFragment();__stasisXMLRead(html,doc,f,ns,true);return f.childNodes.slice();
+  const f=doc.createDocumentFragment();__stasisXMLRead(html,doc,f,ns,true);return f._childNodes.slice();
 }
 function __stasisBuildParsedHTML(html){
   if(html.length>1048576)throw new RangeError('DOMParser HTML input limit exceeded');
@@ -4533,7 +4694,7 @@ class StasisDOMParser {
   }
 }
 
-globalThis.document = new StasisDocument();
+globalThis.document = new StasisDocument(false,true);
 globalThis.window = globalThis;
 globalThis.self = globalThis;
 // These relationships for the top-level virtual browsing context refer
@@ -4556,7 +4717,8 @@ globalThis.Window=StasisWindow;
 defineHandlerProperties(StasisNode.prototype);
 defineHandlerProperties(globalThis);
 globalThis.Node = StasisNode;
-globalThis.NodeList=StasisNameNodeList;
+globalThis.NodeList=NodeList;
+globalThis.HTMLCollection=HTMLCollection;
 for(const [property,attribute] of [['ariaLive','aria-live'],['role','role']]){
   Object.defineProperty(StasisElement.prototype,property,{configurable:true,enumerable:true,
     get(){return this.getAttribute(attribute);},set(value){if(value===null)this.removeAttribute(attribute);else this.setAttribute(attribute,String(value));}});
@@ -4723,14 +4885,15 @@ globalThis.__stasisLoadTransfer = function (tree) {
       const frag = build(node.template);
       const target = __stasisTemplateContent(el) || el;
       if (frag.nodeType === 11) {
-        for (const child of frag.childNodes.slice()) target.appendChild(child);
+        for (const child of frag._childNodes.slice()) target.appendChild(child);
       }
     }
     return el;
   }
-  const removed = doc.childNodes.slice();
+  const removed = doc._childNodes.slice();
   for (const child of removed) { child.parentNode = null; }
-  doc.childNodes = [];
+  doc._childNodes = [];
+  __stasisInvalidateLiveQueries();
   __stasisBaseCandidates.delete(doc);
   let top = 0;
   __stasisSuppressMutations++;
@@ -4742,6 +4905,7 @@ globalThis.__stasisLoadTransfer = function (tree) {
   doc._nativeLayoutInitialized = true;
   doc._stylesheetSources = tree.stylesheet_sources || {};
   doc.compatMode = tree.quirks === 'quirks' ? 'BackCompat' : 'CSS1Compat';
+  __stasisInvalidateLiveQueries();
   if (tree.viewport) {
     doc._viewport = tree.viewport;
     globalThis.innerWidth = tree.viewport.width;
@@ -5123,7 +5287,7 @@ globalThis.__stasisSerializeForRelayout = function () {
     if (n.nodeType === 3 || n.nodeType === 8) return {kind:n.nodeType===3?"text":"comment",text:n.data};
     if (n.nodeType === 10) return {kind:"doctype",name:n.name||n.nodeName};
     const result = {kind:"element",name:n.localName,namespace:n.namespaceURI||null,
-      attributes:n._attributeRecords?n._attributeRecords.filter(a=>a.namespaceURI===null||a.prefix!==null).map(a=>[a.name,a.value]):__stasisAttributePairs(n),children:n.childNodes.map(build)};
+      attributes:n._attributeRecords?n._attributeRecords.filter(a=>a.namespaceURI===null||a.prefix!==null).map(a=>[a.name,a.value]):__stasisAttributePairs(n),children:n._childNodes.map(build)};
     const animation=__stasisAnimationStyles(n);
     if(animation){
       const index=result.attributes.findIndex(pair=>pair[0]==='style');
@@ -5135,14 +5299,14 @@ globalThis.__stasisSerializeForRelayout = function () {
       const css=n._cssomSheet._override();
       if(css!==null)result.cssomSource=css;
     }
-    const template=__stasisTemplateContent(n);if(template)result.template={children:template.childNodes.map(build)};
+    const template=__stasisTemplateContent(n);if(template)result.template={children:template._childNodes.map(build)};
     if (n._shadowRoot) {
-      result.shadow={children:n._shadowRoot.childNodes.map(build),adoptedStyles:__cssAdoptedSources(n._shadowRoot)};
+      result.shadow={children:n._shadowRoot._childNodes.map(build),adoptedStyles:__cssAdoptedSources(n._shadowRoot)};
       result.shadowMode=n._shadowRoot.mode;
     }
     return result;
   }
-  return {tree:{quirks:doc._quirks||(doc.compatMode==="BackCompat"?"quirks":"no-quirks"),children:doc.childNodes.map(build),adoptedStyles:__cssAdoptedSources(doc)},
+  return {tree:{quirks:doc._quirks||(doc.compatMode==="BackCompat"?"quirks":"no-quirks"),children:doc._childNodes.map(build),adoptedStyles:__cssAdoptedSources(doc)},
     viewport:doc._viewport||{width:globalThis.innerWidth||1024,height:globalThis.innerHeight||768},
     stylesheets:doc._stylesheetSources||{},nativeTransferred:!!doc._nativeLayoutInitialized,dirty:!!globalThis.__stasisLayoutDirty};
 };
@@ -5155,7 +5319,7 @@ globalThis.__stasisApplyGeometry = function (tree) {
   let applied = 0;
   let mismatches = 0;
   function applyChildren(transferNodes, guestParent) {
-    const nodes=transferNodes||[], guests=guestParent.childNodes||[];
+    const nodes=transferNodes||[], guests=guestParent._childNodes||[];
     const count=Math.max(nodes.length,guests.length);
     for(let i=0;i<count;i++){
       const t=nodes[i],g=guests[i];

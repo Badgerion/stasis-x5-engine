@@ -18,6 +18,13 @@ growth, and traps are interpreted. The buffered streaming APIs require
 an actual successful application/wasm Response. Inline frames do not
 gain this capability or new external I/O merely by existing.
 
+Standalone unshared memory32 and one owned memory import per instance are supported.
+A standalone Memory can bind to one real Wasmi Store, and any exports of that
+import retain the same JS identity. The original buffer is populated by Wasmi
+data segments before start callbacks. The declared maximum remains part of
+import subtyping, independent of the physical allocation policy. Other-store
+sharing is rejected explicitly rather than copied into independent memories.
+
 The JS-owned memory buffer is synchronized to/from the interpreted memory
 on export and import boundaries, including reentrant calls into the same
 instance. Buffer copies avoid stale pointers when the interpreter grows
@@ -25,8 +32,8 @@ memory. Successful explicit Memory.grow detaches the previous JS buffer.
 The retained instance and references are marked by QuickJS GC; imported
 functions and old snapshots have no implicit host I/O authority. This is
 a bounded numeric/core Wasm subset, not full JS WebAssembly API parity:
-standalone/imported Memory, Table, globals or externref imports, externref
-tables, cross-instance function/table references and reentry, SIMD and threads, and streaming compilation
+standalone imported Table, globals or externref imports, externref
+tables, cross-instance memory/function/table references and reentry, SIMD and threads, and streaming compilation
 over partial input are not implemented.
 
 Validation is on, with Wasmi strict module limits; input is capped at 2 MiB,
@@ -246,3 +253,60 @@ signature-trap behavior, callback exceptions, same-store reentry and
 memory synchronization, two distinct destination stores, table.get
 identity, and cold closure preservation. A Node/Rust/Node test uses
 the same guest snapshot through both native host implementations.
+
+
+### Experimental bounded large nested modules
+
+The default remains unchanged. A host must explicitly select
+`experimentalLargeNestedWasm: true` (Rust: `experimental_large_nested_wasm`)
+and admit at least 512 MiB of outer guest memory. This option is part of
+the admitted snapshot/pool policy; a different host setting cannot restore
+the image. It permits a module larger than 2 MiB, up to 32 MiB, with
+one live large module and one large compile attempt per engine checkpoint.
+Small modules retain the ordinary strict Wasmi path. Large module preflight
+uses pinned upstream wasmparser to constrain counts, individual code bodies,
+locals, decoded operators, names, element/data segments and table/memory
+descriptors. Wasmi itself then fully validates the source (lazy translation,
+not lazy validation). Actual Wasmi StoreLimits cap memory and tables: the
+existing physical per-instance memory ceiling remains 16–64 MiB, the total
+reservation ceiling remains 64 MiB, and the larger table/reference cap is
+32,768. The ordinary 500-million nested execution fuel limit is unchanged.
+A declared memory32 maximum of 65,536 pages is not permission to physically
+allocate 4 GiB. The true maximum is retained for import type matching.
+
+Imported Memory maintains its own buffer before instantiation. A failed
+start preserves actual Wasmi writes/growth back into that object and releases
+the Store binding. A standalone memory counts against the existing memory
+reservation cap. JS views see writes at each synchronous boundary; grow(0)
+also detaches the old buffer. This is still a mirror implementation, not
+complete native WebAssembly JS ABI parity: standalone or bound memory buffers
+are not protected by a dedicated ArrayBuffer detach key from user-driven
+transfer, and cross-Store imports, shared memory and memory64 are unsupported.
+
+An original public Figma prototype capture is measured by
+`bench/realworld/figma-nested-wasm-compile.mjs <local-decoded-capture>`.
+The script checks the exact SHA-256 before supplying bytes to the actual
+Stasis guest, not a host VM. It reports module validation and metadata only.
+No imports are invented and no actual application rendering or instantiation
+is inferred from it. Third-party captured bytes are not committed.
+
+Measured on the independent guest rebuilt with official Rust 1.101.0 and
+WASI SDK 35 (`guest.wasm` SHA-256
+`6c3b26481576036d10f3640d4acac68b410201d9bcc0120f153503eead8a2698`):
+12 targeted Node tests passed (three new owned-memory and large-profile
+cases plus nine existing execution/resumption/worker/adapter cases), zero
+failures and zero skips. The real fixture's data segment, start callback,
+JS and Wasmi writes, successful/failed memory growth, old view detachment,
+identity, failed-start rollback and cold OS-process restore all passed.
+
+The exact original Figma decoded capture was 30,411,604 bytes, hash
+`825d70ac2362a4942c6cb2dea7c4eda1bc0df2b46f2f01702f51b5fccfcc9e7d`.
+All bytes reached the guest in 52,986 ms on the measured run. The profile's
+bounded structural preflight succeeded; genuine Wasmi validation then
+rejected `legacy exceptions support is not enabled (at offset 0xbbcb3)`.
+There was no validated Figma module, instantiation, rendering or resumption.
+The pinned Wasmi engine has no exception-handling configuration switch or
+legacy try/catch translator implementation; bypassing validation cannot
+add that execution semantics. See [upstream Wasmi feature matrix](https://github.com/wasmi-labs/wasmi/blob/main/README.md).
+The Figma admission profile is therefore necessary but insufficient. Keep
+this actual failure distinct from the ordinary passing Wasmi regression gate.

@@ -43,10 +43,16 @@ function nestedWasmMemoryLimit(options = {}) {
     throw new RangeError('nestedWasmMemoryBytes must be page-aligned between 16 and 64 MiB');
   return bytes;
 }
+function largeNestedWasmPolicy(options={}) {
+  const flag=options.experimentalLargeNestedWasm??false;
+  if(typeof flag!=='boolean'||(flag&&guestMemoryLimit(options)<512*1024*1024))throw new RangeError('experimentalLargeNestedWasm requires a boolean and at least 512 MiB admitted outer memory');
+  return flag;
+}
 function authorizeNestedWasmRestore(inst, options) {
   const limit=nestedWasmMemoryLimit(options);
   if(inst.ex.stasis_nested_wasm_memory_limit()!==limit)
     throw new StasisSnapshotError('nested-wasm-memory-policy-mismatch','snapshot nested Wasm memory policy does not match supplied host authorization');
+  if(inst.ex.stasis_large_nested_wasm()!==Number(largeNestedWasmPolicy(options)))throw new StasisSnapshotError('nested-wasm-large-policy-mismatch','snapshot large nested Wasm profile does not match host authorization');
 }
 const INTERNAL_HOST = ['__stasisNow', '__stasisNativeLayout', '__stasisRandomBytes'];
 const MAX_HOST_BRIDGE_BYTES = 64 * 1024 * 1024;
@@ -244,6 +250,7 @@ async function makeInstance(slot, options = {}) {
   if (ex.stasis_init() !== 0) throw new StasisSnapshotError("guest-init", "guest initialization failed");
   if(ex.stasis_set_nested_wasm_memory_limit(nestedWasmMemoryLimit(options))!==0)
     throw new StasisSnapshotError('guest-init','could not configure nested Wasm memory policy');
+  if(ex.stasis_set_large_nested_wasm(Number(largeNestedWasmPolicy(options)))!==0)throw new StasisSnapshotError('guest-init','could not configure large nested Wasm profile');
   // Register host functions in deterministic sorted order; guest heap
   // stores ids, so order is part of the snapshot format.
   function register(name, id) {
@@ -457,7 +464,7 @@ class Engine {
   }
   async restore(bytesOrChain, options = {}) {
     this._assertUsable();
-    return restoreEngine(bytesOrChain, { host: this._host, clock: this._slot.clock, layoutProvider: this._slot.layoutProvider, wasmBytes: this._inst.wasmBytes, maxGuestMemoryBytes:this._inst.maxGuestMemoryBytes, nestedWasmMemoryBytes:this._inst.ex.stasis_nested_wasm_memory_limit(), ...options });
+    return restoreEngine(bytesOrChain, { host: this._host, clock: this._slot.clock, layoutProvider: this._slot.layoutProvider, wasmBytes: this._inst.wasmBytes, maxGuestMemoryBytes:this._inst.maxGuestMemoryBytes, nestedWasmMemoryBytes:this._inst.ex.stasis_nested_wasm_memory_limit(), experimentalLargeNestedWasm:!!this._inst.ex.stasis_large_nested_wasm(), ...options });
   }
   dispose() {
     if (this._disposed) return;
@@ -611,7 +618,7 @@ function checkHeaders(chain, host, fingerprint = guestFingerprint(), memoryLimit
 
 export async function restoreEngine(bytesOrChain, { host = {}, clock = () => Date.now(), base = null, pool, ...options } = {}) {
   host=captureHostTable(host);
-  nestedWasmMemoryLimit(options);
+  nestedWasmMemoryLimit(options);largeNestedWasmPolicy(options);
   const memoryLimit=guestMemoryLimit(options);
   let chain = Array.isArray(bytesOrChain) ? [...bytesOrChain] : [bytesOrChain];
   if (base && chain.length === 1 && decodeHeader(chain[0]).kind === 'pagediff') {
@@ -689,7 +696,7 @@ export class StasisPool {
       created: 0, evicted: 0, disposedInstances: 0, restores: 0, pooledRestores: 0,
       checkoutSamplesMs: [], restoreSamplesMs: [] };
   }
-  _key(host, options, size = MEMORY_BYTES) { return hostTableHash(host) + ":" + guestFingerprint(options) + ":" + size + ":" + guestMemoryLimit(options); }
+  _key(host, options, size = MEMORY_BYTES) { return hostTableHash(host) + ":" + guestFingerprint(options) + ":" + size + ":" + guestMemoryLimit(options) + ":" + nestedWasmMemoryLimit(options) + ":" + Number(largeNestedWasmPolicy(options)); }
   _idleCount() { return [...this._buckets.values()].reduce((a, b) => a + b.length, 0); }
   _assertOpen() { if (this._disposed) throw new Error('pool disposed'); }
   _reserve(size) {

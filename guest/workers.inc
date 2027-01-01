@@ -12,7 +12,7 @@
 #define WORKER_TRANSFER_MAX 64
 #define WORKER_SOURCE_MAX (8u * 1024 * 1024)
 #define WORKER_BOOTSTRAP_MAX (256u * 1024)
-#define WORKER_INTL_SOURCE_MAX (512u * 1024)
+#define WORKER_INTL_SOURCE_MAX (1024u * 1024) /* engine-only immutable generated Intl source */
 #define FRAME_WORKER_CAPTURE_MAX (16u * 1024 * 1024)
 #define FRAME_WORKER_CAPTURE_GUEST (32u * 1024 * 1024)
 /* Classic importScripts is synchronous, so cap all attempted reads and
@@ -1058,6 +1058,7 @@ static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSV
         }
     }
     install_font_api(child,g);
+    if(!frame)install_collator_api(child,g);
     if(!frame)install_sample_color_api(child,g);
     worker_def(child,g,"__stasisNow",now_fn,0);
     if(w->frame)worker_def(child,g,"__stasisNativeCheckpoint",checkpoint_fn,0);

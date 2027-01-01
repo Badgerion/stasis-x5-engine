@@ -158,6 +158,78 @@
       "bytes": 2167,
       "count": 3,
       "supported": true
+    },
+    {
+      "path": "dom/nodes/Node-childNodes.html",
+      "mode": "html",
+      "sha256": "fc7abdb60f2ac3abaa8e370e797893d4b0e03e9310a4eddb64587938f14f5666",
+      "bytes": 3635,
+      "count": 6,
+      "supported": true
+    },
+    {
+      "path": "dom/nodes/Node-childNodes-cache.html",
+      "mode": "html",
+      "sha256": "51ba334f5edd54b9a230da333b7dd861e72b75919ed96b8ead1e3f1f58010207",
+      "bytes": 1077,
+      "count": 1,
+      "supported": true
+    },
+    {
+      "path": "dom/nodes/Node-childNodes-cache-2.html",
+      "mode": "html",
+      "sha256": "839de909ded716c6244c87d4602b15ddd29b5db0631fb1442bcedfeead8f26e1",
+      "bytes": 841,
+      "count": 1,
+      "supported": true
+    },
+    {
+      "path": "dom/nodes/Element-children.html",
+      "mode": "html",
+      "sha256": "8befc891e2a7bae11865d5c44535f11c0fcd29e692d362db11c3d926062caa34",
+      "bytes": 2055,
+      "count": 2,
+      "supported": true
+    },
+    {
+      "path": "dom/nodes/ParentNode-children.html",
+      "mode": "html",
+      "sha256": "c93adbd19495e6d75ae68afa9663cd8ca06584c8e6bf26d3c828ca1deda73e7d",
+      "bytes": 852,
+      "count": 1,
+      "supported": true
+    },
+    {
+      "path": "dom/nodes/NodeList-Iterable.html",
+      "mode": "html",
+      "sha256": "b624deb9da996e9e26de16050064b9254e87f46da9d7f634a451c5b466c225c3",
+      "bytes": 2003,
+      "count": 8,
+      "supported": true
+    },
+    {
+      "path": "dom/nodes/NodeList-live-mutations.window.js",
+      "mode": "window",
+      "sha256": "b7c5360c821220b3b2520b7a89e4ef65a4109fd90d4606628db6ab3c7c9cec4d",
+      "bytes": 1929,
+      "count": 4,
+      "supported": true
+    },
+    {
+      "path": "dom/nodes/getElementsByClassName-empty-set.html",
+      "mode": "html",
+      "sha256": "fd9429c7d34316e73f447a0b9b3344dbe367005504320552405aaf094f30b002",
+      "bytes": 981,
+      "count": 3,
+      "supported": true
+    },
+    {
+      "path": "dom/nodes/Element-getElementsByClassName.html",
+      "mode": "html",
+      "sha256": "ead371428d6e577461717fcb02416631684cd995c56558be14b342726dfa5a83",
+      "bytes": 1415,
+      "count": 3,
+      "supported": true
     }
   ]
 }

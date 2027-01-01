@@ -41,6 +41,8 @@ export interface EngineOptions {
   /** Trusted, page-aligned per-instance nested Wasm ceiling (16–64 MiB).
    * Default 16 MiB. Restore must match the image policy; total reservation remains 64 MiB. */
   nestedWasmMemoryBytes?: number;
+  /** Explicit bounded 32 MiB nested-module profile. Requires at least 512 MiB outer memory; restore must reauthorize. */
+  experimentalLargeNestedWasm?: boolean;
   /** Hard outer Wasm linear-memory ceiling (page-aligned 16 MiB to 2 GiB).
    * Default 2 GiB; choose a lower bound for deployed sessions. */
   maxGuestMemoryBytes?: number;
@@ -163,7 +165,7 @@ export declare function createCapturedPngStore():CapturedPngStore;
  * local hostModule exports createHostOptions(config), returning host,
  * clock and/or layoutProvider callbacks constructed in the child. */
 export interface HostSessionOptions {
-  engineOptions?: Pick<EngineOptions,'base'|'maxGuestMemoryBytes'|'nestedWasmMemoryBytes'|'wasmBytes'|'wasmPath'>;
+  engineOptions?: Pick<EngineOptions,'base'|'maxGuestMemoryBytes'|'nestedWasmMemoryBytes'|'experimentalLargeNestedWasm'|'wasmBytes'|'wasmPath'>;
   hostModule?: string | URL;
   hostConfig?: unknown;
 }

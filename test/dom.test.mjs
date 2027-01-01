@@ -34,7 +34,7 @@ test('parser: raw text, RCDATA, optional end tags, entities, comments, malformed
   assert.equal(e.eval('document.querySelectorAll("tbody tr").length'), 2);
   assert.equal(e.eval('document.querySelectorAll("td").length'), 3);
   assert.equal(e.eval('document.querySelector("select").value'), 'blue');
-  assert.equal(e.eval('document.body.childNodes.some(n => n.nodeType === 8 && n.data === " note ")'), true);
+  assert.equal(e.eval('Array.from(document.body.childNodes).some(n => n.nodeType === 8 && n.data === " note ")'), true);
   assert.equal(e.eval('document.body.textContent.includes("misnested")'), true);
   assert.match(e.eval('document.body.innerHTML'), /<!-- note -->/);
   e.dispose();

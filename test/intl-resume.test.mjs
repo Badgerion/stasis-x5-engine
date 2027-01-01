@@ -85,18 +85,20 @@ test('engine-owned locale source installs isolated worker Intl and resumes forma
     const format=new Intl.NumberFormat('en-GB',{style:'currency',currency:'GBP'}).format;
     const date=new Intl.DateTimeFormat('en-US',{dateStyle:'medium',timeZone:'UTC'});
     const segmenter=new Intl.Segmenter('en-US');
+    const collator=new Intl.Collator('sv',{numeric:true,sensitivity:'base'}),compare=collator.compare;
+    const mixed=new Intl.DateTimeFormat('en-US',{year:'numeric',month:'2-digit',day:'2-digit',hour:'numeric',minute:'2-digit',hour12:true,timeZone:'UTC'}),mixedFormat=mixed.format;
     let count=0;
     postMessage(['ready',typeof __stasisNativeInstallIntlSource,typeof mainSecret,typeof document]);
     onmessage=({data:n})=>{count++;postMessage([count,format(n),date.format(Date.UTC(2003,1,3)),
       (1234.5).toLocaleString('en-US'),new Date(Date.UTC(2003,1,3)).toLocaleDateString('en-GB',{timeZone:'UTC'}),
       [...segmenter.segment('A👨‍👩‍👧‍👦B')].map(x=>x.segment),
-      typeof Intl.Collator])};
+      typeof Intl.Collator,typeof __stasisNativeCollator,compare('item2','item10'),compare('ä','z'),collator.compare===compare,mixedFormat(Date.UTC(2003,1,3,15,4)),mixed.format===mixedFormat])};
   `},base);
   e.eval(`globalThis.mainSecret='parent';globalThis.events=[];globalThis.w=new Worker('formatter.js',{type:'module'});
     w.onmessage=e=>events.push(e.data);w.postMessage(1234.56)`);
   for(let i=0;i<5;i++)e.tick();
   const first=e.eval('events');
-  const expected=['Feb 3, 2003','1,234.5','03/02/2003',['A','👨‍👩‍👧‍👦','B'],'undefined'];
+  const expected=['Feb 3, 2003','1,234.5','03/02/2003',['A','👨‍👩‍👧‍👦','B'],'function','undefined',-1,1,true,'02/03/2003, 3:04 PM',true];
   assert.deepEqual(first,[['ready','undefined','undefined','undefined'],[1,'£1,234.56',...expected]]);
   assert.equal(e.eval('typeof __stasisNativeInstallIntlSource'), 'undefined');
   e.eval("w.postMessage(42)");

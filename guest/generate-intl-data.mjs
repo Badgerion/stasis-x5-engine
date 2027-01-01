@@ -78,6 +78,16 @@ for(const locale of locales){
   const mixedDates=[{year:'numeric',month:'numeric',day:'numeric'},{year:'numeric',month:'2-digit',day:'2-digit'},{year:'numeric',month:'short',day:'numeric'},{year:'numeric',month:'long',day:'numeric'},{year:'numeric',month:'short',day:'numeric',weekday:'short'},{month:'short',day:'numeric'},{weekday:'long'}];
   for(const d of mixedDates)for(const t of [{hour:'numeric'},{hour:'numeric',minute:'numeric'},{hour:'numeric',minute:'numeric',second:'numeric'},{hour:'2-digit',minute:'2-digit',second:'2-digit'},{hour:'numeric',minute:'numeric',timeZoneName:'short'}])
     for(const hourCycle of [undefined,'h12','h23'])save({...d,...t,...hourCycle?{hourCycle}:{}});
+  // Complete year/month/day plus hour/minute skeletons are used for
+  // ordinary local timestamps. Cover field widths independently, optional
+  // seconds, and every supported hour cycle; never synthesize separators
+  // by concatenating independently formatted dates and times.
+  combinations([['year',['numeric','2-digit']],['month',['numeric','2-digit','short','long','narrow']],['day',['numeric','2-digit']]],d=>{
+    combinations([['hour',['numeric','2-digit']],['minute',['numeric','2-digit']],['second',nums]],t=>{
+      for(const hourCycle of cycles)save({...d,...t,...hourCycle?{hourCycle}:{}});
+    });
+  });
+
 }
 const languages='af am ar as az ba be bg bn bo br bs ca ceb cs cy da de dv dz el en eo es et eu fa fi fil fo fr fy ga gd gl gu ha he hi hr hu hy id ig is it ja jv ka kk km kn ko ku ky la lb lo lt lv mg mi mk ml mn mr ms mt my ne nl no oc or pa pl ps pt ro ru rw sd si sk sl sn so sq sr st sv sw ta te tg th tk tn tr tt ug uk ur uz vi xh yi yo zh zu und'.split(' ');
 for(const tag of [...languages,'zh-TW','zh-HK','zh-MO','zh-Hant','zh-Hans','sr-Latn','sr-Cyrl','pa-PK','pa-Arab','az-Arab','az-Cyrl','uz-Cyrl','und-Latn','und-Arab','und-Cyrl','und-Hant','und-Hans','und-US','und-GB','und-CN','und-TW']){

@@ -12,10 +12,13 @@ crate-type = ["staticlib"]
 
 [dependencies]
 wasmi = { version = "=2.0.6", default-features = false, features = ["stable", "validate", "portable-dispatch", "prefer-btree-collections"] }
+wasmparser = { version = "=0.228.0", default-features = false }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 wuff = { version = "=0.2.10", default-features = false }
 ttf-parser = { version = "=0.25.1", default-features = false, features = ["std", "variable-fonts"] }
 brotli-decompressor = { version = "=4.0.3" }
+icu_collator = { version = "=2.4.0", features = ["compiled_data"] }
+icu_locale_core = "=2.4.0"
 
 [profile.release]
 opt-level = 2

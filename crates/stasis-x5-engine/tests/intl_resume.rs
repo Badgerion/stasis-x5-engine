@@ -14,3 +14,14 @@ fn intl_uses_shared_guest_locale_data_and_restores_formatter_closures() {
     let mut restored = restore_engine(&[&snap],None,host,system_clock()).unwrap();
     assert_eq!(restored.eval("resume()").unwrap(),json!(["£1,234.56","few","👨‍👩‍👧‍👦",true]));
 }
+
+#[test]
+fn mixed_timestamp_skeleton_and_bound_closure_restore() {
+    let host=host_table(vec![]);
+    let mut engine=create_engine(host.clone(),system_clock()).unwrap();
+    let source=r#"globalThis.mixed=new Intl.DateTimeFormat('en-US',{year:'numeric',month:'2-digit',day:'2-digit',hour:'numeric',minute:'2-digit',hour12:true,timeZone:'UTC'});globalThis.format=mixed.format;globalThis.check=()=>[format(Date.UTC(2003,1,3,15,4)),mixed.format===format];check()"#;
+    assert_eq!(engine.eval(source).unwrap(),json!(["02/03/2003, 3:04 PM",true]));
+    let snap=engine.snapshot_full();drop(engine);
+    let mut restored=restore_engine(&[&snap],None,host,system_clock()).unwrap();
+    assert_eq!(restored.eval("check()").unwrap(),json!(["02/03/2003, 3:04 PM",true]));
+}
