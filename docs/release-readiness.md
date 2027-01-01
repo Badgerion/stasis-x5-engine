@@ -66,7 +66,7 @@ as success.
 
 Public app boot remains incomplete on complex sites. The newer WASM runtime
 moves Desmos past the original trap, but browser API and graphics coverage
-remain incomplete; Excalidraw requires additional browser/graphics support.
+remain incomplete; Excalidraw now passes a real rectangle drawing/restore flow, though IndexedDB and broader feature parity remain open.
 Hacker News Search and React docs may exceed shell/layout time budgets;
 Vue docs' iframe-based REPL still needs nested browsing contexts and actual
 editor interaction tests. A fresh Svelte playground loaded 31 resources

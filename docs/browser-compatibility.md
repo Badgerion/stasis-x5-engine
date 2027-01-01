@@ -7,7 +7,7 @@ Stasis executes real framework JavaScript in its resumable QuickJS heap rather t
 - Main-document `defaultView`, `location`, `URL`, `documentURI`, `domain` (read from the actual configured URL), `scrollingElement` and same-origin history updates.
 - `EventTarget`, UI/keyboard/mouse/focus/input events, DOMException, inline event-handler content attributes (compiled in the isolated guest), and form control `defaultChecked` reflection. Handler registration, listener closures and history state survive snapshots. Synthetic input events remain untrusted. An embedder simulates a browser user-edit by calling the underlying input value setter then dispatching an input event; React may install a tracker around the element's public setter.
 - Distinct HTML iframe/script/link/image element interfaces. Iframe identity is present but child browsing contexts are not created; contentWindow/contentDocument truthfully return null. Images have DOM identity and URL reflection, not decoded pixels.
-- SVG element identity, namespace-aware selectors and attributes, className's live SVGAnimatedString baseVal/animVal, and HTML fragment parsing of common SVG tags/attributes. SVG animation and rasterization are not implemented.
+- SVG element and SVG anchor identity, animated anchor href/target, namespace-aware selectors and attributes, className's live SVGAnimatedString baseVal/animVal, and HTML fragment parsing of common SVG tags/attributes. SVG animation and rasterization are not implemented.
 - Document importNode/adoptNode and structural node equality; template fragments and cloned SVG nodes preserve owner-document identity and namespaces.
 
 ## Dynamic scripts
@@ -23,3 +23,9 @@ External JS can only be supplied through the explicit, trusted host module-sourc
 `test/browser-compat.test.mjs` verifies DOM identity, inline click handler cancellation/restore, real URL/domain state, SVG class/namespace/import behavior, dynamic script queue, host refusal, SRI refusal, inert fragment scripts, and relative classic-script dynamic imports after restore, and actual dynamic stylesheet application after restore.
 
 Production React, Vue and Svelte must also pass the framework-resume regressions: actual framework-managed reactive state changes from count 2 to 3 after OS-process restart, pending network callbacks complete, element identity and native geometry update. Public website checks use separate explicit read-only resource policies; loading a page or preserving markup alone is not evidence of functional resumption.
+
+## Legacy regular-expression capture state
+
+The browser guest restores Annex-B RegExp constructor statics that are absent in baseline QuickJS: `RegExp.$1`–`$9`, `lastMatch`, `lastParen`, `input`, contexts and aliases. A wrapper calls the actual native `RegExp.prototype.exec` once, reads its captures only after successful matches, and preserves the last successful result when a match fails. No match behavior is fabricated or site-specific. The state is in the guest heap and resumes across snapshots.
+
+This is needed by deployed graphics libraries such as roughjs that tokenize SVG paths using `String.match()` followed by `RegExp.$1.length`; without it, actual Excalidraw element rendering fails even though its shape data and canvas objects survive. The public-site probe confirmed the corrected guest rendered changed bitmap content after pointer interactions.
