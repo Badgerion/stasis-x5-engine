@@ -26,6 +26,7 @@ pub struct NetworkPolicy {
     scope: String,
     additional_origins: HashSet<String>,
     allow_mutations: bool,
+    allow_worker_network: bool,
 }
 impl NetworkPolicy {
     /// Same-origin GET/HEAD/OPTIONS by default. The embedder must separately
@@ -36,12 +37,18 @@ impl NetworkPolicy {
             !durable_tab_scope.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
             return Err(denied("invalid durable network scope"));
         }
-        Ok(Self { document, scope: durable_tab_scope.to_owned(), additional_origins: HashSet::new(), allow_mutations: false })
+        Ok(Self { document, scope: durable_tab_scope.to_owned(), additional_origins: HashSet::new(), allow_mutations: false, allow_worker_network: false })
     }
     /// Opt in to POST/PUT/PATCH/DELETE on authorized destinations.
     /// The durable ledger still owns external side-effect reconciliation.
     pub fn allow_mutations(mut self, allowed: bool) -> Self {
         self.allow_mutations = allowed; self
+    }
+    /// Opt in to dedicated-worker requests under this same tab policy.
+    /// A worker inherits no other host capability; all destination/method,
+    /// CORS, credential and response checks apply exactly as for the page.
+    pub fn allow_worker_network(mut self, allowed: bool) -> Self {
+        self.allow_worker_network = allowed; self
     }
     /// Allow an exact HTTP(S) origin, not a wildcard or suffix.
     /// Cross-origin requests are restricted to simple credential-free CORS.
@@ -80,7 +87,19 @@ impl NetworkPolicy {
         if raw.scope != self.scope || raw.sequence == 0 || raw.sequence > 9_007_199_254_740_991 {
             return Err(denied("invalid request sequence"));
         }
-        let target = checked_url(&raw.url, Some(&self.document))?;
+        let worker = if let Some(worker) = raw.worker {
+            if !self.allow_worker_network || worker.id==0 || worker.url.len()>MAX_URL {
+                return Err(denied("worker network is not authorized"));
+            }
+            let script=checked_url(worker.url.strip_prefix("blob:").unwrap_or(&worker.url),None)?;
+            if origin_of(&script)!=origin_of(&self.document) {
+                return Err(denied("worker script origin is not authorized"));
+            }
+            Some(worker)
+        } else { None };
+        // Worker-relative paths must have been resolved against the worker
+        // script URL in its context, never the owning page's base URL.
+        let target = checked_url(&raw.url, if worker.is_some(){None}else{Some(&self.document)})?;
         if !self.permits_origin(&target) { return Err(denied("request origin is not authorized")); }
         let method = raw.method.as_str();
         if !matches!(method, "GET"|"HEAD"|"OPTIONS"|"POST"|"PUT"|"PATCH"|"DELETE") ||
@@ -108,7 +127,7 @@ impl NetworkPolicy {
             sequence: raw.sequence, operation_id: self.operation_id(raw.sequence),
             url: target.into(), method: raw.method, headers: raw.headers, body: raw.body,
             credentials, mode: raw.mode, redirect: raw.redirect,
-            origin: origin_of(&self.document), cross_origin,
+            origin: origin_of(&self.document), cross_origin, worker,
         })
     }
 }
@@ -182,7 +201,12 @@ struct RawRequest {
     credentials: String,
     mode: String,
     redirect: String,
+    #[serde(default)]
+    worker: Option<WorkerNetworkOrigin>,
 }
+/// Worker identity from the guest route. The trusted host still checks the tab origin and network policy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerNetworkOrigin { pub id:u32, pub url:String }
 /// Transport input, obtained only after validating guest output.
 /// For cross-origin requests add the trusted `origin` header and do
 /// not attach cookie jar or other credentials. Treat `operation_id`
@@ -201,6 +225,8 @@ pub struct NetworkRequest {
     pub redirect: String,
     pub origin: String,
     pub cross_origin: bool,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub worker: Option<WorkerNetworkOrigin>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct NetworkCancellation { pub sequence: u64, pub operation_id: String }
@@ -269,7 +295,7 @@ impl NetworkResponse {
         self.headers.retain(|(k,_)| !k.eq_ignore_ascii_case("set-cookie") && !k.eq_ignore_ascii_case("set-cookie2"));
         if matches!(self.status, 204|205|304) || request.method=="HEAD" { self.body.clear(); }
         Ok(json!({"status":self.status,"statusText":self.status_text,"headers":self.headers,
-            "body":self.body,"url":actual.as_str(),"redirected":self.redirected}))
+            "body":self.body,"url":actual.as_str(),"redirected":self.redirected,"type":if request.cross_origin{"cors"}else{"basic"}}))
     }
 }
 
@@ -277,7 +303,7 @@ impl Engine {
     /// Set the document URL before running page scripts. The trusted
     /// NetworkPolicy (not this guest-visible location) controls egress.
     pub fn configure_network(&mut self, policy: &NetworkPolicy) -> Result<()> {
-        self.eval(&format!("globalThis.__stasisNetworkConfigure({},{})", json!(policy.document_url()), json!(policy.scope)))?;
+        self.eval(&format!("globalThis.__stasisNetworkConfigure({},{},{})", json!(policy.document_url()), json!(policy.scope), json!(policy.allow_worker_network)))?;
         Ok(())
     }
     /// Claim queued requests. A claimed request is not emitted again

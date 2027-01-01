@@ -376,6 +376,114 @@ static JSValue worker_child_error(JSContext *c, JSValueConst t,int argc,JSValueC
     return JS_UNDEFINED;
 }
 
+/*
+ * Realm-authenticated worker network bridge. ID and script URL come from the
+ * native WorkerState, not caller-supplied metadata. Only primitive JSON
+ * strings/IDs cross contexts; every trusted host dispatch is still validated
+ * by the owning page's NetworkPolicy. No host transport lives in a worker.
+ */
+#define WORKER_NETWORK_JSON_MAX (6u * 1024 * 1024)
+#define WORKER_NETWORK_RESULT_MAX (20u * 1024 * 1024)
+
+static int worker_network_sequence(JSContext *c, JSValueConst arg, int64_t *sequence)
+{
+    double n;
+    if (!JS_IsNumber(arg) || JS_ToFloat64(c,&n,arg) || !(n>=1 && n<=9007199254740991.0) ||
+        (double)(int64_t)n != n) return -1;
+    *sequence=(int64_t)n;
+    return 0;
+}
+
+static int worker_network_string(JSContext *c, JSValueConst arg,size_t max)
+{
+    if(!JS_IsString(arg))return 0;
+    size_t len;
+    const char *s=JS_ToCStringLen(c,&len,arg);
+    if(!s)return 0;
+    JS_FreeCString(c,s);
+    return len<=max;
+}
+
+static JSValue worker_network_call_broker(JSContext *c,WorkerState *w,const char *hook,
+                                          int argc, JSValueConst *args)
+{
+    worker_active++;
+    JSValue result=module_hook(ctx,hook,argc,args);
+    worker_active--;
+    if(JS_IsException(result)){
+        worker_clear_exception(ctx);
+        return JS_ThrowTypeError(c,"worker network broker rejected the operation");
+    }
+    /* Only scalar return values are allowed across the boundary. */
+    if(!JS_IsBool(result)&&!JS_IsNumber(result)){
+        JS_FreeValue(ctx,result);
+        return JS_ThrowTypeError(c,"invalid worker network broker result");
+    }
+    return result;
+}
+
+static JSValue worker_network_submit(JSContext *c, JSValueConst this_val,int argc,JSValueConst *argv)
+{
+    (void)this_val;
+    WorkerState *w=worker_for_context(c);
+    if(!w||w->closed)return JS_ThrowTypeError(c,"worker is closed");
+    if(argc!=1||!worker_network_string(c,argv[0],WORKER_NETWORK_JSON_MAX)){
+        worker_clear_exception(c);return JS_ThrowTypeError(c,"invalid worker network request");
+    }
+    JSValue args[3]={JS_NewUint32(ctx,w->id),JS_NewString(ctx,w->url),JS_DupValue(ctx,argv[0])};
+    JSValue ret=worker_network_call_broker(c,w,"__stasisWorkerNetworkSubmitBridge",3,args);
+    for(int i=0;i<3;i++)JS_FreeValue(ctx,args[i]);
+    return ret;
+}
+
+static JSValue worker_network_cancel(JSContext *c,JSValueConst this_val,int argc,JSValueConst *argv)
+{
+    (void)this_val;
+    WorkerState *w=worker_for_context(c);
+    if(!w||w->closed)return JS_FALSE;
+    int64_t seq;
+    if(argc!=1||worker_network_sequence(c,argv[0],&seq))return JS_ThrowTypeError(c,"invalid worker network identifier");
+    JSValue args[2]={JS_NewUint32(ctx,w->id),JS_NewInt64(ctx,seq)};
+    JSValue ret=worker_network_call_broker(c,w,"__stasisWorkerNetworkCancelBridge",2,args);
+    for(int i=0;i<2;i++)JS_FreeValue(ctx,args[i]);
+    return ret;
+}
+
+static JSValue worker_main_network_alive(JSContext *c,JSValueConst this_val,int argc,JSValueConst *argv)
+{
+    (void)this_val;
+    uint32_t id;
+    if(c!=ctx||argc!=1||JS_ToUint32(c,&id,argv[0]))return JS_ThrowTypeError(c,"invalid worker id");
+    WorkerState *w=worker_find(id);
+    return JS_NewBool(c,w&&w->realm&&!w->closed);
+}
+
+static JSValue worker_main_network_complete(JSContext *c,JSValueConst this_val,int argc,JSValueConst *argv)
+{
+    (void)this_val;
+    uint32_t id;
+    int64_t seq;
+    if(c!=ctx||worker_active)return JS_ThrowTypeError(c,"reentrant worker network delivery");
+    if(argc!=3||JS_ToUint32(c,&id,argv[0])||worker_network_sequence(c,argv[1],&seq)||
+       !worker_network_string(c,argv[2],WORKER_NETWORK_RESULT_MAX)){
+        worker_clear_exception(c);return JS_ThrowTypeError(c,"invalid worker network delivery");
+    }
+    WorkerState *w=worker_find(id);
+    if(!w||!w->realm||w->closed)return JS_FALSE;
+    JSContext *child=w->realm;
+    JSValue args[2]={JS_NewInt64(child,seq),JS_DupValue(child,argv[2])};
+    worker_active++;
+    JSValue result=module_hook(child,"__stasisWorkerNetworkDeliver",2,args);
+    int delivered=0;
+    if(JS_IsException(result))worker_report_exception(w);
+    else delivered=JS_IsBool(result)&&JS_ToBool(child,result);
+    JS_FreeValue(child,result);
+    JS_FreeValue(child,args[0]);JS_FreeValue(child,args[1]);
+    worker_active--;
+    worker_reap_closed();
+    return JS_NewBool(c,delivered);
+}
+
 static void worker_def(JSContext *c, JSValue global, const char *name, JSCFunction *fn, int argc)
 {
     JS_DefinePropertyValueStr(c,global,name,JS_NewCFunction(c,fn,name,argc),0);
@@ -422,6 +530,8 @@ static JSValue worker_main_create(JSContext *c, JSValueConst t,int argc,JSValueC
     worker_def(child,g,"__stasisWorkerReady",worker_child_ready,0);
     worker_def(child,g,"__stasisWorkerClose",worker_child_close,0);
     worker_def(child,g,"__stasisWorkerFail",worker_child_error,2);
+    worker_def(child,g,"__stasisWorkerNetworkSubmit",worker_network_submit,1);
+    worker_def(child,g,"__stasisWorkerNetworkCancel",worker_network_cancel,1);
     JS_DefinePropertyValueStr(child,g,"__stasisWorkerResolve",
         JS_NewCFunctionMagic(child,worker_resolver,"__stasisWorkerResolve",2,JS_CFUNC_generic_magic,0),0);
     JS_DefinePropertyValueStr(child,g,"__stasisWorkerRead",
@@ -545,4 +655,6 @@ static void install_worker_main_api(JSContext *c, JSValue global)
     worker_def(c,global,"__stasisNativeWorkerTake",worker_main_take,1);
     worker_def(c,global,"__stasisNativeWorkerTerminate",worker_main_terminate,1);
     worker_def(c,global,"__stasisNativeWorkerExists",worker_main_exists,1);
+    worker_def(c,global,"__stasisNativeWorkerNetworkAlive",worker_main_network_alive,1);
+    worker_def(c,global,"__stasisNativeWorkerNetworkComplete",worker_main_network_complete,3);
 }

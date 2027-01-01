@@ -20,13 +20,16 @@ cases={
  'w3':('https://www.w3.org/WAI/ARIA/apg/patterns/tabs/examples/tabs-automatic/','w3_tabs.html'),
 }
 class Page(HTMLParser):
- def __init__(self): super().__init__(convert_charrefs=False);self.scripts=[];self.css=[];self.current=None;self.base=None
+ def __init__(self): super().__init__(convert_charrefs=False);self.scripts=[];self.css=[];self.preloads=[];self.current=None;self.base=None
  def handle_starttag(self,tag,attrs):
   a=dict(attrs)
   if tag=='base' and a.get('href'):self.base=a['href']
   if tag=='script':
    self.current={'index':len(self.scripts),'attrs':a,'code':''}; self.scripts.append(self.current)
-  if tag=='link' and a.get('rel','').lower()=='stylesheet' and a.get('href'): self.css.append(a['href'])
+  if tag=='link' and a.get('href'):
+   rel=a.get('rel','').lower().split()
+   if 'stylesheet' in rel: self.css.append(a['href'])
+   if 'modulepreload' in rel or ('preload' in rel and a.get('as') in ('script','style')): self.preloads.append(a['href'])
  def handle_data(self,d):
   if self.current is not None:self.current['code']+=d
  def handle_endtag(self,t):
@@ -35,13 +38,16 @@ def download(u,folder):
  if urlsplit(u).scheme!='https':return None,'not HTTPS'
  f=folder/hashlib.sha256(u.encode()).hexdigest()
  if f.exists() and f.stat().st_size: return f.name,None
- p=subprocess.run(['curl','--proto','=https','--max-time','25','--max-filesize','8388608','-sS','-f',u,'-o',str(f)],capture_output=True,text=True)
- if p.returncode:return None,p.stderr.strip()[:180]
+ tmp=f.with_suffix('.partial')
+ p=subprocess.run(['curl','--proto','=https','--max-time','25','--max-filesize','8388608','-sS','-f',u,'-o',str(tmp)],capture_output=True,text=True)
+ if p.returncode:
+  tmp.unlink(missing_ok=True);return None,p.stderr.strip()[:180]
+ tmp.replace(f)
  return f.name,None
 def prepare(item):
  name,(url,html)=item
  if not (root/html).exists(): subprocess.run(['curl','--proto','=https','--max-time','30','--max-filesize','8388608','-fsS',url,'-o',str(root/html)],check=True)
- folder=root/name;folder.mkdir(exist_ok=True);p=Page();p.feed((root/html).read_text());base=urljoin(url,p.base or url);host=urlsplit(base).hostname;allowed={host}|({'d26tpo4cm8sb6k.cloudfront.net'} if name=='calc' else {'c.tadst.com'} if name=='stopwatch' else set());entries=[];resources={};omitted=[]
+ folder=root/name;folder.mkdir(exist_ok=True);p=Page();p.feed((root/html).read_text());base=urljoin(url,p.base or url);host=urlsplit(url).hostname;allowed={host}|({'d26tpo4cm8sb6k.cloudfront.net'} if name=='calc' else {'c.tadst.com'} if name=='stopwatch' else set());entries=[];resources={};omitted=[]
  for s in p.scripts:
   a=s['attrs'];t=(a.get('type') or '').lower();src=urljoin(base,a['src']) if a.get('src') else None
   if t not in ('','text/javascript','application/javascript','module') or 'nomodule' in a:
@@ -51,6 +57,7 @@ def prepare(item):
   entries.append({'index':s['index'],'kind':'module' if t=='module' else 'classic','src':src,'code':None if src else s['code'],'deferred':t=='module' or 'defer' in a})
  css={h:urljoin(base,h) for h in p.css if urlsplit(urljoin(base,h)).hostname in allowed}
  urls={e['src'] for e in entries if e['src']}|set(css.values())
+ urls.update(u for u in (urljoin(base,h) for h in p.preloads[:120]) if urlsplit(u).hostname in allowed and urlsplit(u).scheme=='https')
  with ThreadPoolExecutor(max_workers=5) as ex:
   for u,(file,error) in zip(urls,ex.map(lambda u:download(u,folder),urls)):
    resources[u]={'file':file,'error':error,'bytes':(folder/file).stat().st_size if file else 0,'sha256':hashlib.sha256((folder/file).read_bytes()).hexdigest() if file else None}

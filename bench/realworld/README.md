@@ -47,3 +47,25 @@ restore exact bitmap and game state, animate, and respond to actual new keyboard
 input. Each downloads the original published app code locally; nothing from
 the third-party resources is distributed in the repo. Use
 `STASIS_REALWORLD_REUSE_CACHE=1` on the freeze step to reuse captured assets.
+
+## IndexedDB notes and Svelte editor model
+
+Run the MDN database test in distinct processes:
+
+    node bench/realworld/mdn-indexeddb.mjs freeze
+    node bench/realworld/mdn-indexeddb.mjs restore
+
+The actual note form, transaction, cursor and delete handlers execute; the
+post-restore object store is read back to verify the real committed record.
+
+For the public Svelte playground editor model:
+
+    python3 bench/realworld/prepare.py svelte
+    node bench/realworld/probe.mjs svelte freeze
+    node bench/realworld/svelte-editor.mjs freeze
+    node bench/realworld/svelte-editor.mjs restore
+
+This verifies the original CodeMirror model, not just DOM text. A browser-style
+contenteditable mutation and input event are delivered, the actual document
+model changes, and the same editor view restores and accepts the next edit.
+Caret geometry and iframe preview are separate, unproven features.

@@ -35,7 +35,7 @@ const simple = headers => headers.every(([k,v]) => {
   }
 });
 export class NetworkPolicy {
-  #document; #scope; #mutations=false; #cors=new Set();
+  #document; #scope; #mutations=false; #workerNetwork=false; #cors=new Set();
   constructor(documentUrl, scope) {
     this.#document = checkedUrl(documentUrl);
     if (typeof scope !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(scope)) fail('invalid durable network scope');
@@ -43,6 +43,8 @@ export class NetworkPolicy {
   }
   get documentUrl() { return this.#document.href; }
   get scope() { return this.#scope; }
+  get workerNetworkEnabled() { return this.#workerNetwork; }
+  allowWorkerNetwork(allowed=true) { this.#workerNetwork=allowed===true; return this; }
   allowMutations(allowed=true) { this.#mutations=allowed===true; return this; }
   allowCorsOrigin(origin) {
     const u=checkedUrl(origin);
@@ -58,7 +60,18 @@ export class NetworkPolicy {
   }
   authorize(raw) {
     if (!raw || raw.scope!==this.#scope || !validId(raw.sequence)) fail('invalid request sequence');
-    const target=checkedUrl(raw.url,this.#document);
+    let worker;
+    if(raw.worker!==undefined&&raw.worker!==null) {
+      const w=raw.worker;
+      if(!this.#workerNetwork||!w||!validId(w.id)||w.id>0xffffffff||!text(w.url,8192))fail('worker network is not authorized');
+      const script=checkedUrl(w.url.startsWith('blob:')?w.url.slice(5):w.url);
+      if(script.origin!==this.#document.origin)fail('worker script origin is not authorized');
+      worker={id:w.id,url:w.url};
+    }
+    // The worker guest resolves its relative URL against its script URL.
+    // Reject malformed relative worker targets rather than resolving them
+    // against the page (a different base).
+    const target=checkedUrl(raw.url,worker?undefined:this.#document);
     if (!this.#allows(target)) fail('request origin is not authorized');
     const {method,headers,body,credentials,mode,redirect}=raw;
     if (!['GET','HEAD','OPTIONS','POST','PUT','PATCH','DELETE'].includes(method) || !this.#mutations && !['GET','HEAD','OPTIONS'].includes(method)) fail('request method is not authorized');
@@ -67,7 +80,7 @@ export class NetworkPolicy {
     if (!['omit','same-origin','include'].includes(credentials) || !['same-origin','cors'].includes(mode) || !['follow','error','manual'].includes(redirect)) fail('unsupported request policy');
     const crossOrigin=target.origin!==this.#document.origin;
     if (crossOrigin && (mode!=='cors' || credentials==='include' || !['GET','HEAD','POST'].includes(method) || !simple(headers))) fail('cross-origin request requires unsupported credentials or preflight');
-    return {sequence:raw.sequence,operationId:this.operationId(raw.sequence),url:target.href,method,headers,body:body===null?null:Uint8Array.from(body),credentials:crossOrigin?'omit':credentials,mode,redirect,origin:this.#document.origin,crossOrigin};
+    return {sequence:raw.sequence,operationId:this.operationId(raw.sequence),url:target.href,method,headers,body:body===null?null:Uint8Array.from(body),credentials:crossOrigin?'omit':credentials,mode,redirect,origin:this.#document.origin,crossOrigin,...(worker?{worker}: {})};
   }
   response(request,response) {
     if (!response || !Number.isInteger(response.status) || response.status<200 || response.status>599 ||
@@ -90,7 +103,7 @@ export class NetworkPolicy {
     }
     headers=headers.filter(([k])=>!/^set-cookie2?$/i.test(k));
     if([204,205,304].includes(response.status)||request.method==='HEAD') body=[];
-    return {status:response.status,statusText:response.statusText,headers,body,url:actual.href,redirected:response.redirected};
+    return {status:response.status,statusText:response.statusText,headers,body,url:actual.href,redirected:response.redirected,type:request.crossOrigin?'cors':'basic'};
   }
 }
 function policyCheck(engine,policy) {
@@ -101,7 +114,7 @@ function policyCheck(engine,policy) {
 export const networkMethods={
   configureNetwork(policy) {
     if (!(policy instanceof NetworkPolicy)) fail('trusted NetworkPolicy required');
-    this.eval('globalThis.__stasisNetworkConfigure('+JSON.stringify(policy.documentUrl)+','+JSON.stringify(policy.scope)+')');
+    this.eval('globalThis.__stasisNetworkConfigure('+JSON.stringify(policy.documentUrl)+','+JSON.stringify(policy.scope)+','+JSON.stringify(policy.workerNetworkEnabled)+')');
   },
   drainNetwork(policy) {
     policyCheck(this,policy);

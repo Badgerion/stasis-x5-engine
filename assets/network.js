@@ -2,11 +2,16 @@
 // is stored in the guest. The embedder drains requests, persists the
 // leased checkpoint and durable operation ledger, then performs I/O and
 // explicitly delivers the result. Promise resolvers are guest heap data.
-(function () {
+function __stasisInstallNetworkRealm(workerRealm) {
   'use strict';
   const MAX_BODY = 1024 * 1024, MAX_RESPONSE = 4 * MAX_BODY, MAX_PENDING = 32, MAX_HEADERS = 64;
   const pending = new Map(), cancellations = [];
-  let nextId = 1, documentBase = 'about:blank', documentScope = null;
+  let nextId = 1, documentBase = workerRealm ? String(globalThis.__stasisWorkerEntryURL) : 'about:blank', documentScope = null;
+  let workersEnabled = false;
+  const workerSubmit=workerRealm?globalThis.__stasisWorkerNetworkSubmit:null;
+  const workerCancel=workerRealm?globalThis.__stasisWorkerNetworkCancel:null;
+  const workerAlive=workerRealm?null:globalThis.__stasisNativeWorkerNetworkAlive;
+  const workerDeliver=workerRealm?null:globalThis.__stasisNativeWorkerNetworkComplete;
   const token = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
   const forbidden = /^(accept-charset|accept-encoding|access-control-request-headers|access-control-request-method|connection|content-length|cookie|cookie2|date|expect|host|keep-alive|origin|referer|set-cookie|set-cookie2|te|trailer|transfer-encoding|upgrade|via|proxy-.*|sec-.*)$/i;
 
@@ -190,7 +195,7 @@
     const r = Object.create(Response.prototype);
     Object.assign(r, {status:value.status, statusText:value.statusText || '', headers:new Headers(value.headers || []),
       _bytes:[204,205,304].includes(value.status) || request.method === 'HEAD' ? null : value.body.slice(),
-      url:value.url || request.url, redirected:!!value.redirected, type:'basic', bodyUsed:false});
+      url:value.url || request.url, redirected:!!value.redirected, type:value.type==='cors'?'cors':'basic', bodyUsed:false});
     r.headers.delete('set-cookie'); r.headers.delete('set-cookie2');
     return r;
   }
@@ -252,40 +257,116 @@
 
   function forget(entry) {
     pending.delete(entry.request.sequence);
-    entry.signal.removeEventListener('abort', entry.onAbort);
+    if(entry.signal) entry.signal.removeEventListener('abort', entry.onAbort);
+  }
+  // Page and worker routes use one durable sequence namespace and share the
+  // queue/byte budget. Cancellation reservations count towards this same
+  // bound, so closing many leased workers cannot overflow a drain batch.
+  function queueRoom(bytes) {
+    let total=0;
+    for(const e of pending.values()) total+=e.request.body?.length||0;
+    return pending.size+cancellations.length<MAX_PENDING&&total+bytes<=4*MAX_BODY;
+  }
+  function pruneClosedWorkers() {
+    if(workerRealm||typeof workerAlive!=='function')return;
+    for(const entry of pending.values()) {
+      if(entry.request.worker&&!workerAlive(entry.request.worker.id)) {
+        if(entry.state==='leased')cancellations.push(entry.request.sequence);
+        forget(entry);
+      }
+    }
+  }
+  function newSequence() {
+    if(!Number.isSafeInteger(nextId))throw new TypeError('Request identifier exhausted');
+    return nextId++;
+  }
+  function descriptorFor(req) {
+    return {url:req.url,method:req.method,headers:Array.from(req.headers),body:req._bytes,
+      credentials:req.credentials,mode:req.mode,redirect:req.redirect};
   }
   function requestFetch(input, options) {
     try {
-      if (documentScope === null) throw new TypeError('Network document URL is not configured');
-      const req = new Request(input, options);
+      if (!workerRealm && documentScope === null) throw new TypeError('Network document URL is not configured');
+      const req=new Request(input,options);
       req.signal.throwIfAborted();
-      const pendingBytes = Array.from(pending.values()).reduce((n,e)=>n+(e.request.body?.length||0),0);
-      if (pending.size >= MAX_PENDING || cancellations.length >= MAX_PENDING || pendingBytes + (req._bytes?.length || 0) > 4*MAX_BODY) throw new TypeError('Network queue full');
-      if (!Number.isSafeInteger(nextId)) throw new TypeError('Request identifier exhausted');
-      if (input instanceof Request && input._bytes !== null && options?.body === undefined) input.bodyUsed = true;
-      const descriptor = {sequence:nextId++, scope:documentScope, url:req.url, method:req.method, headers:Array.from(req.headers), body:req._bytes,
-        credentials:req.credentials, mode:req.mode, redirect:req.redirect};
-      return new Promise((resolve, reject) => {
-        const entry = {request:descriptor, state:'queued', signal:req.signal, resolve, reject};
-        entry.onAbort = () => {
-          if (entry.state === 'leased') cancellations.push(descriptor.sequence);
-          forget(entry); reject(req.signal.reason);
+      if (workerRealm) {
+        if(pending.size>=MAX_PENDING)throw new TypeError('Worker network queue full');
+      } else {
+        pruneClosedWorkers();
+        if(!queueRoom(req._bytes?.length||0))throw new TypeError('Network queue full');
+      }
+      const descriptor=descriptorFor(req);
+      return new Promise((resolve,reject)=>{
+        if(workerRealm) {
+          // The C bridge authenticates the calling worker realm and returns
+          // an ID assigned by the page broker. The worker cannot select
+          // its scope, origin, sequence, or destination realm.
+          descriptor.sequence=workerSubmit(JSON.stringify(descriptor));
+          if(!descriptor.sequence)throw error('NotSupportedError','Worker network I/O is not enabled by the embedding policy');
+        }else{
+          descriptor.sequence=newSequence();descriptor.scope=documentScope;
+        }
+        if(input instanceof Request && input._bytes!==null && options?.body===undefined)input.bodyUsed=true;
+        const entry={request:descriptor,state:workerRealm?'leased':'queued',signal:req.signal,resolve,reject};
+        entry.onAbort=()=>{
+          try{
+            if(workerRealm)workerCancel(descriptor.sequence);
+            else if(entry.state==='leased')cancellations.push(descriptor.sequence);
+          }finally{forget(entry);reject(req.signal.reason);}
         };
-        pending.set(descriptor.sequence, entry);
-        req.signal.addEventListener('abort', entry.onAbort, {once:true});
+        pending.set(descriptor.sequence,entry);
+        req.signal.addEventListener('abort',entry.onAbort,{once:true});
       });
-    } catch (e) { return Promise.reject(e); }
+    }catch(e){return Promise.reject(e);}
   }
-  function complete(sequence, value) {
-    const entry = pending.get(sequence);
-    // Only a claimed request may be completed. Repeated/stale completions
-    // and completions after abort are safe no-ops.
-    if (!entry || entry.state !== 'leased') return false;
+  // Main-only broker entrypoints. The native bridge supplies the actual
+  // worker ID and immutable script URL; the payload is copied JSON, never
+  // cross-realm objects or callbacks. Host validation remains authoritative.
+  function submitWorker(id,url,encoded) {
+    if(workerRealm||!workersEnabled||documentScope===null)return 0;
+    pruneClosedWorkers();
+    if(!Number.isInteger(id)||id<=0||id>0xffffffff||typeof url!=='string'||url.length>8192||
+       typeof encoded!=='string'||encoded.length>6*MAX_BODY||!workerAlive(id))throw new TypeError('Invalid worker request route');
+    const source=new URL(url.startsWith('blob:')?url.slice(5):url);
+    const document=new URL(documentBase);
+    if(!['http:','https:'].includes(source.protocol)||!source.host||source.host.includes('@')||
+      source.origin.toLowerCase()!==document.origin.toLowerCase())throw new TypeError('Worker request origin mismatch');
+    const raw=JSON.parse(encoded);
+    if(!raw||typeof raw.url!=='string'||raw.url.length>8192||!/^https?:\/\//i.test(raw.url)||
+       typeof raw.method!=='string'||raw.method.length>16||!Array.isArray(raw.headers)||raw.headers.length>MAX_HEADERS||
+       !raw.headers.every(p=>Array.isArray(p)&&p.length===2&&typeof p[0]==='string'&&p[0].length<=256&&typeof p[1]==='string'&&p[1].length<=8192)||
+       !(raw.body===null||Array.isArray(raw.body)&&raw.body.length<=MAX_BODY&&raw.body.every(b=>Number.isInteger(b)&&b>=0&&b<=255))||
+       !['omit','same-origin','include'].includes(raw.credentials)||!['cors','same-origin'].includes(raw.mode)||!['follow','error','manual'].includes(raw.redirect))throw new TypeError('Invalid worker request descriptor');
+    if(!queueRoom(raw.body?.length||0))throw new TypeError('Network queue full');
+    // Construct the route rather than trusting extra fields from the worker.
+    const sequence=newSequence();
+    const request={sequence,scope:documentScope,url:raw.url,method:raw.method,headers:raw.headers,body:raw.body,
+      credentials:raw.credentials,mode:raw.mode,redirect:raw.redirect,worker:{id,url}};
+    pending.set(sequence,{request,state:'queued'});
+    return sequence;
+  }
+  function cancelWorker(id,sequence) {
+    if(workerRealm)return false;
+    const entry=pending.get(sequence);
+    if(!entry||entry.request.worker?.id!==id)return false;
+    if(entry.state==='leased')cancellations.push(sequence);
     forget(entry);
-    if (value.error) entry.reject(error('TypeError', 'Network request failed: ' + String(value.error)));
-    else {
-      try { entry.resolve(networkResponse(value, entry.request)); }
-      catch (e) { entry.reject(e); }
+    return true;
+  }
+  function complete(sequence,value) {
+    if(!workerRealm)pruneClosedWorkers();
+    const entry=pending.get(sequence);
+    // Only a claimed broker route may be completed. Worker-local entries
+    // represent a waiting promise and can only arrive from native delivery.
+    if(!entry||entry.state!=='leased')return false;
+    forget(entry);
+    if(entry.request.worker) {
+      return workerDeliver(entry.request.worker.id,sequence,JSON.stringify(value))===true;
+    }
+    if(value.error)entry.reject(error('TypeError','Network request failed: '+String(value.error)));
+    else{
+      try{entry.resolve(networkResponse(value,entry.request));}
+      catch(e){entry.reject(e);}
     }
     return true;
   }
@@ -355,27 +436,44 @@
   Object.assign(globalThis, {Headers,Request,Response,AbortSignal,AbortController,XMLHttpRequest,fetch:requestFetch});
   if (typeof globalThis.TextEncoder==='undefined') globalThis.TextEncoder=class TextEncoder { encode(s=''){return Uint8Array.from(utf8(s));} };
   if (typeof globalThis.TextDecoder==='undefined') globalThis.TextDecoder=class TextDecoder { decode(b){return b===undefined?'':decode(Array.from(b instanceof ArrayBuffer?new Uint8Array(b):new Uint8Array(b.buffer,b.byteOffset,b.byteLength)));} };
+  // The worker realm only receives its private result delivery primitive.
+  // It cannot configure/drain/complete other routes in the page broker.
+  if(workerRealm) {
+    Object.defineProperty(globalThis,'__stasisWorkerNetworkDeliver',{
+      value:(sequence,encoded)=>complete(sequence,JSON.parse(encoded))
+    });
+    return;
+  }
   // Host entrypoints use only serializable requests/results. Guest access
-  // to these helpers is not a security boundary; Rust treats all output
-  // as untrusted and validates it against an embedder-owned NetworkPolicy.
-  globalThis.__stasisNetworkContext = () => ({document:documentBase,scope:documentScope});
-  globalThis.__stasisNetworkConfigure = (value, scope) => {
-    if (pending.size) throw new TypeError('Cannot change document URL with pending requests');
-    documentBase=String(value); documentScope=String(scope);
-    const u=new URL(documentBase);
-    Object.assign(location,{href:documentBase,origin:u.origin,protocol:u.protocol,host:u.host,hostname:u.hostname,pathname:u.pathname,search:u.search,hash:u.hash});
-    return true;
-  };
-  globalThis.__stasisNetworkDrain = () => {
-    const requests=[];
-    for (const entry of pending.values()) {
-      if (entry.state==='queued') { entry.state='leased'; requests.push(entry.request); }
-    }
-    return {requests, cancellations:cancellations.splice(0)};
-  };
-  globalThis.__stasisNetworkPending = () => Array.from(pending.values(),e=>({sequence:e.request.sequence,state:e.state}));
-  globalThis.__stasisNetworkLeased = sequence => {
-    const entry=pending.get(sequence); return entry && entry.state==='leased'?entry.request:null;
-  };
-  globalThis.__stasisNetworkComplete = complete;
-})();
+  // to these helpers is not a security boundary; the embedding validates
+  // all output against its own trusted NetworkPolicy.
+  Object.defineProperties(globalThis,{
+    __stasisWorkerNetworkSubmitBridge:{value:submitWorker},
+    __stasisWorkerNetworkCancelBridge:{value:cancelWorker},
+    __stasisNetworkContext:{value:()=>({document:documentBase,scope:documentScope})},
+    __stasisNetworkConfigure:{value:(value,scope,enableWorkers=false)=>{
+      pruneClosedWorkers();
+      if(pending.size||cancellations.length)throw new TypeError('Cannot change document URL with pending requests or cancellations');
+      documentBase=String(value);documentScope=String(scope);workersEnabled=enableWorkers===true;
+      const u=new URL(documentBase);
+      Object.assign(location,{href:documentBase,origin:u.origin,protocol:u.protocol,host:u.host,hostname:u.hostname,pathname:u.pathname,search:u.search,hash:u.hash});
+      return true;
+    }},
+    __stasisNetworkDrain:{value:()=>{
+      pruneClosedWorkers();
+      const requests=[];
+      for(const entry of pending.values())if(entry.state==='queued'){entry.state='leased';requests.push(entry.request);}
+      return {requests,cancellations:cancellations.splice(0)};
+    }},
+    __stasisNetworkPending:{value:()=>{
+      pruneClosedWorkers();
+      return Array.from(pending.values(),e=>({sequence:e.request.sequence,state:e.state}));
+    }},
+    __stasisNetworkLeased:{value:sequence=>{
+      pruneClosedWorkers();
+      const entry=pending.get(sequence);return entry&&entry.state==='leased'?entry.request:null;
+    }},
+    __stasisNetworkComplete:{value:complete}
+  });
+}
+__stasisInstallNetworkRealm();

@@ -71,13 +71,13 @@ Hacker News Search and React docs may exceed shell/layout time budgets;
 Vue docs' iframe-based REPL still needs nested browsing contexts and actual
 editor interaction tests. A fresh Svelte playground loaded 31 resources
 with the dynamic stylesheet scheduler, then hit the real missing Worker API.
-Dedicated worker execution is now available; editor state resumption remains open. See [worker and canvas readiness](worker-canvas-readiness.md). Real
+Dedicated worker execution and real editor-model resumption are now available; caret geometry and compiled iframe preview remain open. See [worker and canvas readiness](worker-canvas-readiness.md). Real
 production application coverage must be widened beyond the passing task,
 tab and calculator flows before declaring full browser reliability.
 
 The execution poll budget is cooperative, not a hard wall-clock SLA:
 parsing, host callbacks, native layout, and some native operations need
-separate external limits. The next gate is successful real search and complex
+separate external limits. The next gate is successful real search and broader complex
 application resumption (including editor/canvas), bounded external resources
 and a conventional-browser comparison. Keep Hollow's existing fallback for
 unproven sites.
