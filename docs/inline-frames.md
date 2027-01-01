@@ -49,9 +49,13 @@ verifies a fresh reactive mount. This fixture is not the deployed playground's
 own WASM-dependent bundler. The deployed December 31 public playground
 successfully fetched its real version metadata and Svelte npm tarballs
 through the opt-in anonymous CORS broker, then requested its wasm-bindgen
-parser (`bindings_wasm_bg-*.wasm`). The QuickJS guest does not have nested
-WebAssembly execution; the deployed bundler therefore remains unverified.
-No precompiled fixture substitutes for that application's worker.
+parser (`bindings_wasm_bg-*.wasm`). [Nested WebAssembly](nested-webassembly.md)
+now executes that actual parser in the dedicated Worker realm. The live
+playground produced and mounted its original compiled preview, and the
+iframe's counter resumed in a distinct process. A real editor-triggered
+recompilation subsequently rendered Hello restored! and the new button
+worked. No precompiled fixture
+substitutes for that application's worker.
 
 The actual public playground's Result srcdoc startup and original parent
 message handshake separately pass after cold restore: the real injected
