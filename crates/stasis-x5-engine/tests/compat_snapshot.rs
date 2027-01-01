@@ -79,3 +79,64 @@ fn cached_base_multidelta_chain_uses_current_page_index() {
     let mut restored = restore_engine(&[&base,&one,&two],None,host(),system_clock()).unwrap();
     assert_eq!(restored.eval("[bytes[5000],bytes[195000]]").unwrap(),json!([17,93]));
 }
+
+#[test]
+fn malformed_snapshot_container_enforces_output_and_page_bounds() {
+    use stasis_x5_engine::format::{encode_snapshot, EncodeOptions, sha256_hex, MAX_CHAIN_ARTIFACTS};
+    let mut memory = vec![0u8; PAGE_SIZE*2];
+    let before=memory.clone();
+    let full = encode_snapshot(EncodeOptions {
+        kind:"full", memory:&memory, host_table_version:2, host_table_hash:sha256_hex(b"host"),
+        base_id:None,base_version:None,chain_depth:0,diff_image:None,page_size:None,
+        dirty_page_count:None,image_page_hash:None,rebased_from:None,
+    });
+    let altered=change_header(&full, |h| h["memorySize"]=json!(1));
+    assert_eq!(decode_snapshot(&altered).unwrap_err().code,"decompress-failed");
+    let altered=change_header(&full, |h| h["memorySize"]=json!(2147483649u64));
+    assert_eq!(decode_snapshot(&altered).unwrap_err().code,"snapshot-memory-limit");
+    let altered=change_header(&full, |h| h["memorySha256"]=Value::Null);
+    assert_eq!(decode_snapshot(&altered).unwrap_err().code,"checksum-mismatch");
+    let mut diff=vec![0u8;2*(4+PAGE_SIZE)];
+    diff[8..].fill(0xAA);
+    let snap=encode_snapshot(EncodeOptions {
+        kind:"pagediff",memory:&memory,host_table_version:2,host_table_hash:sha256_hex(b"host"),
+        base_id:None,base_version:None,chain_depth:0,diff_image:Some(diff),page_size:Some(PAGE_SIZE),
+        dirty_page_count:Some(2),image_page_hash:Some(sha256_hex(b"image")),rebased_from:None,
+    });
+    let altered=change_header(&snap, |h| h["pageSize"]=json!(0));
+    assert_eq!(decode_snapshot(&altered).unwrap_err().code,"bad-page");
+    let altered=change_header(&snap, |h| h["dirtyPageCount"]=json!(9007199254740991u64));
+    assert_eq!(decode_snapshot(&altered).unwrap_err().code,"bad-page");
+    let (header,image)=decode_snapshot(&snap).unwrap();
+    assert_eq!(apply_page_diff(&mut memory,&image,&header,None).unwrap_err().code,"bad-page");
+    assert_eq!(memory,before);
+    let chain=vec![full.as_slice();MAX_CHAIN_ARTIFACTS+1];
+    assert_eq!(materialize_snapshot(&chain).unwrap_err().code,"chain-too-deep");
+    let altered=change_header(&full, |h| h["padding"]=json!("x".repeat(65536)));
+    assert_eq!(decode_snapshot(&altered).unwrap_err().code,"bad-header");
+    let base=create_base_image(host(),system_clock()).unwrap();
+    let chain=vec![base.as_slice();MAX_CHAIN_ARTIFACTS+1];
+    assert_eq!(restore_engine(&chain,None,host(),system_clock()).err().unwrap().code,"chain-too-deep");
+}
+
+#[test]
+fn rust_pool_repeated_warmup_and_abandoned_leases_respect_capacity() {
+    let base=create_base_image(host(),system_clock()).unwrap();
+    let pool=Pool::new(1,host(),system_clock(),Some(base));
+    pool.warmup(1).unwrap();
+    pool.warmup(1).unwrap();
+    assert_eq!(pool.stats().retained,1);
+    assert_eq!(pool.stats().idle,1);
+    let lease=pool.fork().unwrap();
+    pool.warmup(1).unwrap();
+    assert_eq!(pool.stats().retained,1);
+    assert_eq!(pool.stats().idle,0);
+    drop(lease); // no explicit dispose
+    assert_eq!(pool.stats().retained,0);
+    pool.warmup(1).unwrap();
+    assert_eq!(pool.stats().idle,1);
+    let mut next=pool.fork().unwrap();
+    assert_eq!(next.eval("typeof marker").unwrap(),json!("undefined"));
+    next.dispose();
+    assert_eq!(pool.stats().idle,1);
+}

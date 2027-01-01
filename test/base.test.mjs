@@ -185,3 +185,38 @@ test('cross-process base+diff restore', async () => {
   assert.equal(out.identity, true);
   assert.equal(out.diffKind, 'pagediff');
 });
+
+test('snapshot container rejects oversized decoded payload, malformed page counts and overlong chains', async () => {
+  const { encodeSnapshot, applyPageDiff, materializeSnapshot, MAX_CHAIN_ARTIFACTS } = await import('../src/format.js');
+  const { createHash } = await import('node:crypto');
+  const hash = s => createHash('sha256').update(s).digest('hex');
+  function changeHeader(bytes, update) {
+    const n = bytes.readUInt32LE(8);
+    const old = JSON.parse(bytes.subarray(12, 12 + n));
+    update(old);
+    const header = Buffer.from(JSON.stringify(old));
+    const size = Buffer.alloc(4);
+    size.writeUInt32LE(header.length);
+    return Buffer.concat([bytes.subarray(0,8), size, header, bytes.subarray(12+n)]);
+  }
+  const baseImage = Buffer.alloc(2*PAGE_SIZE);
+  const full = encodeSnapshot({kind:'full',memory:baseImage,hostTableVersion:2,hostTableHash:hash('host')});
+  const shrunk = changeHeader(full,h=>h.memorySize=1);
+  assert.throws(()=>decodeSnapshot(shrunk), e=>e.code==='decompress-failed');
+  assert.throws(()=>decodeSnapshot(changeHeader(full,h=>h.memorySize=2**31+1)), e=>e.code==='snapshot-memory-limit');
+  assert.throws(()=>decodeSnapshot(changeHeader(full,h=>h.memorySha256=null)), e=>e.code==='checksum-mismatch');
+  const diffImage = Buffer.alloc(2*(4+PAGE_SIZE));
+  diffImage.fill(0xAA,8);
+  const diff = encodeSnapshot({kind:'pagediff',memory:baseImage,diffImage,hostTableVersion:2,hostTableHash:hash('host'),pageSize:PAGE_SIZE,dirtyPageCount:2,imagePageHash:hash('image')});
+  assert.throws(()=>decodeSnapshot(changeHeader(diff,h=>h.pageSize=0)), e=>e.code==='bad-page');
+  assert.throws(()=>decodeSnapshot(changeHeader(diff,h=>h.dirtyPageCount=Number.MAX_SAFE_INTEGER)), e=>e.code==='bad-page');
+  const {header,image}=decodeSnapshot(diff);
+  const before=Buffer.from(baseImage);
+  assert.throws(()=>applyPageDiff(baseImage,image,header),e=>e.code==='bad-page');
+  assert.deepEqual(baseImage,before,'malformed duplicate indices must be rejected before mutation');
+  assert.throws(()=>materializeSnapshot(Array(MAX_CHAIN_ARTIFACTS+1).fill(full)), e=>e.code==='chain-too-deep');
+  const bigHeader=changeHeader(full,h=>h.padding='x'.repeat(65536));
+  assert.throws(()=>decodeSnapshot(bigHeader),e=>e.code==='bad-header');
+  const realBase=await createBaseImage({host});
+  await assert.rejects(restoreEngine(Array(MAX_CHAIN_ARTIFACTS+1).fill(realBase),{host}),e=>e.code==='chain-too-deep');
+});
