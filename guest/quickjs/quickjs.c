@@ -22879,11 +22879,20 @@ typedef struct LineNumberSlot {
 } LineNumberSlot;
 
 typedef struct {
+    int line_num;
+    int col_num;
+} LineColCheckpoint;
+
+typedef struct {
     /* last source position */
     const uint8_t *ptr;
     int line_num;
     int col_num;
     const uint8_t *buf_start;
+    /* Optional compiler-only sparse source positions. Never part of
+       runtime bytecode; the exact original source remains authoritative. */
+    LineColCheckpoint *checkpoints;
+    uint32_t checkpoint_count;
 } GetLineColCache;
 
 typedef enum JSParseFunctionEnum {
@@ -23003,6 +23012,8 @@ typedef struct JSFunctionDef {
     int global_var_count;
     int global_var_size;
     JSGlobalVar *global_vars;
+    uint32_t *global_vars_htab; /* compiler-only indexes into global_vars[] */
+    uint32_t global_vars_htab_size;
 
     DynBuf byte_code;
     int last_opcode_pos; /* -1 if no last opcode */
@@ -23023,6 +23034,11 @@ typedef struct JSFunctionDef {
     int closure_var_count;
     int closure_var_size;
     JSClosureVar *closure_var;
+    /* Top-level module only. Direct eval and dynamic var/with scope
+       resolution retain the original ordered scans. */
+    uint32_t *module_closure_htab;
+    uint32_t module_closure_htab_size;
+    BOOL module_closure_dynamic;
 
     JumpSlot *jump_slots;
     int jump_size;
@@ -23238,9 +23254,73 @@ static int get_line_col(int *pcol_num, const uint8_t *buf, size_t len)
     return line_num;
 }
 
+/* Upstream Bellard QuickJS compute_pc2line_info() notes that
+   get_line_col_cached() is slow and suggests recording line/column every
+   N source bytes. Use that algorithm here, retaining exact upstream
+   UTF-8 counting and newline semantics. The optimization is optional:
+   a bounded table or allocation failure falls back to the original cache.
+   A raw 32 MiB module needs only ~512 KiB of temporary checkpoints. */
+#define LINE_COL_CHECKPOINT_INTERVAL 512u
+#define LINE_COL_CHECKPOINT_MIN_SOURCE (64u * 1024u)
+#define LINE_COL_CHECKPOINT_MAX_BYTES (1024u * 1024u)
+static void prepare_line_col_checkpoints(JSContext *ctx, GetLineColCache *s,
+                                         size_t input_len)
+{
+    size_t count = input_len / LINE_COL_CHECKPOINT_INTERVAL + 1;
+    LineColCheckpoint *table;
+    int line_num = 0, col_num = 0;
+
+    if (input_len < LINE_COL_CHECKPOINT_MIN_SOURCE ||
+        count > LINE_COL_CHECKPOINT_MAX_BYTES / sizeof(*table))
+        return;
+
+    /* js_malloc_rt does not install a pending JS exception on failure.
+       This is a best-effort optimization, not a new source admission gate. */
+    table = js_malloc_rt(ctx->rt, count * sizeof(*table));
+    if (!table)
+        return;
+    table[0].line_num = 0;
+    table[0].col_num = 0;
+    for (size_t i = 1; i < count; i++) {
+        int segment_col;
+        int segment_line = get_line_col(&segment_col,
+                      s->buf_start + (i - 1) * LINE_COL_CHECKPOINT_INTERVAL,
+                      LINE_COL_CHECKPOINT_INTERVAL);
+        if (segment_line == 0) {
+            col_num += segment_col;
+        } else {
+            line_num += segment_line;
+            col_num = segment_col;
+        }
+        table[i].line_num = line_num;
+        table[i].col_num = col_num;
+    }
+    s->checkpoints = table;
+    s->checkpoint_count = (uint32_t)count;
+}
+
 static int get_line_col_cached(GetLineColCache *s, int *pcol_num, const uint8_t *ptr)
 {
     int line_num, col_num;
+    if (s->checkpoints && ptr >= s->buf_start) {
+        size_t offset = ptr - s->buf_start;
+        size_t index = offset / LINE_COL_CHECKPOINT_INTERVAL;
+        size_t remain = offset % LINE_COL_CHECKPOINT_INTERVAL;
+        /* Nearby forward slots are already cheap with the original
+           cursor. Long moves (or backwards moves crossing giant lines)
+           start at a known absolute position, scanning ≤511 bytes. */
+        if (index < s->checkpoint_count &&
+            (ptr < s->ptr || (size_t)(ptr - s->ptr) > remain)) {
+            const LineColCheckpoint *checkpoint = &s->checkpoints[index];
+            line_num = get_line_col(&col_num,
+                s->buf_start + index * LINE_COL_CHECKPOINT_INTERVAL, remain);
+            s->line_num = checkpoint->line_num + line_num;
+            s->col_num = line_num ? col_num : checkpoint->col_num + col_num;
+            s->ptr = ptr;
+            *pcol_num = s->col_num;
+            return s->line_num;
+        }
+    }
     if (ptr >= s->ptr) {
         line_num = get_line_col(&col_num, s->ptr, ptr - s->ptr);
         if (line_num == 0) {
@@ -25015,16 +25095,87 @@ static int find_var_in_child_scope(JSContext *ctx, JSFunctionDef *fd,
 }
 
 
+/* Adapted from the maintained QuickJS-ng variable-name hash-table
+   technique (pinned 56499f410f593162fe2b64c782ca684fe0a3617d, MIT,
+   see QUICKJS_NG_NOTICE.md). Index global declarations rather than local
+   vars: module-wide lexical bindings otherwise repeatedly scan this list.
+   Use earliest insertion for duplicates to retain find_global_var's
+   original first-match semantics. This is compiler-only storage. */
+static void global_var_htab_insert(JSFunctionDef *fd, uint32_t index)
+{
+    uint32_t n = fd->global_vars_htab_size, i, j = 1;
+    JSAtom name = fd->global_vars[index].var_name;
+    uint32_t *table = fd->global_vars_htab;
+    if (!n)
+        return;
+    i = name * 0x61c88647u;
+    for (uint32_t probes = 0; probes < n; probes++) {
+        uint32_t *p = &table[i & (n - 1)];
+        if (*p == UINT32_MAX) {
+            *p = index;
+            return;
+        }
+        if (fd->global_vars[*p].var_name == name)
+            return; /* keep the first declaration */
+        i += j++;
+    }
+    /* Load factor is at most 1/2. No full table under normal operation;
+       retain correctness through the legacy scan if internal state fails. */
+    fd->global_vars_htab_size = 0;
+}
+
+static int prepare_global_var_htab(JSContext *ctx, JSFunctionDef *fd,
+                                   uint32_t count)
+{
+    uint32_t old_size = fd->global_vars_htab_size;
+    uint32_t size = old_size ? old_size : 64;
+    uint32_t *p;
+    if (count < 27 && !old_size)
+        return 0;
+    if (old_size && count <= old_size / 2)
+        return 0;
+    while (count > size / 2) {
+        if (size > UINT32_MAX / 2) {
+            JS_ThrowOutOfMemory(ctx);
+            return -1;
+        }
+        size *= 2;
+    }
+    if ((size_t)size > SIZE_MAX / sizeof(*p)) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    p = js_realloc(ctx, fd->global_vars_htab, (size_t)size * sizeof(*p));
+    if (!p)
+        return -1;
+    fd->global_vars_htab = p;
+    fd->global_vars_htab_size = size;
+    memset(p, 0xff, (size_t)size * sizeof(*p));
+    for (uint32_t i = 0; i < (uint32_t)fd->global_var_count; i++)
+        global_var_htab_insert(fd, i);
+    return 0;
+}
+
 static JSGlobalVar *find_global_var(JSFunctionDef *fd, JSAtom name)
 {
-    int i;
-    for(i = 0; i < fd->global_var_count; i++) {
+    uint32_t n = fd->global_vars_htab_size;
+    if (n) {
+        uint32_t i = name * 0x61c88647u, j = 1;
+        for (uint32_t probes = 0; probes < n; probes++) {
+            uint32_t index = fd->global_vars_htab[i & (n - 1)];
+            if (index == UINT32_MAX)
+                return NULL;
+            if (fd->global_vars[index].var_name == name)
+                return &fd->global_vars[index];
+            i += j++;
+        }
+    }
+    for (int i = 0; i < fd->global_var_count; i++) {
         JSGlobalVar *hf = &fd->global_vars[i];
         if (hf->var_name == name)
             return hf;
     }
     return NULL;
-
 }
 
 static JSGlobalVar *find_lexical_global_var(JSFunctionDef *fd, JSAtom name)
@@ -25215,6 +25366,12 @@ static JSGlobalVar *add_global_var(JSContext *ctx, JSFunctionDef *s,
 {
     JSGlobalVar *hf;
 
+    if (s->global_var_count == INT32_MAX) {
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+    }
+    if (prepare_global_var_htab(ctx, s, (uint32_t)s->global_var_count + 1))
+        return NULL;
     if (js_expand_array(ctx, &s->global_vars,
                         &s->global_var_size, s->global_var_count + 1))
         return NULL;
@@ -25225,6 +25382,7 @@ static JSGlobalVar *add_global_var(JSContext *ctx, JSFunctionDef *s,
     hf->is_const = FALSE;
     hf->scope_level = s->scope_level;
     hf->var_name = JS_DupAtom(ctx, name);
+    global_var_htab_insert(s, (uint32_t)s->global_var_count - 1);
     return hf;
 }
 
@@ -33648,12 +33806,14 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
         JS_FreeAtom(ctx, fd->global_vars[i].var_name);
     }
     js_free(ctx, fd->global_vars);
+    js_free(ctx, fd->global_vars_htab);
 
     for(i = 0; i < fd->closure_var_count; i++) {
         JSClosureVar *cv = &fd->closure_var[i];
         JS_FreeAtom(ctx, cv->var_name);
     }
     js_free(ctx, fd->closure_var);
+    js_free(ctx, fd->module_closure_htab);
 
     if (fd->scopes != fd->def_scope_array)
         js_free(ctx, fd->scopes);
@@ -34141,6 +34301,56 @@ static __maybe_unused void js_dump_function_bytecode(JSContext *ctx, JSFunctionB
 }
 #endif
 
+/* The same maintained QuickJS-ng-derived name index, specialized for
+   the top-level module closure array. Earliest insertion is important:
+   repeated declarations retain the legacy first-name lookup. No change to
+   arbitrary lexical scope traversal, dynamic eval, with, or child-local
+   closure identities. */
+static void module_closure_htab_insert(JSFunctionDef *fd,uint32_t index)
+{
+    uint32_t n = fd->module_closure_htab_size, i, j = 1;
+    JSAtom name = fd->closure_var[index].var_name;
+    if (name == JS_ATOM__var_ || name == JS_ATOM__arg_var_ || name == JS_ATOM__with_)
+        fd->module_closure_dynamic = TRUE;
+    if (!n)
+        return;
+    i = name * 0x61c88647u;
+    for (uint32_t probes = 0; probes < n; probes++) {
+        uint32_t *p = &fd->module_closure_htab[i & (n - 1)];
+        if (*p == UINT32_MAX) {
+            *p = index;
+            return;
+        }
+        if (fd->closure_var[*p].var_name == name)
+            return;
+        i += j++;
+    }
+    fd->module_closure_htab_size = 0;
+}
+
+static int prepare_module_closure_htab(JSContext *ctx,JSFunctionDef *fd,uint32_t count)
+{
+    uint32_t old_size = fd->module_closure_htab_size;
+    uint32_t size = old_size ? old_size : 64;
+    uint32_t *p;
+    /* add_closure_var bounds count to JS_MAX_LOCAL_VARS. */
+    if (!fd->module || (count < 27 && !old_size))
+        return 0;
+    if (old_size && count <= old_size / 2)
+        return 0;
+    while (count > size / 2)
+        size *= 2;
+    p = js_realloc(ctx, fd->module_closure_htab, (size_t)size * sizeof(*p));
+    if (!p)
+        return -1;
+    fd->module_closure_htab = p;
+    fd->module_closure_htab_size = size;
+    memset(p, 0xff, (size_t)size * sizeof(*p));
+    for (uint32_t i = 0; i < (uint32_t)fd->closure_var_count; i++)
+        module_closure_htab_insert(fd, i);
+    return 0;
+}
+
 static int add_closure_var(JSContext *ctx, JSFunctionDef *s,
                            JSClosureTypeEnum closure_type,
                            int var_idx, JSAtom var_name,
@@ -34155,6 +34365,8 @@ static int add_closure_var(JSContext *ctx, JSFunctionDef *s,
         return -1;
     }
 
+    if (prepare_module_closure_htab(ctx,s,(uint32_t)s->closure_var_count+1))
+        return -1;
     if (js_expand_array(ctx, &s->closure_var,
                         &s->closure_var_size, s->closure_var_count + 1))
         return -1;
@@ -34165,12 +34377,26 @@ static int add_closure_var(JSContext *ctx, JSFunctionDef *s,
     cv->var_kind = var_kind;
     cv->var_idx = var_idx;
     cv->var_name = JS_DupAtom(ctx, var_name);
+    if (s->module)
+        module_closure_htab_insert(s,(uint32_t)s->closure_var_count-1);
     return s->closure_var_count - 1;
 }
 
 static int find_closure_var(JSContext *ctx, JSFunctionDef *s,
                             JSAtom var_name)
 {
+    uint32_t n = s->module_closure_htab_size;
+    if (n) {
+        uint32_t i = var_name * 0x61c88647u, j = 1;
+        for (uint32_t probes = 0; probes < n; probes++) {
+            uint32_t index = s->module_closure_htab[i & (n - 1)];
+            if (index == UINT32_MAX)
+                return -1;
+            if (s->closure_var[index].var_name == var_name)
+                return (int)index;
+            i += j++;
+        }
+    }
     int i;
     for(i = 0; i < s->closure_var_count; i++) {
         JSClosureVar *cv = &s->closure_var[i];
@@ -34674,8 +34900,13 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
     if (!fd)
         fd = s;
     if (var_idx < 0 && fd->is_eval) {
-        int idx1;
-        for (idx1 = 0; idx1 < fd->closure_var_count; idx1++) {
+        int idx1 = 0;
+        if (fd->module && fd->module_closure_htab_size && !fd->module_closure_dynamic) {
+            idx1 = find_closure_var(ctx, fd, var_name);
+            if (idx1 < 0)
+                idx1 = fd->closure_var_count;
+        }
+        for (; idx1 < fd->closure_var_count; idx1++) {
             JSClosureVar *cv = &fd->closure_var[idx1];
             if (var_name == cv->var_name) {
                 if (fd != s) {
@@ -35602,7 +35833,13 @@ static void instantiate_hoisted_definitions(JSContext *ctx, JSFunctionDef *s, Dy
            enclosing variables */
         /* If the outer function has a variable environment,
            create a property for the variable there */
-        for(idx = 0; idx < s->closure_var_count; idx++) {
+        idx = 0;
+        if (s->module && s->module_closure_htab_size && !s->module_closure_dynamic) {
+            idx = find_closure_var(ctx,s,hf->var_name);
+            if (idx < 0)
+                idx = s->closure_var_count;
+        }
+        for (; idx < s->closure_var_count; idx++) {
             JSClosureVar *cv = &s->closure_var[idx];
             if (cv->var_name == hf->var_name) {
                 force_init = FALSE;
@@ -35652,7 +35889,10 @@ static void instantiate_hoisted_definitions(JSContext *ctx, JSFunctionDef *s, Dy
     }
 
     js_free(ctx, s->global_vars);
+    js_free(ctx, s->global_vars_htab);
     s->global_vars = NULL;
+    s->global_vars_htab = NULL;
+    s->global_vars_htab_size = 0;
     s->global_var_count = 0;
     s->global_var_size = 0;
 }
@@ -36113,11 +36353,9 @@ static void add_pc2line_info(JSFunctionDef *s, uint32_t pc, uint32_t source_pos)
 }
 
 /* XXX: could use a more compact storage */
-/* XXX: get_line_col_cached() is slow. For more predictable
-   performance, line/cols could be stored every N source
-   bytes. Alternatively, get_line_col_cached() could be issued in
-   emit_source_pos() so that the deltas are more likely to be
-   small. */
+/* The upstream sparse-source-position suggestion is implemented in
+   prepare_line_col_checkpoints(), with the original cursor retained for
+   small/nearby moves and allocation fallback. */
 static void compute_pc2line_info(JSFunctionDef *s)
 {
     if (!s->strip_debug) {
@@ -37834,7 +38072,10 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         memcpy(b->closure_var, fd->closure_var, b->closure_var_count * sizeof(*b->closure_var));
     }
     js_free(ctx, fd->closure_var);
+    js_free(ctx, fd->module_closure_htab);
     fd->closure_var = NULL;
+    fd->module_closure_htab = NULL;
+    fd->module_closure_htab_size = 0;
 
     b->has_prototype = fd->has_prototype;
     b->has_simple_parameter_list = fd->has_simple_parameter_list;
@@ -38882,7 +39123,11 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         m->has_tla = fd->has_await;
 
     /* create the function object and all the enclosed functions */
+    prepare_line_col_checkpoints(ctx, &s->get_line_col_cache, input_len);
     fun_obj = js_create_function(ctx, fd);
+    js_free_rt(ctx->rt, s->get_line_col_cache.checkpoints);
+    s->get_line_col_cache.checkpoints = NULL;
+    s->get_line_col_cache.checkpoint_count = 0;
     if (JS_IsException(fun_obj))
         goto fail1;
     /* Could add a flag to avoid resolution if necessary */

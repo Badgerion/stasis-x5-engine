@@ -5,6 +5,8 @@
 pub mod engine;
 pub mod network;
 pub use network::*;
+pub mod websocket;
+pub use websocket::*;
 #[cfg(feature = "host-parse")]
 pub mod native;
 #[cfg(feature = "host-parse")]

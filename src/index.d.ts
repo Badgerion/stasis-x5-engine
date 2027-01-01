@@ -14,6 +14,12 @@ export interface StasisEngine {
   drainNetwork(policy: NetworkPolicy): { requests: NetworkRequest[]; cancellations: {sequence:number;operationId:string}[] };
   pendingNetwork(): {sequence:number;state:'queued'|'leased'}[];
   completeNetwork(policy: NetworkPolicy, sequence: number, response: NetworkResponse | NetworkFailure): boolean;
+  configureWebSocket(policy: WebSocketPolicy): void;
+  drainWebSocket(policy: WebSocketPolicy): WebSocketOperation[];
+  pendingWebSocket(policy: WebSocketPolicy): WebSocketPending;
+  acknowledgeWebSocket(policy: WebSocketPolicy, operationId:number): boolean;
+  deliverWebSocket(policy: WebSocketPolicy, socketId:number,event:WebSocketTransportEvent):boolean;
+  interruptWebSocket(policy:WebSocketPolicy,socketId:number):boolean;
   snapshot(options?: { full?: boolean; rebase?: boolean }): Buffer;
   snapshotFull(options?: { kind?: string; rebasedFrom?: string }): Buffer;
   snapshotIncremental(base: Buffer | Buffer[]): Buffer;
@@ -220,3 +226,23 @@ export declare function verifyNormalizedFontCapture(capture:NormalizedFontCaptur
 export declare function installNormalizedFontCapture(engine:StasisEngine,capture:NormalizedFontCapture,options:{family:string;handle?:string}):{url:string;weight:number;sourceSha256:string;normalizedSha256:string;handle:string};
 
 export declare function enableExperimentalSoftwareWebGL2(engine: StasisEngine): void;
+
+/** Trusted, opt-in WebSocket capability. No automatic socket transport. */
+export declare class WebSocketPolicy {
+  constructor(documentUrl:string,durableTabScope:string);
+  readonly documentUrl:string;
+  readonly scope:string;
+  readonly origin:string;
+  readonly fingerprint:string;
+  allowURL(url:string):this;
+  operationId(id:number):string;
+  connectionId(id:number):string;
+}
+export type WebSocketOperation = {
+  id:number; socketId:number; operationId:string; connectionId:string; url:string; origin:string;
+} & ({kind:'open';protocols:string[]} | {kind:'send';encoding:'text'|'base64';payload:string;bytes:number} | {kind:'close';code:number|null;reason:string});
+export type WebSocketTransportEvent = {sequence:number} & ({type:'open';protocol:string;extensions:string} | {type:'message';encoding:'text'|'base64';payload:string} | {type:'close';code:number;reason:string;wasClean:boolean} | {type:'failure'});
+export type WebSocketPending = {
+  sockets:({socketId:number;connectionId:string;authorized:false}|{socketId:number;connectionId:string;authorized:true;url:string;origin:string;protocols:string[];readyState:0|1|2;lastEvent:number;opened:boolean})[];
+  operations:{id:number;socketId:number;operationId:string;kind:'open'|'send'|'close';state:'queued'|'leased';ready:boolean}[];
+};

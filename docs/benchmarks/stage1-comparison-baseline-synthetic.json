@@ -1,0 +1,48 @@
+{
+  "node": "v24.24.0",
+  "arch": "x64",
+  "platform": "linux",
+  "note": "million-tab figures are projections from measured per-tab diff bytes, shared base stored once, not a million-tab run",
+  "sharedBase": {
+    "bytes": 1743230,
+    "kiB": 1702.4,
+    "createMs": 6533.2
+  },
+  "results": [
+    {
+      "label": "small tab forked from shared base",
+      "forkMs": 189.2,
+      "dirtyPages": 161,
+      "totalPages": 4096,
+      "tabDiffBytes": 15911,
+      "tabDiffKiB": 15.5,
+      "freezeMs": 77.7,
+      "scanMs": null,
+      "fullSnapshotKiB": 1701.6,
+      "fullFreezeMs": 697.4,
+      "restoreBasePlusDiffMs": 123.8,
+      "projectionMillionTabsGiB": 14.8,
+      "check": "dom-ok"
+    },
+    {
+      "label": "5 MiB page-like guest state tab",
+      "forkMs": 203.3,
+      "dirtyPages": 2715,
+      "totalPages": 4096,
+      "tabDiffBytes": 3921903,
+      "tabDiffKiB": 3830,
+      "freezeMs": 868.9,
+      "scanMs": null,
+      "fullSnapshotKiB": 3111.6,
+      "fullFreezeMs": 1416.3,
+      "restoreBasePlusDiffMs": 261.5,
+      "projectionMillionTabsGiB": 3652.6,
+      "check": "dom-ok"
+    }
+  ],
+  "rebase": {
+    "kind": "full",
+    "bytes": 5113318,
+    "note": "default snapshot() past the rebase threshold stores a fresh full image"
+  }
+}

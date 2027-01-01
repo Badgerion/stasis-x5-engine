@@ -53,9 +53,10 @@ async function execute(root,index,variant,engineRoot){
   if(u.origin!=='https://test262.invalid'||u.hash||u.search){refusedFixtures.push(url);return null}
   let relative=u.pathname.slice(1);
   if(relative===t.path)return source;
-  if(!relative.startsWith('test/language/module-code/')||!/_FIXTURE\.(?:js|json)$/.test(relative)||++fixtureCount>128){refusedFixtures.push(url);return null}
+  const declaredFixture=t.fixtures?.[relative];
+  if(!relative.startsWith('test/language/module-code/')||(!/_FIXTURE\.(?:js|json)$/.test(relative)&&!declaredFixture)||++fixtureCount>128){refusedFixtures.push(url);return null}
   try{
-   const body=readBounded(root,relative);
+   const body=readBounded(root,relative,declaredFixture);
    fixtureBytes+=Buffer.byteLength(body);
    if(fixtureBytes<=4*1024*1024)return body;
    refusedFixtures.push(url);return null;

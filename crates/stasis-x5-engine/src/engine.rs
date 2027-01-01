@@ -455,6 +455,7 @@ fn bootstrap_code() -> String {
         .chain(include_str!("../../../assets/timing.js").lines())
         .chain(include_str!("../../../assets/image.js").lines())
         .chain(include_str!("../../../assets/blob.js").lines())
+        .chain(include_str!("../../../assets/websocket.js").lines())
         .chain(include_str!("../../../assets/regexp-legacy.js").lines())
         .chain(include_str!("../../../assets/canvas.js").lines())
         .chain(include_str!("../../../assets/svg-raster.js").lines())

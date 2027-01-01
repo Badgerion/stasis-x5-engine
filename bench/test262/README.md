@@ -156,3 +156,11 @@ real global declaration instantiation and guest errors; it is not a
 local direct-eval substitute. Other unsupported host APIs remain skipped
 before execution. The original 408-case and class-field selections
 are unchanged.
+
+The lexical addendum's exact circular re-export graph includes one
+upstream named sibling test (not a `_FIXTURE` file), imported by its actual
+upstream fixture. Only that dependency is separately authorized by path
+and SHA256 in the manifest. General named-test resolution remains denied.
+An initial pre-optimizer diagnostic correctly exposed the missing
+harness authority as a harness error, not a JS engine failure; the
+explicit fixture correction does not alter any official test body.

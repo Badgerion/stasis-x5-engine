@@ -33,6 +33,12 @@ for group,(folder,names) in selections.items():
   data=yaml.safe_load(re.search(r'/\*---(.*?)---\*/',src,flags=re.S)[1])
   r={'path':p.relative_to(root).as_posix(),'group':group,'sha256':hashlib.sha256(raw).hexdigest(),'flags':data.get('flags',[]),'features':data.get('features',[]),'includes':data.get('includes',[])}
   if 'negative' in data:r['negative']=data['negative']
+  # This exact upstream fixture re-exports a sibling named test rather
+  # than a _FIXTURE file. Pin only that actual dependency, not arbitrary
+  # named test files.
+  if name=='instn-iee-err-circular-as.js':
+   sibling=language/'module-code/instn-iee-err-circular.js'
+   r['fixtures']={sibling.relative_to(root).as_posix():hashlib.sha256(sibling.read_bytes()).hexdigest()}
   # evalScript is supported for this addendum by a native global script hook.
   if re.search(r'\$262\.(?:createRealm|agent|gc|IsHTMLDDA)',src):r['skip']='unsupported Test262 host API'
   rows.append(r)
