@@ -70,7 +70,7 @@ function guestWasmBytes(options = {}) {
   if (path) return readFileSync(path);
   return cachedWasm ||= readFileSync(join(here, '..', 'assets', 'guest.wasm'));
 }
-function bootstrapCode(options={}) {
+function bootstrapPhases(options={}) {
   if (options.experimentalSoftwareWebGL2!==undefined && typeof options.experimentalSoftwareWebGL2!=='boolean')throw new TypeError('experimentalSoftwareWebGL2 must be boolean');
   if (options.experimentalSoftwareWebGL2Trace!==undefined && typeof options.experimentalSoftwareWebGL2Trace!=='boolean')throw new TypeError('experimentalSoftwareWebGL2Trace must be boolean');
   if(options.experimentalSoftwareWebGL2Trace&&!options.experimentalSoftwareWebGL2)throw new TypeError('graphics trace requires explicit graphics opt-in');
@@ -82,18 +82,21 @@ function bootstrapCode(options={}) {
     const after=joined(['workers.js','indexeddb.js','intl-data.js','intl.js']);
     const trace=options.experimentalSoftwareWebGL2Trace===true;
     const graphics=options.experimentalSoftwareWebGL2?(trace?'globalThis.__stasisGraphicsTraceEnabled=true;\n':'')+joined(['software-shader-stage.js','software-webgl2.js'])+'\n;__stasisInstallSoftwareWebGL2();':null;
-    let bootstrap=before+'\n'+(graphics?'globalThis.__stasisDedicatedGraphicsBootstrap='+JSON.stringify('\n;'+graphics+'\n')+';\n':'')+(trace?'globalThis.__stasisGraphicsTraceEnabled=true;\n':'')+after;
+    const main=before+'\n'+(graphics?'globalThis.__stasisDedicatedGraphicsBootstrap='+JSON.stringify('\n;'+graphics+'\n')+';\n':'')+(trace?'globalThis.__stasisGraphicsTraceEnabled=true;\n':'')+after;
     const intl=joined(['intl-data.js','intl.js']);
-    bootstrap+='\n;globalThis.__stasisNativeInstallIntlSource('+JSON.stringify(intl)+');delete globalThis.__stasisNativeInstallIntlSource;';
+    const intlInstall=';globalThis.__stasisNativeInstallIntlSource('+JSON.stringify(intl)+');delete globalThis.__stasisNativeInstallIntlSource;';
     const frame=joined(['guest.js','fonts.js','crypto.js','timing.js','image.js','regexp-legacy.js','canvas.js','svg-raster.js','input.js']);
-    bootstrap+='\n;globalThis.__stasisInstallFrames('+JSON.stringify(frame)+');';
-    if(trace)cachedGraphicsTraceBootstrap=bootstrap+'\n;'+graphics;else if(graphics)cachedGraphicsBootstrap=bootstrap+'\n;'+graphics;else cachedBootstrap=bootstrap+'\n;delete globalThis.__stasisNativeWebGLSampleColor;';
+    const frameInstall=';globalThis.__stasisInstallFrames('+JSON.stringify(frame)+');';
+    // Separate source-heavy trusted installation steps release compiler
+    // and input buffers before parsing the next source, preserving globals.
+    const phases=Object.freeze([main,intlInstall,frameInstall+(graphics?'\n;'+graphics:'\n;delete globalThis.__stasisNativeWebGLSampleColor;')]);
+    if(trace)cachedGraphicsTraceBootstrap=phases;else if(graphics)cachedGraphicsBootstrap=phases;else cachedBootstrap=phases;
   }
   return options.experimentalSoftwareWebGL2Trace?cachedGraphicsTraceBootstrap:options.experimentalSoftwareWebGL2?cachedGraphicsBootstrap:cachedBootstrap;
 }
 function guestFingerprint(options = {}) {
-  return sha256Hex(Buffer.from('stasis:guest-image:v2\n' +
-    sha256Hex(guestWasmBytes(options)) + '\n' + sha256Hex(Buffer.from(bootstrapCode(options)))));
+  return sha256Hex(Buffer.from('stasis:guest-image:v3\n' +
+    sha256Hex(guestWasmBytes(options)) + '\n' + sha256Hex(Buffer.from(JSON.stringify(bootstrapPhases(options))))));
 }
 
 // A registered integer host ID must remain bound to the same name and
@@ -560,7 +563,7 @@ export async function createEngine({ host = {}, clock = () => Date.now(), base =
   const slot = { host, clock, layoutProvider: options.layoutProvider || null };
   const inst = await makeInstance(slot, options);
   const engine = new Engine({ inst, slot });
-  engine.eval(bootstrapCode(options));
+  for(const code of bootstrapPhases(options)) engine.eval(code);
   return engine;
 }
 export async function createBaseImage({ host = {}, clock = () => Date.now(), ...options } = {}) {
@@ -787,7 +790,7 @@ export class StasisPool {
     if (record.ephemeral) this._stats.fallbacks++;
     this._checkedOut.add(record);
     const engine = new Engine({ inst, slot, poolRecord: { pool: this, record } });
-    try { engine.eval(bootstrapCode(options)); }
+    try { for(const code of bootstrapPhases(options)) engine.eval(code); }
     catch (error) { engine.dispose(); throw error; }
     return engine;
   }

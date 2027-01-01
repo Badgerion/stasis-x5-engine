@@ -455,7 +455,7 @@ fn register_host(inst: &mut Instance) -> Result<()> {
     Ok(())
 }
 
-fn bootstrap_code() -> String {
+fn bootstrap_phases() -> [String;3] {
     let main=GUEST_BOOTSTRAP
         .lines()
         .chain(include_str!("../../../assets/network.js").lines())
@@ -493,8 +493,11 @@ fn bootstrap_code() -> String {
         .chain(include_str!("../../../assets/intl.js").lines())
         .filter(|line| !line.trim_start().starts_with("//"))
         .map(|line| line.trim_start()).collect::<Vec<_>>().join("\n");
-    format!("{main}\n;globalThis.__stasisNativeInstallIntlSource({});delete globalThis.__stasisNativeInstallIntlSource;\n;globalThis.__stasisInstallFrames({});\n;delete globalThis.__stasisNativeWebGLSampleColor;",
-        serde_json::to_string(&intl).expect("worker Intl bootstrap JSON"), serde_json::to_string(&frame).expect("frame bootstrap JSON"))
+    // Source-heavy native Intl/frame enrollment is evaluated separately from
+    // the main bootstrap, releasing transient parser and input allocations.
+    [main,
+     format!(";globalThis.__stasisNativeInstallIntlSource({});delete globalThis.__stasisNativeInstallIntlSource;", serde_json::to_string(&intl).expect("worker Intl bootstrap JSON")),
+     format!(";globalThis.__stasisInstallFrames({});\n;delete globalThis.__stasisNativeWebGLSampleColor;",serde_json::to_string(&frame).expect("frame bootstrap JSON"))]
 }
 
 /// Raw guest memory contains compiled function and native table references.
@@ -502,8 +505,8 @@ fn bootstrap_code() -> String {
 pub(crate) fn guest_image_fingerprint() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| {
-        let bootstrap = bootstrap_code();
-        sha256_hex(format!("stasis:guest-image:v2\n{}\n{}", sha256_hex(GUEST_WASM), sha256_hex(bootstrap.as_bytes())).as_bytes())
+        let bootstrap = serde_json::to_string(&bootstrap_phases()).expect("bootstrap phase fingerprint");
+        sha256_hex(format!("stasis:guest-image:v3\n{}\n{}", sha256_hex(GUEST_WASM), sha256_hex(bootstrap.as_bytes())).as_bytes())
     })
 }
 
@@ -884,7 +887,7 @@ pub fn create_engine_with_execution_policy(host: HostTable, clock: Clock, limits
     let mut inst = make_instance(host.clone(), clock, limits.max_guest_memory_bytes, policy)?;
     configure_nested_wasm_memory(&mut inst, limits.nested_wasm_memory_bytes,limits.experimental_large_nested_wasm)?;
     let mut engine = Engine { inst: Some(inst), host, base: None, pool_record: None, execution_policy: policy, last_freeze_stats: None };
-    engine.eval(&bootstrap_code())?;
+    for phase in bootstrap_phases() { engine.eval(&phase)?; }
     Ok(engine)
 }
 
