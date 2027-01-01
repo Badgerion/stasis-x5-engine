@@ -71,7 +71,7 @@ Hacker News Search and React docs may exceed shell/layout time budgets;
 Vue docs' iframe-based REPL still needs nested browsing contexts and actual
 editor interaction tests. A fresh Svelte playground loaded 31 resources
 with the dynamic stylesheet scheduler, then hit the real missing Worker API.
-Worker execution and editor state resumption remain open. Real
+Dedicated worker execution is now available; editor state resumption remains open. See [worker and canvas readiness](worker-canvas-readiness.md). Real
 production application coverage must be widened beyond the passing task,
 tab and calculator flows before declaring full browser reliability.
 

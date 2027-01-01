@@ -20,11 +20,30 @@ static script/CSS extraction permits specific known asset CDNs only.
 No implicit redirects or cross-origin runtime transport. Third-party analytics
 are intentionally omitted. Use disposable machines for third-party scripts.
 Sites change over time; remove or move the local output directory for a fresh capture. This is a constrained smoke-test shell, not a complete
-browser, and cannot establish pixel parity. Tests for Excalidraw, Desmos,
-Svelte playground and stopwatch intentionally remain NOT_PROVEN until a real
-feature-level action and assertion are implemented.
+browser, and cannot establish pixel parity. Excalidraw checks its actual Rectangle tool, saved scene and pixel hash.
+Scene-only progress is PARTIAL_SCENE_PASS; full rendering errors remain
+failures. Desmos, Svelte playground and stopwatch are not counted as passes
+until a real feature-level action is verified.
 
 For repeatable, no-network application regression tests, run
 `node --test test/framework-resume.test.mjs`. These use pinned actual production
 React, Vue and Svelte distributions with local fixture UI/response data rather
 than changing public website resources.
+
+## Worker and canvas public workloads
+
+Run the two phases as distinct OS processes:
+
+```sh
+node bench/realworld/mdn-worker.mjs freeze
+node bench/realworld/mdn-worker.mjs restore
+node bench/realworld/canvas-breakout.mjs freeze
+node bench/realworld/canvas-breakout.mjs restore
+```
+
+The MDN example must complete a queued real Worker message after restore,
+then handle another UI action without reloading its script. Breakout must
+restore exact bitmap and game state, animate, and respond to actual new keyboard
+input. Each downloads the original published app code locally; nothing from
+the third-party resources is distributed in the repo. Use
+`STASIS_REALWORLD_REUSE_CACHE=1` on the freeze step to reuse captured assets.
