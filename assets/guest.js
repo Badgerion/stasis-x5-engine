@@ -301,7 +301,7 @@ function dispatchEventImpl(targetNode, event) {
     path.push(node);
     if (node.parentNode) node = node.parentNode;
     else if (node.nodeType === 11 && node.host && event.composed) node = node.host;
-    else if (node.nodeType === 9) node = globalThis;
+    else if (node.nodeType === 9 && node === globalThis.document) node = globalThis;
     else node = null;
   }
   event._path = path;
@@ -488,6 +488,7 @@ function isConnectedNode(node) {
   return false;
 }
 function fireConnected(node) {
+  if (node.ownerDocument !== globalThis.document) return;
   if (node.tagName==='SCRIPT') __stasisPrepareDynamicScript(node);
   if (node.tagName==='LINK') __stasisPrepareStylesheet(node);
   if (node.nodeType === 1 && node._isCustom && !node._connectedFired) {
@@ -506,7 +507,15 @@ function fireDisconnected(node) {
   if (node._shadowRoot) for (const child of node._shadowRoot.childNodes.slice()) fireDisconnected(child);
 }
 function setOwnerDocumentDeep(node, doc) {
-  if (node.nodeType !== 9) node.ownerDocument = doc;
+  if (node.nodeType !== 9 && node.ownerDocument!==doc) {
+    node.ownerDocument = doc;
+    // Native geometry and style belong to the former layout tree, not
+    // to a reused node under a different (possibly inert) document.
+    if ('_geometry' in node) node._geometry=null;
+    if ('_computedStyle' in node) node._computedStyle=null;
+    if ('_columnRules' in node) node._columnRules=null;
+    if ('_textFragments' in node) node._textFragments=null;
+  }
   for (const child of node.childNodes) setOwnerDocumentDeep(child, doc);
   if (node.content) setOwnerDocumentDeep(node.content, doc);
   if (node._shadowRoot) setOwnerDocumentDeep(node._shadowRoot, doc);
@@ -572,6 +581,8 @@ class StasisNode extends StasisEventTarget {
   }
   appendChild(child) { return this.insertBefore(child, null); }
   insertBefore(child, ref) {
+    if(!(child instanceof StasisNode))throw new TypeError('insertBefore requires a Node');
+    if(child.nodeType===9||child.nodeType===10&&this.nodeType!==9)throw new DOMException('Invalid hierarchy','HierarchyRequestError');
     if (child === this || child.contains(this)) throw new Error('HierarchyRequestError: cannot insert a node into itself or a descendant');
     if (child.nodeType === 11 && !child.host) {
       // DocumentFragment insertion moves its children.
@@ -579,7 +590,6 @@ class StasisNode extends StasisEventTarget {
       for (const c of moved) this.insertBefore(c, ref);
       return child;
     }
-    const wasConnected = isConnectedNode(child);
     if (child.parentNode) child.parentNode.removeChild(child);
     child.parentNode = this;
     const i = ref ? this.childNodes.indexOf(ref) : -1;
@@ -587,7 +597,7 @@ class StasisNode extends StasisEventTarget {
     if (this.ownerDocument) setOwnerDocumentDeep(child, this.ownerDocument);
     else if (this.nodeType === 9) setOwnerDocumentDeep(child, this);
     queueMutation({ type: 'childList', target: this, addedNodes: [child], removedNodes: [], previousSibling: child.previousSibling, nextSibling: child.nextSibling, attributeName: null, oldValue: null });
-    if (!wasConnected && isConnectedNode(child)) fireConnected(child);
+    if (isConnectedNode(child)) fireConnected(child);
     if (this.tagName==='SCRIPT' && this.isConnected) __stasisPrepareDynamicScript(this);
     return child;
   }
@@ -700,7 +710,12 @@ class StasisNode extends StasisEventTarget {
   }
 }
 StasisNode.ELEMENT_NODE = 1; StasisNode.TEXT_NODE = 3; StasisNode.COMMENT_NODE = 8;
-StasisNode.DOCUMENT_NODE = 9; StasisNode.DOCUMENT_FRAGMENT_NODE = 11;
+StasisNode.DOCUMENT_NODE = 9; StasisNode.DOCUMENT_TYPE_NODE = 10; StasisNode.DOCUMENT_FRAGMENT_NODE = 11;
+class StasisDocumentType extends StasisNode {
+  constructor(name='html',publicId='',systemId='') { super(10);this.name=this.nodeName=String(name);this.publicId=String(publicId);this.systemId=String(systemId); }
+  get textContent() { return null; }
+  set textContent(value) {}
+}
 class StasisText extends StasisNode {
   constructor(data) { super(3); this.data = String(data); this.nodeName = '#text'; }
   get data() { return this._data; }
@@ -712,6 +727,7 @@ class StasisText extends StasisNode {
   set nodeValue(v) { this.data = v == null ? '' : String(v); }
   splitText(offset) {
     const rest = new StasisText(this.data.slice(offset));
+    rest.ownerDocument=this.ownerDocument;
     this.data = this.data.slice(0, offset);
     if (this.parentNode) this.parentNode.insertBefore(rest, this.nextSibling);
     return rest;
@@ -749,15 +765,27 @@ function processDeclarativeShadow(root) {
     el.parentNode = null;
   }
 }
-function cloneNodeImpl(node, deep) {
+function cloneNodeImpl(node, deep, targetDoc=node.ownerDocument) {
+  if (node.nodeType===9) {
+    const copy=new StasisDocument(true,false);
+    copy.compatMode=node.compatMode;
+    if(deep) {
+      __stasisSuppressMutations++;
+      try { for(const child of node.childNodes) copy.appendChild(cloneNodeImpl(child,true,copy)); }
+      finally { __stasisSuppressMutations--; }
+    }
+    copy.activeElement=copy.body;
+    return copy;
+  }
   let copy;
   if (node.nodeType === 3) copy = new StasisText(node.data);
   else if (node.nodeType === 8) copy = new StasisComment(node.data);
+  else if (node.nodeType === 10) copy = new StasisDocumentType(node.name,node.publicId,node.systemId);
   else if (node.nodeType === 11 && !node.host) copy = new StasisDocumentFragment();
   else if (node.nodeType === 1) {
-    copy = node.ownerDocument && node.namespaceURI!=='http://www.w3.org/1999/xhtml'
-      ? node.ownerDocument.createElementNS(node.namespaceURI, node.localName)
-      : createElementInternal(node.tagName.toLowerCase(), node.ownerDocument);
+    copy = targetDoc && node.namespaceURI!=='http://www.w3.org/1999/xhtml'
+      ? targetDoc.createElementNS(node.namespaceURI, node.localName)
+      : createElementInternal(node.tagName.toLowerCase(), targetDoc);
     __stasisSuppressMutations++;
     try {
       for (const name of Object.keys(node._attrs)) copy.setAttribute(name, node._attrs[name]);
@@ -775,13 +803,13 @@ function cloneNodeImpl(node, deep) {
     copy = new StasisNode(node.nodeType);
     copy.nodeName = node.nodeName;
   }
-  copy.ownerDocument = node.ownerDocument;
+  copy.ownerDocument = targetDoc;
   if (deep) {
     __stasisSuppressMutations++;
     try {
-      for (const child of node.childNodes) copy.appendChild(cloneNodeImpl(child, true));
+      for (const child of node.childNodes) copy.appendChild(cloneNodeImpl(child, true,targetDoc));
       if (node.tagName === 'TEMPLATE' && node.content && copy.content) {
-        for (const child of node.content.childNodes) copy.content.appendChild(cloneNodeImpl(child, true));
+        for (const child of node.content.childNodes) copy.content.appendChild(cloneNodeImpl(child, true,targetDoc));
       }
     } finally { __stasisSuppressMutations--; }
   }
@@ -1488,6 +1516,17 @@ class StasisHTMLScriptElement extends StasisHTMLElement {
   get defer() { return this.hasAttribute('defer'); } set defer(v) { this.toggleAttribute('defer',!!v); }
   get noModule() { return this.hasAttribute('nomodule'); } set noModule(v) { this.toggleAttribute('nomodule',!!v); }
 }
+class StasisHTMLBaseElement extends StasisHTMLElement {
+  get href() {
+    const raw=this.getAttribute('href');
+    const fallback=this.ownerDocument?.URL||'about:blank';
+    if(raw===null)return fallback;
+    try { return new URL(raw,fallback).href; } catch (_) { return raw; }
+  }
+  set href(v) { this.setAttribute('href',v); }
+  get target() { return this._attrs.target||''; }
+  set target(v) { this.setAttribute('target',v); }
+}
 class StasisHTMLLinkElement extends StasisHTMLElement {
   get href() { return __stasisReflectURL(this,'href'); } set href(v) { this.setAttribute('href',v); }
   get rel() { return this._attrs.rel||''; } set rel(v) { this.setAttribute('rel',v); }
@@ -1840,6 +1879,7 @@ const __stasisElementClasses = {
   IFRAME: StasisHTMLIFrameElement,
   SCRIPT: StasisHTMLScriptElement,
   LINK: StasisHTMLLinkElement,
+  BASE: StasisHTMLBaseElement,
   IMG: StasisHTMLImageElement,
   SLOT: StasisHTMLSlotElement,
 };
@@ -1847,7 +1887,7 @@ function createElementInternal(tag, doc) {
   const lower = String(tag).toLowerCase();
   const upper = lower.toUpperCase();
   let el;
-  const ctor = __stasisCustomElements[lower];
+  const ctor = doc && doc._detached ? null : __stasisCustomElements[lower];
   if (ctor) {
     el = Reflect.construct(ctor, []);
     if (!el._attrs) { el._attrs = {}; }
@@ -2038,6 +2078,7 @@ function serializeNode(node, serializableShadowRoots) {
     return escapeText(node.data);
   }
   if (node.nodeType === 8) return '<!--' + node.data + '-->';
+  if (node.nodeType === 10) return '<!DOCTYPE ' + node.name + '>';
   if (node.nodeType === 11 || node.nodeType === 9) {
     return node.childNodes.map(n => serializeNode(n, serializableShadowRoots)).join('');
   }
@@ -2362,8 +2403,8 @@ function __stasisRangeOffset(node,offset) {
 // the range covers whole child nodes of one parent or a slice of one text
 // node. Cross-parent partial extraction throws rather than approximating.
 class StasisRange {
-  constructor() {
-    this.startContainer = globalThis.document || null; this.startOffset = 0;
+  constructor(doc=globalThis.document) {
+    this.startContainer = doc || null; this.startOffset = 0;
     this.endContainer = this.startContainer; this.endOffset = 0;
   }
   setStart(node, offset) {
@@ -2420,7 +2461,8 @@ class StasisRange {
     throw new Error('NotSupportedError: range contents across parents are a documented Stasis subset gap');
   }
   cloneContents() {
-    const frag = new StasisDocumentFragment();
+    const doc=this.startContainer?.nodeType===9?this.startContainer:this.startContainer?.ownerDocument;
+    const frag = doc ? doc.createDocumentFragment():new StasisDocumentFragment();
     if (this.startContainer === this.endContainer && this.startContainer.nodeType === 3) {
       frag.appendChild(new StasisText(this.toString()));
       return frag;
@@ -2429,7 +2471,8 @@ class StasisRange {
     return frag;
   }
   extractContents() {
-    const frag = new StasisDocumentFragment();
+    const doc=this.startContainer?.nodeType===9?this.startContainer:this.startContainer?.ownerDocument;
+    const frag = doc ? doc.createDocumentFragment():new StasisDocumentFragment();
     if (this.startContainer === this.endContainer && this.startContainer.nodeType === 3) {
       const text = this.toString();
       this.startContainer.data = this.startContainer.data.slice(0, this.startOffset) + this.startContainer.data.slice(this.endOffset);
@@ -2538,30 +2581,61 @@ function makeStorageProxy(storage) {
 
 // ---- Document ----
 function __stasisDocumentBase(doc) {
+  const fallback=doc.URL;
   const base=doc.querySelector('base[href]');
-  if(base) try { return new URL(base.getAttribute('href'),location.href).href; } catch (_) {}
-  return location.href;
+  if(base) try { return new URL(base.getAttribute('href'),fallback).href; } catch (_) {}
+  return fallback;
+}
+class StasisDOMImplementation {
+  createHTMLDocument(title) {
+    const doc=new StasisDocument(true);
+    if(title!==undefined) doc.title=String(title);
+    return doc;
+  }
 }
 class StasisDocument extends StasisNode {
-  constructor() {
+  constructor(detached=false,initialize=true) {
     super(9);
+    this._detached=!!detached;
+    this._implementation=new StasisDOMImplementation();
     this.nodeName = '#document';
     this.readyState = 'complete';
     this._cookieJar = {};
     this._selection = new StasisSelection();
-    this.documentElement = createElementInternal('html', this);
-    this.head = createElementInternal('head', this);
-    this.body = createElementInternal('body', this);
-    __stasisSuppressMutations++;
-    try {
-      this.appendChild(this.documentElement);
-      this.documentElement.appendChild(this.head);
-      this.documentElement.appendChild(this.body);
-    } finally { __stasisSuppressMutations--; }
+    if(initialize) {
+      const html=createElementInternal('html',this);
+      const head=createElementInternal('head',this);
+      const body=createElementInternal('body',this);
+      __stasisSuppressMutations++;
+      try {
+        if(this._detached)this.appendChild(new StasisDocumentType());
+        this.appendChild(html);
+        html.appendChild(head);
+        html.appendChild(body);
+      } finally { __stasisSuppressMutations--; }
+    }
     this.activeElement = this.body;
-    this._hasFocus = true; // Active virtual browsing surface.
-    this._visibilityState = 'visible';
+    this._hasFocus = !this._detached; // Active virtual browsing surface.
+    this._visibilityState = this._detached ? 'hidden' : 'visible';
+    this.compatMode='CSS1Compat';
   }
+  get documentElement() { return this.firstElementChild; }
+  get head() { return this.documentElement?.children.find(el=>el.tagName==='HEAD')||null; }
+  get body() { return this.documentElement?.children.find(el=>el.tagName==='BODY'||el.tagName==='FRAMESET')||null; }
+  set body(value) {
+    if (!(value instanceof StasisElement)||!['BODY','FRAMESET'].includes(value.tagName)||value.namespaceURI!=='http://www.w3.org/1999/xhtml'||!this.documentElement)
+      throw new DOMException('Expected a body or frameset in an HTML document','HierarchyRequestError');
+    const old=this.body;
+    if(old===value)return;
+    if(old)this.documentElement.replaceChild(value,old);else this.documentElement.appendChild(value);
+    if(this.activeElement===old)this.activeElement=value;
+  }
+  get implementation() { return this._implementation; }
+  get doctype() { return this.childNodes.find(n=>n.nodeType===10)||null; }
+  get contentType() { return 'text/html'; }
+  get characterSet() { return 'UTF-8'; }
+  get charset() { return this.characterSet; }
+  get inputEncoding() { return this.characterSet; }
   hasFocus() { return this===globalThis.document && this._hasFocus; }
   get visibilityState() { return this._visibilityState; }
   get hidden() { return this._visibilityState==='hidden'; }
@@ -2591,7 +2665,7 @@ class StasisDocument extends StasisNode {
   importNode(node, deep=false) {
     if (!(node instanceof StasisNode)) throw new TypeError('importNode requires a Node');
     if (node.nodeType===9 || node.host) throw new DOMException('Cannot import document or shadow root','NotSupportedError');
-    const imported=node.cloneNode(!!deep); setOwnerDocumentDeep(imported,this); return imported;
+    return cloneNodeImpl(node,!!deep,this);
   }
   adoptNode(node) {
     if (!(node instanceof StasisNode)) throw new TypeError('adoptNode requires a Node');
@@ -2599,7 +2673,7 @@ class StasisDocument extends StasisNode {
     if (node.parentNode) node.parentNode.removeChild(node);
     setOwnerDocumentDeep(node,this); return node;
   }
-  createRange() { return new StasisRange(); }
+  createRange() { return new StasisRange(this); }
   createTreeWalker(root, whatToShow, filter) { return new StasisTreeWalker(root, whatToShow, filter); }
   createNodeIterator(root, whatToShow, filter) { return new StasisNodeIterator(root, whatToShow, filter); }
   createEvent(type='Event') {
@@ -2618,6 +2692,7 @@ class StasisDocument extends StasisNode {
     let t = descendants(this, []).find(el => el.tagName === 'TITLE');
     if (!t) {
       t = this.createElement('title');
+      if(!this.head)return;
       this.head.appendChild(t);
     }
     t.textContent = String(value);
@@ -2627,6 +2702,7 @@ class StasisDocument extends StasisNode {
   get links() { return descendants(this, []).filter(el => el.tagName === 'A' && el.hasAttribute('href')); }
   get scripts() { return descendants(this, []).filter(el => el.tagName === 'SCRIPT'); }
   get cookie() {
+    if(this!==globalThis.document)return '';
     const now = __stasisNow();
     const parts = [];
     for (const name of Object.keys(this._cookieJar)) {
@@ -2637,6 +2713,7 @@ class StasisDocument extends StasisNode {
     return parts.join('; ');
   }
   set cookie(value) {
+    if(this!==globalThis.document)return;
     const parts = String(value).split(';').map(s => s.trim());
     const first = parts.shift();
     const eq = first.indexOf('=');
@@ -2678,7 +2755,7 @@ class StasisDocument extends StasisNode {
     globalThis.setTimeout(function () {
       doc.readyState = 'complete';
       doc.dispatchEvent(new StasisEvent('readystatechange', { bubbles: false }));
-      globalThis.dispatchEvent(new StasisEvent('load', { bubbles: false }));
+      if(doc===globalThis.document)globalThis.dispatchEvent(new StasisEvent('load', { bubbles: false }));
       doc.dispatchEvent(new StasisEvent('load', { bubbles: false }));
     }, 0);
   }
@@ -2701,6 +2778,7 @@ globalThis.HTMLAnchorElement = StasisHTMLAnchorElement;
 globalThis.HTMLIFrameElement = StasisHTMLIFrameElement;
 globalThis.HTMLScriptElement=StasisHTMLScriptElement;
 globalThis.HTMLLinkElement=StasisHTMLLinkElement;
+globalThis.HTMLBaseElement=StasisHTMLBaseElement;
 globalThis.HTMLImageElement=StasisHTMLImageElement;
 globalThis.Image=function(width,height){const el=document.createElement('img');if(width!==undefined)el.width=width;if(height!==undefined)el.height=height;return el;};
 globalThis.Image.prototype=StasisHTMLImageElement.prototype;
@@ -2714,6 +2792,9 @@ globalThis.Comment = StasisComment;
 globalThis.DocumentFragment = StasisDocumentFragment;
 globalThis.ShadowRoot = StasisDocumentFragment;
 globalThis.Document = StasisDocument;
+globalThis.HTMLDocument = StasisDocument;
+globalThis.DocumentType = StasisDocumentType;
+globalThis.DOMImplementation = StasisDOMImplementation;
 globalThis.EventTarget = StasisEventTarget;
 globalThis.Event = StasisEvent;
 globalThis.UIEvent = StasisUIEvent;
@@ -2767,10 +2848,7 @@ globalThis.__stasisLoadTransfer = function (tree) {
     }
     if (node.kind === 'comment') return doc.createComment(node.text || '');
     if (node.kind === 'doctype') {
-      const dt = new StasisNode(10);
-      dt.nodeName = node.name || 'html';
-      dt.name = node.name || 'html';
-      return dt;
+      return new StasisDocumentType(node.name || 'html', node.publicId || '', node.systemId || '');
     }
     if (node.kind === 'fragment' || node.kind === 'document') {
       const frag = doc.createDocumentFragment();
@@ -2810,11 +2888,6 @@ globalThis.__stasisLoadTransfer = function (tree) {
   try {
     for (const child of tree.children || []) { doc.appendChild(build(child)); top++; }
   } finally { __stasisSuppressMutations--; }
-  doc.documentElement = doc.children.find(el => el.tagName === 'HTML') || doc.children[0] || null;
-  if (doc.documentElement) {
-    doc.head = doc.documentElement.children.find(el => el.tagName === 'HEAD') || null;
-    doc.body = doc.documentElement.children.find(el => el.tagName === 'BODY' || el.tagName === 'FRAMESET') || null;
-  }
   doc.activeElement = doc.body;
   doc._quirks = tree.quirks;
   doc._nativeLayoutInitialized = true;
@@ -2977,7 +3050,7 @@ function __stasisPrepareDynamicScript(script) {
   // Marked parser/fragment scripts use the host's explicit runScripts path.
   // A connected script created via DOM APIs may execute once; the source
   // resolver is the only route to external JS, and enforces host authorization.
-  if (!script.isConnected || script._parserInserted || script._scriptStarted || __stasisSuppressMutations>0) return;
+  if (script.ownerDocument!==globalThis.document || !script.isConnected || script._parserInserted || script._scriptStarted || __stasisSuppressMutations>0) return;
   const type=(script.getAttribute('type')||'').trim().toLowerCase(), module=type==='module';
   if (!module && !['','text/javascript','application/javascript','text/ecmascript','application/ecmascript'].includes(type)) return;
   if (!module && script.noModule) return;
@@ -3006,9 +3079,10 @@ function __stasisPrepareDynamicScript(script) {
   if(module) {
     // Import is queued in the native heap; promise reactions and listener
     // objects survive freeze/restore while the explicit resolver fetches.
-    setTimeout(()=>{import(filename).then(loaded,fail)},0);
+    setTimeout(()=>{if(script.ownerDocument===globalThis.document)import(filename).then(loaded,fail)},0);
   } else if(src!==null) {
     setTimeout(()=>{
+      if(script.ownerDocument!==globalThis.document)return;
       try{__stasisEvalClassicSource(__stasisModuleSource(filename),filename,script);}
       catch(err){fail(err);return;}
       loaded();
@@ -3021,7 +3095,7 @@ function __stasisPrepareDynamicScript(script) {
 function __stasisPrepareStylesheet(link) {
   // Initial transfer/fragment links are owned by the embedder's existing
   // stylesheet source map. Only DOM-created stylesheet resources start here.
-  if (!link.isConnected || link._parserInserted || __stasisSuppressMutations>0) return;
+  if (link.ownerDocument!==globalThis.document || !link.isConnected || link._parserInserted || __stasisSuppressMutations>0) return;
   const rel=link.rel.toLowerCase().split(/\s+/);
   const raw=link.getAttribute('href');
   if(!rel.includes('stylesheet')||raw===null||!raw.trim()) {
@@ -3033,7 +3107,7 @@ function __stasisPrepareStylesheet(link) {
   setTimeout(()=>{
     if(link._stylesheetRequest!==url)return;
     // Do not attach stale content after removal or a concurrent href/rel change.
-    if(!link.isConnected||link.href!==url||!link.rel.toLowerCase().split(/\s+/).includes('stylesheet')){
+    if(link.ownerDocument!==globalThis.document||!link.isConnected||link.href!==url||!link.rel.toLowerCase().split(/\s+/).includes('stylesheet')){
       link._stylesheetRequest=null;return;
     }
     try{
