@@ -12,6 +12,13 @@
 #define WORKER_TRANSFER_MAX 64
 #define WORKER_SOURCE_MAX (8u * 1024 * 1024)
 #define WORKER_BOOTSTRAP_MAX (256u * 1024)
+/* Classic importScripts is synchronous, so cap all attempted reads and
+   total imported source bytes across the lifetime of each worker and guest.
+   Counters live in guest memory and cannot reset on checkpoint/resumption. */
+#define CLASSIC_IMPORT_WORKER_COUNT_MAX 256u
+#define CLASSIC_IMPORT_GUEST_COUNT_MAX 2048u
+#define CLASSIC_IMPORT_WORKER_BYTES_MAX (32u * 1024 * 1024)
+#define CLASSIC_IMPORT_GUEST_BYTES_MAX (64u * 1024 * 1024)
 
 typedef struct WorkerMessage {
     struct WorkerMessage *next;
@@ -31,12 +38,17 @@ typedef struct WorkerState {
     char *url; /* Immutable normalized URL, guest malloc allocation. */
     JSValue code; /* Immutable entry source string, retained until reap. */
     int module, frame, started, ready, closed, prefer_timer;
+    unsigned classic_import_count;
+    size_t classic_import_bytes;
     WorkerQueue inbox, outbox;
 } WorkerState;
 
 static WorkerState worker_slots[WORKER_COUNT_MAX];
 static uint32_t worker_seq;
 static size_t worker_queued_bytes;
+static unsigned classic_import_count;
+static size_t classic_import_bytes;
+static int worker_classic_import_host_id=-1;
 static unsigned worker_active;
 static JSClassID worker_arraybuffer_class;
 
@@ -666,19 +678,31 @@ static void worker_reap_closed(void)
     }
 }
 
-/* Worker source lookups use only main's explicit source resolver gateway.
-   Pass immutable worker URL and primitive strings, never main realm objects.
-   The gateway applies same-origin restrictions; host separately authorizes
-   the requested resource. No arbitrary application host method is copied. */
+/* The native context identifies the immutable worker entry. ESM and
+   classic importScripts use distinct capabilities. Only the latter can
+   request an explicitly host-authorized cross-origin script; the classic
+   gateway is unavailable to module workers or frames. Primitive strings
+   cross realms, never main realm objects or arbitrary host methods. */
 static JSValue worker_resolver(JSContext *c, JSValueConst t, int argc, JSValueConst *argv, int magic)
 {
     (void)t;
     WorkerState *w = worker_for_context(c);
-    if (!w || w->closed) return JS_ThrowTypeError(c,"worker is closed");
-    if (argc != (magic ? 1 : 2)) return JS_ThrowTypeError(c,"invalid worker source arguments");
+    int read = magic & 1, classic = magic & 2;
+    if (!w || w->closed || w->frame) return JS_ThrowTypeError(c,"worker is closed");
+    if (classic && w->module) return JS_ThrowTypeError(c,"classic script imports are unavailable in module workers");
+    if (argc != (read ? 1 : 2)) return JS_ThrowTypeError(c,"invalid worker source arguments");
     for (int i=0;i<argc;i++)
         if (!JS_IsString(argv[i])) return JS_ThrowTypeError(c,"worker URL must be a string");
-    if (magic) {
+    if (classic && read) {
+        if (w->classic_import_count >= CLASSIC_IMPORT_WORKER_COUNT_MAX ||
+            classic_import_count >= CLASSIC_IMPORT_GUEST_COUNT_MAX ||
+            w->classic_import_bytes >= CLASSIC_IMPORT_WORKER_BYTES_MAX ||
+            classic_import_bytes >= CLASSIC_IMPORT_GUEST_BYTES_MAX)
+            return JS_ThrowRangeError(c,"classic worker import capacity exceeded");
+        w->classic_import_count++;
+        classic_import_count++;
+    }
+    if (read && !classic) {
         const char *u=JS_ToCString(c,argv[0]);
         if (!u) return JS_EXCEPTION;
         int same=!strcmp(u,w->url);
@@ -689,19 +713,43 @@ static JSValue worker_resolver(JSContext *c, JSValueConst t, int argc, JSValueCo
     args[0]=JS_NewString(ctx,w->url);
     for (int i=0;i<argc;i++) args[i+1]=JS_DupValue(ctx,argv[i]);
     JSValue global=JS_GetGlobalObject(ctx);
-    JSValue fn=JS_GetPropertyStr(ctx,global,magic?"__stasisWorkerSourceGateway":"__stasisWorkerNormalizeGateway");
+    const char *name=classic ? (read ? "__stasisWorkerClassicSourceGateway":"__stasisWorkerClassicNormalizeGateway") :
+                                (read ? "__stasisWorkerSourceGateway":"__stasisWorkerNormalizeGateway");
+    JSValue fn=JS_GetPropertyStr(ctx,global,name);
     JS_FreeValue(ctx,global);
     JSValue result;
     worker_active++;
     if (JS_IsFunction(ctx,fn)) result=JS_Call(ctx,fn,JS_UNDEFINED,argc+1,args);
     else result=JS_ThrowTypeError(ctx,"worker source gateway unavailable");
+    /* The canonical gateway returns null for an external classic source.
+       Only this native path, authenticated by the actual worker context,
+       may invoke the hidden trusted host binding with immutable entry URL.
+       A user calling the JS gateway from main never obtains external text. */
+    if (classic && read && JS_IsNull(result))
+        result=invoke_private_host(ctx,worker_classic_import_host_id,argc+1,args);
     worker_active--;
     JS_FreeValue(ctx,fn);
     for(int i=0;i<argc+1;i++) JS_FreeValue(ctx,args[i]);
     if (!JS_IsString(result)) {
         if(JS_IsException(result)) worker_clear_exception(ctx);
         JS_FreeValue(ctx,result);
-        return JS_ThrowTypeError(c,magic?"worker source unavailable or blocked":"worker URL unavailable or blocked");
+        return JS_ThrowTypeError(c,read?"worker source unavailable or blocked":"worker URL unavailable or blocked");
+    }
+    if (classic && read) {
+        size_t bytes;
+        const char *source=JS_ToCStringLen(ctx,&bytes,result);
+        if(!source) {
+            worker_clear_exception(ctx); JS_FreeValue(ctx,result);
+            return JS_ThrowTypeError(c,"worker script source unavailable");
+        }
+        JS_FreeCString(ctx,source);
+        if(bytes > WORKER_SOURCE_MAX || bytes > CLASSIC_IMPORT_WORKER_BYTES_MAX-w->classic_import_bytes ||
+           bytes > CLASSIC_IMPORT_GUEST_BYTES_MAX-classic_import_bytes) {
+            JS_FreeValue(ctx,result);
+            return JS_ThrowRangeError(c,"classic worker import byte capacity exceeded");
+        }
+        w->classic_import_bytes+=bytes;
+        classic_import_bytes+=bytes;
     }
     /* Strings are immutable, runtime-owned values, safe across realms. */
     return result;
@@ -906,6 +954,12 @@ static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSV
         JS_NewCFunctionMagic(child,worker_resolver,"__stasisWorkerResolve",2,JS_CFUNC_generic_magic,0),0);
     JS_DefinePropertyValueStr(child,g,"__stasisWorkerRead",
         JS_NewCFunctionMagic(child,worker_resolver,"__stasisWorkerRead",1,JS_CFUNC_generic_magic,1),0);
+    if (!w->module) {
+        JS_DefinePropertyValueStr(child,g,"__stasisWorkerClassicResolve",
+            JS_NewCFunctionMagic(child,worker_resolver,"__stasisWorkerClassicResolve",2,JS_CFUNC_generic_magic,2),0);
+        JS_DefinePropertyValueStr(child,g,"__stasisWorkerClassicRead",
+            JS_NewCFunctionMagic(child,worker_resolver,"__stasisWorkerClassicRead",1,JS_CFUNC_generic_magic,3),0);
+    }
     JS_DefinePropertyValueStr(child,g,"__stasisWorkerEntryURL",JS_NewString(child,w->url),0);
     JS_DefinePropertyValueStr(child,g,"__stasisWorkerIsModule",JS_NewBool(child,w->module),0);
     } else {

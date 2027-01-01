@@ -361,6 +361,39 @@ export function moduleResolverHostEntry(resolver) {
   } };
 }
 
+// An independent, exact-URL classic worker script authorization. No network
+// transport is provided here; the caller supplies bounded captured bytes or
+// its own anonymous, non-redirecting, egress-controlled resolver.
+function classicImportURL(value, protocols) {
+  if(typeof value!=='string'||!value.length||Buffer.byteLength(value)>8192||/[\s\x00-\x1f\x7f\\]/.test(value))
+    throw new TypeError('invalid classic worker import URL');
+  const url=new URL(value);
+  if(!protocols.includes(url.protocol)||url.username||url.password||value.includes('#')||url.href!==value)
+    throw new TypeError('classic worker import URL must be canonical and credential-free');
+  return url;
+}
+export function classicWorkerImportHostEntry(documentUrl, allowedUrls, resolver) {
+  if(typeof resolver!=='function'||!Array.isArray(allowedUrls)||allowedUrls.length>128)
+    throw new TypeError('classic worker import requires a resolver and at most 128 exact URLs');
+  const origin=classicImportURL(documentUrl,['http:','https:']).origin;
+  const allow=new Set(allowedUrls.map(value=>{
+    const url=classicImportURL(value,['https:']);
+    if(url.origin===origin)throw new TypeError('classic worker import allowlist is for external scripts only');
+    return url.href;
+  }));
+  return {__stasisResolveClassicWorkerImport(entry,value,...extra) {
+    if(extra.length||typeof entry!=='string'||Buffer.byteLength(entry)>8192)throw new TypeError('invalid worker entry URL');
+    const workerOrigin=classicImportURL(entry.startsWith('blob:')?entry.slice(5):entry,['http:','https:']).origin;
+    const url=classicImportURL(value,['https:']);
+    if(workerOrigin!==origin||!allow.has(url.href))return null;
+    const source=resolver(url.href);
+    if(source==null)return null;
+    if(typeof source!=='string'||Buffer.byteLength(source)>8*1024*1024)
+      throw new TypeError('classic worker script exceeds 8 MiB or is not text');
+    return source;
+  }};
+}
+
 export async function createEngine({ host = {}, clock = () => Date.now(), base = null, pool, ...options } = {}) {
   const usePool = pool === undefined ? defaultPool : pool;
   if (base) return restoreEngine([base], { host, clock, pool: usePool || false, ...options });

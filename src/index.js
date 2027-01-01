@@ -7,7 +7,7 @@ export {
   restoreEngine, createPool, StasisPool, setDefaultPool, getDefaultPool,
   StasisSnapshotError, materializeSnapshot, decodeSnapshot, decodeHeader,
   hostTableHash, hostTableDescription, HOST_TABLE_VERSION, BASE_VERSION,
-  ENGINE_ABI, NetworkPolicy, moduleResolverHostEntry,
+  ENGINE_ABI, NetworkPolicy, moduleResolverHostEntry, classicWorkerImportHostEntry,
 } from './wasm-engine.js';
 export {
   FORMAT_VERSION, MAX_CHAIN_DEPTH, PAGE_SIZE,
@@ -15,3 +15,5 @@ export {
 } from './format.js';
 
 export { nativeLayout } from './native-layout.js';
+
+export { frameResolverHostEntry } from "./frame.js";

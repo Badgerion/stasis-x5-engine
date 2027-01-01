@@ -296,6 +296,7 @@
   // declarations/prototypes/closures are distinct from the page's realm.
   function workerRealmBootstrap(makeCodec,URLCtor,URLSearchParamsCtor,installNetwork,installWasm,installChannels) {
     const now=globalThis.__stasisNow, read=globalThis.__stasisWorkerRead, resolve=globalThis.__stasisWorkerResolve;
+    const classicRead=globalThis.__stasisWorkerClassicRead, classicResolve=globalThis.__stasisWorkerClassicResolve;
     const classicEval=globalThis.__stasisEvalClassic, post=globalThis.__stasisWorkerPost;
     const ready=globalThis.__stasisWorkerReady, closeNative=globalThis.__stasisWorkerClose;
     const report=globalThis.__stasisWorkerFail, unhandled=globalThis.__stasisTakeUnhandledRejections;
@@ -395,7 +396,7 @@
     globalThis.importScripts=(...urls)=>{
       if(isModule)throw new TypeError('importScripts is not available in module workers');
       for(let spec of urls){spec=String(spec);if(!/^[A-Za-z][A-Za-z0-9+.-]*:|^(\/|\.\.?\/|\?|#)/.test(spec))spec='./'+spec;
-        const u=resolve(entry,spec), source=read(u);classicEval(source,u);}
+        const u=classicResolve(entry,spec), source=classicRead(u);classicEval(source,u);}
     };
     // Native module loader hooks live in this realm and use only the trusted
     // source gateway. Relative imports use the immutable worker entry URL,
@@ -451,9 +452,31 @@
     const url=normalizeModule(spec,base);sameOrigin(entry,url);return url;
   }
   function sourceGateway(entry,url){sameOrigin(entry,url);if(url.startsWith('blob:'))throw new TypeError('Only the captured entry blob is supported');return source(url);}
+  // Classic importScripts uses URL references, not the page's import map.
+  // An external HTTPS address is only a candidate; its source must come
+  // from the dedicated trusted host callback, on every actual read.
+  function classicNormalizeGateway(entry,_referrer,spec){
+    if(getOrigin(entry)!==getOrigin(docAddress()))throw new DOMException('Cross-origin worker resource denied','SecurityError');
+    if(entry.startsWith('blob:')&&!/^[A-Za-z][A-Za-z0-9+.-]*:/.test(spec))throw new TypeError('Relative imports from blob workers are unsupported');
+    if(String(spec).startsWith('blob:'))throw new TypeError('Only the captured entry blob is supported');
+    const url=addressModule(spec,entry);
+    if(getOrigin(url)!==getOrigin(entry)&&!url.startsWith('https://'))throw new DOMException('External classic worker scripts require HTTPS','SecurityError');
+    return url;
+  }
+  function classicSourceGateway(entry,url){
+    if(classicNormalizeGateway(entry,entry,url)!==url)throw new TypeError('Invalid classic worker script URL');
+    if(getOrigin(entry)===getOrigin(url))return source(url);
+    // A null marker is interpreted by the native worker resolver only.
+    // The host capability itself is hidden from every JS realm; direct
+    // main-page calls to the gateway cannot retrieve external source.
+    // Never fall back to the ordinary module registry or CORS permission.
+    return null;
+  }
   Object.defineProperties(globalThis,{
     __stasisWorkerNormalizeGateway:{value:normalizeGateway},
-    __stasisWorkerSourceGateway:{value:sourceGateway}
+    __stasisWorkerSourceGateway:{value:sourceGateway},
+    __stasisWorkerClassicNormalizeGateway:{value:classicNormalizeGateway},
+    __stasisWorkerClassicSourceGateway:{value:classicSourceGateway}
   });
   class MessageEvent extends Event {
     constructor(type,opts={}){super(type,opts);this.data=Object.prototype.hasOwnProperty.call(opts,'data')?opts.data:null;this.origin=opts.origin||'';this.source=null;this.ports=opts.ports||Object.freeze([]);this.lastEventId='';}
@@ -521,14 +544,31 @@
   function installFrames(frameDOMSource) {
     if(typeof frameDOMSource!=='string'||globalThis.__stasisFrameWindow)throw new TypeError('invalid iframe bootstrap');
     const frameCreate=globalThis.__stasisNativeFrameCreate;
-    const frames=new Map();
-    const maxFrames=8;
+    const frames=new Map(),navigationOverrides=new Map();
+    // Embedding callback is a bootstrap-only capability: page scripts
+    // cannot call it directly to bypass the snapshot-owned navigation cap.
+    const suppliedResolver=globalThis.__stasisResolveFrameDocument;
+    const resolveDocument=typeof suppliedResolver==='function'&&Reflect.deleteProperty(globalThis,'__stasisResolveFrameDocument')?suppliedResolver:null;
+    const maxFrames=8,maxExternalNavigations=128;
+    let externalNavigations=0;
     const origin=()=>{try{return new URL(location.href).origin;}catch(_){return 'null';}};
-    function supported(el) {return el.isConnected && el.ownerDocument===document &&
-      el.hasAttribute('srcdoc') && el.hasAttribute('sandbox') &&
-      !el.getAttribute('sandbox').split(/\s+/).includes('allow-same-origin');}
-    function signature(el) {return JSON.stringify([el.getAttribute('srcdoc'),el.getAttribute('sandbox')]);}
-    function retire(el) {const f=frames.get(el);if(!f)return;frames.delete(el);if(f.id)terminate(f.id);}
+    function sandbox(el){return el.hasAttribute('sandbox')?el.getAttribute('sandbox').toLowerCase().split(/\s+/):null;}
+    function supported(el) {
+      if(!el.isConnected||el.ownerDocument!==document)return false;
+      if(el.hasAttribute('srcdoc'))return el.hasAttribute('sandbox')&&!sandbox(el).includes('allow-same-origin');
+      return typeof resolveDocument==='function'&&el.hasAttribute('src')&&!!el.getAttribute('src').trim();
+    }
+    function signature(el) {return JSON.stringify([el.getAttribute('srcdoc'),el.getAttribute('sandbox'),el.getAttribute('src')]);}
+    function retire(el,keepNavigation=false) {
+      const f=frames.get(el);if(f){frames.delete(el);if(f.id)terminate(f.id);}
+      if(!keepNavigation)navigationOverrides.delete(el);
+    }
+    function externalURL(value,base) {
+      const text=String(value);if(!text||text.length>8192||/[\x00-\x20\x7f\\]/.test(text))throw new DOMException('Invalid iframe URL','SecurityError');
+      const address=__stasisModuleAddress(text,base);
+      const u=new URLCtor(address);if(u.protocol!=='https:'||!u.host||u.host.includes('@'))throw new DOMException('Only explicitly approved HTTPS iframe URLs are supported','SecurityError');
+      return address;
+    }
     function targetMatches(value,target,defaultOrigin) {
       if(value&&typeof value==='object')value=value.targetOrigin??'/';
       const t=String(value??'/');
@@ -537,7 +577,7 @@
       let u;try{u=new URLCtor(t);if(u.origin==='null')throw new Error();}catch(_){throw new DOMException('Invalid target origin','SyntaxError');}
       return u.origin===target&&target!=='null';
     }
-    function frameRealmBootstrap(makeCodec,html,scriptAllowed,parentOrigin,installChannels) {
+    function frameRealmBootstrap(makeCodec,html,scriptAllowed,parentOrigin,installChannels,capture,frameURL,frameOrigin,viewport) {
       const codec=makeCodec(), post=globalThis.__stasisWorkerPost;
       const report=globalThis.__stasisWorkerFail, unhandled=globalThis.__stasisTakeUnhandledRejections;
       // No native resolver, broker or host functions (other than pure layout
@@ -546,20 +586,23 @@
         if(value&&typeof value==='object')value=value.targetOrigin??'/';
         const t=String(value??'/');
         if(t==='*')return true;
-        if(t==='/')return false; // The child has an opaque origin.
+        if(t==='/')return frameOrigin!=='null'&&frameOrigin===parentOrigin;
         let u;try{u=new URL(t);if(u.origin==='null')throw new Error();}catch(_){throw new DOMException('Invalid target origin','SyntaxError');}
         return parentOrigin!=='null'&&u.origin===parentOrigin;
       }
       const parentProxy=Object.freeze(Object.assign(Object.create(null),{
         postMessage(value,target='/',transfer=undefined) {
-          if(accepts(target))codec.send(post,[],value,typeof target==='object'?target:transfer);
+          if(accepts(target))codec.send(post,[],capture?{kind:'message',data:value}:value,typeof target==='object'?target:transfer);
         }
       }));
       Object.defineProperties(globalThis,{
-        parent:{value:parentProxy},top:{value:parentProxy},frameElement:{value:null},origin:{value:'null'}
+        parent:{value:parentProxy},top:{value:parentProxy},frameElement:{value:null},origin:{value:frameOrigin}
       });
-      Object.assign(location,{href:'about:srcdoc',protocol:'about:',pathname:'srcdoc',origin:'null'});
-      const deny=()=>{throw new DOMException('This sandboxed inline frame has no external I/O','SecurityError');};
+      if(capture){
+        const u=new URL(frameURL);
+        Object.assign(location,{href:frameURL,protocol:u.protocol,host:u.host,hostname:u.hostname,port:u.port,pathname:u.pathname,search:u.search,hash:u.hash,origin:u.origin});
+      }else Object.assign(location,{href:'about:srcdoc',protocol:'about:',pathname:'srcdoc',origin:'null'});
+      const deny=()=>{throw new DOMException('This isolated frame has no ambient external I/O','SecurityError');};
       location.assign=location.replace=location.reload=deny;
       // A distinct, opaque-origin storage namespace must not accidentally
       // grant same-origin storage (even within its own isolated DOM).
@@ -570,9 +613,16 @@
         SharedWorker:{value:class{constructor(){deny();}}},WebSocket:{value:class{constructor(){deny();}}}
       });
       Object.defineProperty(document,'cookie',{get:deny,set:deny});
-      const selfDelivery=received=>globalThis.dispatchEvent(new MessageEvent('message',{...received,origin:'null',source:globalThis}));
+      function selfTarget(target){
+        if(target&&typeof target==='object')target=target.targetOrigin??'/';
+        const t=String(target??'/');
+        if(t==='*')return true;if(t==='/')return frameOrigin!=='null';
+        let u;try{u=new URL(t);if(u.origin==='null')throw new Error();}catch(_){throw new DOMException('Invalid target origin','SyntaxError');}
+        return frameOrigin!=='null'&&u.origin===frameOrigin;
+      }
+      const selfDelivery=received=>globalThis.dispatchEvent(new MessageEvent('message',{...received,origin:frameOrigin,source:globalThis}));
       globalThis.postMessage=(value,target='/',transfer=undefined)=>{
-        if(target==='*'||target?.targetOrigin==='*'){const copy=codec.readPacket(codec.send(globalThis.__stasisNativeClone,[],value,typeof target==='object'?target:transfer));setTimeout(()=>selfDelivery(copy),0);}
+        if(selfTarget(target)){const copy=codec.readPacket(codec.send(globalThis.__stasisNativeClone,[],value,typeof target==='object'?target:transfer));setTimeout(()=>selfDelivery(copy),0);}
       };
       globalThis.structuredClone=codec.clone;
       class MessageEvent extends Event {
@@ -589,6 +639,92 @@
       Object.setPrototypeOf(registry,globalThis.CustomElementRegistry.prototype);
       for(const name of ['clear','trace','dir','assert','group','groupCollapsed','groupEnd','table','time','timeEnd','timeLog','count','countReset'])
         if(typeof console[name]!=='function')console[name]=()=>{};
+      // Captured external documents receive only approved bytes. A resolver
+      // closure is local to this context; no user host callback is copied.
+      let parserResults=null,immediateResults=[],finished=false,allowContentScript=scriptAllowed,startupTurns=0;
+      Object.defineProperty(globalThis,'__stasisFrameScriptAllowed',{get:()=>allowContentScript});
+      function control(kind,data){codec.send(post,[],{kind,data},undefined);}
+      function finishExternal(){
+        if(finished||!parserResults)return;
+        if(parserResults.some(x=>x.status==='pending')){if(++startupTurns<256)return;finished=true;report('iframe parser module startup exceeded turn limit',true);return;}
+        finished=true;
+        for(const result of immediateResults.concat(parserResults)){
+          const script=document.scripts[result.index];
+          if(result.status==='error'){
+            if(script)script.dispatchEvent(new Event('error'));
+            report('iframe script failed: '+String(result.error||result.src),false);
+          }else if(result.status==='ok'&&result.src&&script)script.dispatchEvent(new Event('load'));
+        }
+        document.readyState='interactive';document.dispatchEvent(new Event('DOMContentLoaded',{bubbles:true}));
+        document.readyState='complete';dispatchEvent(new Event('load'));
+        control('loaded',null);
+      }
+      function installExternalLocation(){
+        // Only self-navigation is modeled. A control packet can retire
+        // this frame, never another context or the parent browsing surface.
+        const current=location.href;
+        function navigate(value){
+          if(!allowContentScript)deny();
+          const address=__stasisModuleAddress(String(value),current),u=new URL(address);
+          if(u.protocol!=='https:'||!u.host||u.host.includes('@'))deny();
+          control('navigate',address);
+        }
+        location.assign=navigate;location.replace=navigate;location.reload=()=>navigate(current);
+        Object.defineProperty(location,'href',{get:()=>current,set:navigate,enumerable:true,configurable:false});
+        // No same-document history stack or ancestor navigation is implied.
+        history.pushState=history.replaceState=history.go=history.back=history.forward=deny;
+      }
+      function startExternal(){
+        // Native layout/parser operates on host-approved HTML/CSS bytes only.
+        // Refuse CSP meta execution rather than silently implementing a subset.
+        const inertTree=globalThis.__stasisNativeLayout(html,null,{inertHTML:true});
+        const hasCsp=(function has(n){return n.kind==='element'&&n.name.toLowerCase()==='meta'&&(n.attributes||[]).some(([k,v])=>k.toLowerCase()==='http-equiv'&&v.toLowerCase()==='content-security-policy')||(n.children||[]).some(has);})(inertTree);
+        allowContentScript=scriptAllowed&&!hasCsp;
+        const assets=Object.freeze(Object.assign(Object.create(null),capture.resources||{}));
+        const styles=Object.freeze(Object.assign(Object.create(null),capture.stylesheets||{}));
+        function source(url){return Object.prototype.hasOwnProperty.call(assets,url)?assets[url]:null;}
+        Object.defineProperty(globalThis,'__stasisResolveModuleSource',{value:source});
+        // Initial CSS URLs are resolved against the document base rather
+        // than relying on the parent realm's resource cache.
+        const stylesheetSources=Object.assign(Object.create(null),styles);
+        const elements=[];(function walk(n){if(n.kind==='element')elements.push(n);for(const c of n.children||[])walk(c);})(inertTree);
+        let base=frameURL;
+        const baseNode=elements.find(n=>n.name.toLowerCase()==='base'&&(n.attributes||[]).some(([k])=>k.toLowerCase()==='href'));
+        if(baseNode)try{base=__stasisModuleAddress(baseNode.attributes.find(([k])=>k.toLowerCase()==='href')[1],frameURL);}catch(_){}
+        const blockedStyles=new Set(),links=[];
+        for(const node of elements)if(node.name.toLowerCase()==='link'){
+          const attrs=Object.fromEntries((node.attributes||[]).map(([k,v])=>[k.toLowerCase(),v]));
+          if(!(attrs.rel||'').toLowerCase().split(/\s+/).includes('stylesheet')||!attrs.href)continue;
+          let address;try{address=__stasisModuleAddress(attrs.href,base);}catch(_){continue;}
+          if(attrs.integrity)blockedStyles.add(address);
+          links.push([attrs.href,address]);
+        }
+        for(const address of blockedStyles)delete stylesheetSources[address];
+        for(const [raw,address] of links)if(!blockedStyles.has(address)&&Object.prototype.hasOwnProperty.call(styles,address))stylesheetSources[raw]=styles[address];
+        const tree=globalThis.__stasisNativeLayout(html,viewport,{stylesheets:stylesheetSources,nativeTransferred:false});
+        document.readyState='loading';globalThis.__stasisLoadTransfer(tree);
+        // Marking a parser script prevents on-connect rerun; initialize
+        // document base/import map before installing the href setter.
+        globalThis.__stasisRunScripts([],frameURL);
+        installExternalLocation();
+        if(!allowContentScript){parserResults=[];finishExternal();return;}
+        globalThis.__stasisRegisterModules(assets,frameURL);
+        const immediate=[],deferred=[];
+        for(const [index,script] of document.scripts.entries()){
+          const type=(script.getAttribute('type')||'').trim().toLowerCase(),module=type==='module';
+          if(!module&&!['','text/javascript','application/javascript','text/ecmascript','application/ecmascript'].includes(type))continue;
+          if(!module&&script.noModule)continue;
+          const raw=script.getAttribute('src');
+          let src=null,code=script.textContent;
+          if(raw!==null){
+            try{src=__stasisModuleAddress(raw,script.baseURI);code=script.hasAttribute('integrity')?null:source(src);}catch(_){code=null;}
+            if(typeof code!=='string'){script.dispatchEvent(new Event('error'));report('iframe external script not captured: '+String(raw),false);continue;}
+          }
+          (module||script.hasAttribute('defer')?deferred:immediate).push({index,kind:module?'module':'classic',src,code});
+        }
+        immediateResults=globalThis.__stasisRunScripts(immediate);
+        document.readyState='interactive';parserResults=globalThis.__stasisRunScripts(deferred);finishExternal();
+      }
       Object.defineProperties(globalThis,{
         __stasisWorkerDeliver:{value:graph=>{
           let received;try{received=codec.readPacket(graph);}catch(_){dispatchEvent(new MessageEvent('messageerror'));return;}
@@ -599,11 +735,12 @@
             const e=new Event('unhandledrejection',{cancelable:true});e.reason=item.reason;e.promise=item.promise;
             if(dispatchEvent(e))report(String(item.reason),false);
           }
-          return channels.run(()=>__stasisRunTimers())>0;
+          const did=channels.run(()=>__stasisRunTimers())>0;if(capture)finishExternal();return did;
         }},
         __stasisFrameStart:{value:()=>{
           // Parser-produced scripts do not execute on arbitrary DOM insert;
           // initial inline classic scripts run only when sandbox permits.
+          if(capture){startExternal();return;}
           const roots=parseHTML(html,document,null),htmlEl=roots.find(n=>n.localName==='html');
           document.readyState='loading';
           if(htmlEl) {
@@ -616,7 +753,9 @@
             for(const n of roots)document.body.appendChild(n);
           }
           const hasCsp=Array.from(document.querySelectorAll('meta[http-equiv]')).some(n=>n.getAttribute('http-equiv').toLowerCase()==='content-security-policy');
-          if(scriptAllowed&&!hasCsp)for(const script of document.scripts.slice()){
+          allowContentScript=scriptAllowed&&!hasCsp;
+          if(!allowContentScript)for(const el of document.querySelectorAll('*'))for(const name of el.getAttributeNames())if(name.startsWith('on'))setHandlerImpl(el,name.slice(2),null);
+          if(allowContentScript)for(const script of document.scripts.slice()){
             const type=(script.getAttribute('type')||'').trim().toLowerCase();
             if(script.hasAttribute('src')||!['','text/javascript','application/javascript'].includes(type))continue;
             try{__stasisEvalClassicSource(script.textContent,'about:srcdoc',script);}
@@ -628,18 +767,34 @@
       });
     }
     function start(el) {
-      const html=el.getAttribute('srcdoc');
-      if(html.length>512*1024)throw new DOMException('Inline frame exceeds source limit','QuotaExceededError');
-      const hasScript=el.getAttribute('sandbox').split(/\s+/).includes('allow-scripts');
-      const boot=frameDOMSource+'\n;('+frameRealmBootstrap.toString()+')('+makeCloneCodec.toString()+','+JSON.stringify(html)+','+JSON.stringify(hasScript)+','+JSON.stringify(origin())+','+installMessageChannels.toString()+');';
-      // Native bootstrap limit includes srcdoc contents. The child receives
-      // no main globals or function objects.
-      const id=frameCreate('about:srcdoc','__stasisFrameStart()',boot,false);
-      const frame={id,sig:signature(el),loaded:false};
+      const inline=el.hasAttribute('srcdoc'),tokens=sandbox(el);
+      let html=el.getAttribute('srcdoc'),capture=null,frameURL='about:srcdoc',frameOrigin='null',viewport=null;
+      let hasScript=tokens===null||tokens.includes('allow-scripts');
+      if(inline){if(html.length>512*1024)throw new DOMException('Inline frame exceeds source limit','QuotaExceededError');}
+      else{
+        if(++externalNavigations>maxExternalNavigations)throw new DOMException('External iframe navigation limit exceeded','QuotaExceededError');
+        const override=navigationOverrides.get(el);
+        const url=externalURL(override?.url||el.getAttribute('src'),document.baseURI);
+        const parsed=new URLCtor(url),fragment=parsed.hash;
+        capture=resolveDocument(url);
+        if(!capture||typeof capture.html!=='string'||typeof capture.url!=='string'||typeof capture.origin!=='string'||capture.url!==url.replace(/#.*$/,'')||capture.origin!==new URLCtor(capture.url).origin)throw new DOMException('Iframe document not approved','SecurityError');
+        if(JSON.stringify(capture).length>512*1024)throw new DOMException('External iframe capture exceeds limit','QuotaExceededError');
+        // The host helper returns the canonical no-fragment document URL
+        // and tuple origin after validating the exact authorized response.
+        frameURL=capture.url+fragment;frameOrigin=tokens!==null&&!tokens.includes('allow-same-origin')?'null':capture.origin;
+        html=capture.html;hasScript=hasScript&&capture.allowScripts===true;
+        const width=Number(el.offsetWidth)||Number(el.getAttribute('width'))||300,height=Number(el.offsetHeight)||Number(el.getAttribute('height'))||150;
+        viewport={width:Math.min(4096,Math.max(1,width)),height:Math.min(4096,Math.max(1,height))};
+        // Do not duplicate HTML bytes in the bootstrap source.
+        capture={resources:capture.resources||{},stylesheets:capture.stylesheets||{}};
+      }
+      const boot=frameDOMSource+'\n;('+frameRealmBootstrap.toString()+')('+makeCloneCodec.toString()+','+JSON.stringify(html)+','+JSON.stringify(hasScript)+','+JSON.stringify(origin())+','+installMessageChannels.toString()+','+JSON.stringify(capture)+','+JSON.stringify(frameURL)+','+JSON.stringify(frameOrigin)+','+JSON.stringify(viewport)+');';
+      const id=frameCreate(frameURL,'__stasisFrameStart()',boot,false);
+      const frame={id,sig:signature(el),loaded:false,external:!inline,origin:frameOrigin,url:frameURL};
       frame.proxy=Object.freeze(Object.assign(Object.create(null),{
         postMessage(value,target='/',transfer=undefined) {
           if(frames.get(el)!==frame||!supported(el)||frame.sig!==signature(el))return;
-          if(targetMatches(target,'null',origin()))codec.send(send,[id],value,typeof target==='object'?target:transfer);
+          if(targetMatches(target,frame.origin,origin()))codec.send(send,[id],value,typeof target==='object'?target:transfer);
         }
       }));
       frames.set(el,frame);
@@ -651,29 +806,47 @@
       // embedders can inspect/evaluate a live frame through a WASM export.
       __stasisFrameIds:{value:()=>Array.from(frames,([el,f])=>({id:f.id,title:el.getAttribute('title'),loaded:f.loaded})).filter(f=>f.id)},
       __stasisFrameMutation:{value:record=>{
-        if(record.type==='attributes'&&frames.has(record.target)&&['srcdoc','sandbox','src'].includes(record.attributeName))retire(record.target);
-        if(record.type==='childList'&&record.removedNodes.length&&frames.size)
-          for(const [el] of frames)if(record.removedNodes.some(n=>n===el||n.contains?.(el)))retire(el);
+        if(record.type==='attributes'&&(frames.has(record.target)||navigationOverrides.has(record.target))&&['srcdoc','sandbox','src'].includes(record.attributeName))retire(record.target);
+        if(record.type==='childList'&&record.removedNodes.length&&(frames.size||navigationOverrides.size))
+          for(const el of new Set([...frames.keys(),...navigationOverrides.keys()]))if(record.removedNodes.some(n=>n===el||n.contains?.(el)))retire(el);
       }}
     });
     function pumpFrames(){
       let fired=0;
-      for(const [el,f] of frames)if(!supported(el)||f.sig!==signature(el)||f.id&&!exists(f.id))retire(el);
-      for(const el of document.querySelectorAll('iframe[srcdoc][sandbox]')){
+      for(const el of navigationOverrides.keys())if(!supported(el))navigationOverrides.delete(el);
+      for(const [el,f] of frames){
+        if(!supported(el)||f.sig!==signature(el)){retire(el);continue;}
+        if(f.id&&!exists(f.id)){if(f.external){f.id=0;f.proxy=null;f.loaded=false;el.dispatchEvent(new Event('error'));}else retire(el);}
+      }
+      for(const el of document.querySelectorAll('iframe')){
         if(!supported(el)||frames.has(el)||frames.size>=maxFrames)continue;
         try{start(el);}catch(error){frames.set(el,{id:0,sig:signature(el),proxy:null,loaded:false});el.dispatchEvent(new Event('error'));console.error('iframe bootstrap failed:',String(error));}
       }
       for(const [el,f] of [...frames]){
         if(!f.id||frames.get(el)!==f)continue;
         fired+=step(f.id);
-        if(!f.loaded&&exists(f.id)){f.loaded=true;el.dispatchEvent(new Event('load'));}
+        if(!f.external&&!f.loaded&&exists(f.id)){f.loaded=true;el.dispatchEvent(new Event('load'));}
         if(frames.get(el)!==f)continue;
         const item=take(f.id);
         if(item){fired++;
           if(item.kind===1){el.dispatchEvent(new Event('error'));console.error('iframe execution failed:',item.data);}
           else{
             let received;try{received=codec.readPacket(item.data);}catch(_){globalThis.dispatchEvent(new MessageEvent('messageerror'));continue;}
-            const ev=new MessageEvent('message',{...received,origin:'null'});
+            if(f.external){
+              const packet=received.data;
+              if(packet?.kind==='loaded'){
+                if(!f.loaded){f.loaded=true;el.dispatchEvent(new Event('load'));}
+                continue;
+              }
+              if(packet?.kind==='navigate'){
+                try{navigationOverrides.set(el,{url:externalURL(packet.data,f.url)});retire(el,true);}
+                catch(error){retire(el);el.dispatchEvent(new Event('error'));}
+                continue;
+              }
+              if(packet?.kind!=='message')continue;
+              received.data=packet.data;
+            }
+            const ev=new MessageEvent('message',{...received,origin:f.origin});
             ev.source=f.proxy;globalThis.dispatchEvent(ev);
           }
         }

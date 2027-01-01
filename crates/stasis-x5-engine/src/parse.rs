@@ -654,6 +654,61 @@ pub fn module_resolver_host_entry(resolver: SharedModuleResolver) -> (String, cr
     ("__stasisResolveModuleSource".to_string(), entry)
 }
 
+/// Exact, credential-free URL validation at the trusted host boundary.
+#[cfg(not(target_arch = "wasm32"))]
+fn classic_import_url(value: &str, https_only: bool) -> Result<url::Url, String> {
+    if value.is_empty() || value.len() > 8192 ||
+        value.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        return Err("invalid classic worker import URL".to_string());
+    }
+    let parsed = url::Url::parse(value).map_err(|_| "invalid classic worker import URL".to_string())?;
+    if (parsed.scheme() != "https" && (https_only || parsed.scheme() != "http")) ||
+        !parsed.username().is_empty() || parsed.password().is_some() ||
+        parsed.fragment().is_some() || parsed.as_str() != value {
+        return Err("classic worker import URL must be canonical and credential-free".to_string());
+    }
+    Ok(parsed)
+}
+
+/// Explicit external classic worker script source capability. No fetch,
+/// redirects, ambient credentials or CORS authority is granted by this
+/// helper. Each future import consults the currently supplied host entry;
+/// already executed code and closures belong to the snapshot itself.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn classic_worker_import_host_entry(
+    document_url: &str, allowed_urls: Vec<String>, resolver: SharedModuleResolver,
+) -> Result<(String, crate::engine::HostFn), String> {
+    if allowed_urls.len() > 128 {
+        return Err("classic worker import allowlist exceeds 128 exact URLs".to_string());
+    }
+    let origin = classic_import_url(document_url, false)?.origin();
+    let mut allowed = std::collections::HashSet::new();
+    for value in allowed_urls {
+        let parsed = classic_import_url(&value, true)?;
+        if parsed.origin() == origin {
+            return Err("classic worker import allowlist is for external scripts only".to_string());
+        }
+        allowed.insert(value);
+    }
+    let entry: crate::engine::HostFn = std::sync::Arc::new(move |args: &[Value]| {
+        if args.len() != 2 { return Err("invalid classic worker import arguments".to_string()); }
+        let entry = args[0].as_str().ok_or("worker entry URL required")?;
+        let value = args[1].as_str().ok_or("worker script URL required")?;
+        if entry.len() > 8192 { return Err("invalid worker entry URL".to_string()); }
+        let worker = classic_import_url(entry.strip_prefix("blob:").unwrap_or(entry), false)?;
+        let script = classic_import_url(value, true)?;
+        if worker.origin() != origin || !allowed.contains(script.as_str()) {
+            return Ok(Value::Null);
+        }
+        match resolver(script.as_str()) {
+            Some(text) if text.len() <= 8 * 1024 * 1024 => Ok(Value::String(text)),
+            Some(_) => Err("classic worker source exceeds 8 MiB".into()),
+            None => Ok(Value::Null),
+        }
+    });
+    Ok(("__stasisResolveClassicWorkerImport".to_string(), entry))
+}
+
 /// Guest code applying a transfer tree's geometry onto existing guest
 /// nodes after mutation, preserving identity/listeners/state.
 pub fn apply_geometry_js(tree: &TransferTree) -> String {

@@ -52,7 +52,18 @@ static JSValue host_fn(JSContext *c, JSValueConst this_val, int argc, JSValueCon
   int idv;
   if (JS_ToInt32(c, &idv, data[0]) < 0) return JS_EXCEPTION;
   JSValue arr = JS_NewArray(c);
-  for (int i = 0; i < argc; i++) JS_SetPropertyUint32(c, arr, i, JS_DupValue(c, argv[i]));
+  if (JS_IsException(arr)) return arr;
+  /* For native-only capability calls all arguments are validated primitive
+     strings. Prevent a poisoned Array.prototype.toJSON from replacing
+     the native-supplied owning URL or requested exact source URL. */
+  if (magic && JS_SetPrototype(c,arr,JS_NULL)<0) {
+    JS_FreeValue(c,arr); return JS_EXCEPTION;
+  }
+  for (int i = 0; i < argc; i++) {
+    if (JS_SetPropertyUint32(c, arr, i, JS_DupValue(c, argv[i]))<0) {
+      JS_FreeValue(c,arr); return JS_EXCEPTION;
+    }
+  }
   JSValue json = JS_JSONStringify(c, arr, JS_UNDEFINED, JS_UNDEFINED);
   JS_FreeValue(c, arr);
   if (JS_IsException(json)) return json;
@@ -88,6 +99,19 @@ static JSValue host_fn(JSContext *c, JSValueConst this_val, int argc, JSValueCon
   JSValue v = JS_GetPropertyStr(c, env, "v");
   JS_FreeValue(c, env);
   return v;
+}
+
+/* Native-only host capabilities are indexed in the same deterministic
+   host table but never registered on a guest global. Only native callers
+   that authenticate their context and pass strings may invoke them. */
+static JSValue invoke_private_host(JSContext *c, int id, int argc, JSValueConst *argv) {
+  if (id < 0) return JS_NULL;
+  for (int i=0;i<argc;i++)
+    if (!JS_IsString(argv[i])) return JS_ThrowTypeError(c,"private host arguments must be strings");
+  JSValue data=JS_NewInt32(c,id);
+  JSValue result=host_fn(c,JS_UNDEFINED,argc,argv,1,&data);
+  JS_FreeValue(c,data);
+  return result;
 }
 
 /* Promise rejection diagnostics are distinct from turn failure. A promise
@@ -386,6 +410,11 @@ int stasis_register_host(int id, const char *name, int name_len) {
   char buf[256];
   if (name_len > 255) return -1;
   memcpy(buf, name, name_len); buf[name_len] = 0;
+  if (!strcmp(buf,"__stasisResolveClassicWorkerImport")) {
+    if (id<0) return -1;
+    worker_classic_import_host_id=id;
+    return 0;
+  }
   JSValue data = JS_NewInt32(ctx, id);
   JSValue fn = JS_NewCFunctionData(ctx, host_fn, 0, 0, 1, &data);
   JS_FreeValue(ctx, data);

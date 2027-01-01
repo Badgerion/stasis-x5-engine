@@ -16,3 +16,5 @@ pub use format::{
     scan_dirty_pages, snapshot_id, Header, StasisSnapshotError, ENGINE_ABI, FORMAT_VERSION,
     MAX_CHAIN_DEPTH, PAGE_SIZE,
 };
+pub mod frame;
+pub use frame::*;
