@@ -10,8 +10,8 @@ import {spawn, spawnSync} from 'node:child_process';
 const here=path.dirname(fileURLToPath(import.meta.url));
 const repo=path.resolve(here,'../..');
 const selection=process.env.STASIS_TEST262_SELECTION || 'milestone';
-if(!['milestone','class-fields-v1'].includes(selection))throw Error('Unknown Test262 selection');
-const manifestPath=path.join(here,selection==='milestone'?'milestone-manifest.json':'class-fields-manifest.json');
+if(!['milestone','class-fields-v1','lexical-v1'].includes(selection))throw Error('Unknown Test262 selection');
+const manifestPath=path.join(here,selection==='milestone'?'milestone-manifest.json':selection==='class-fields-v1'?'class-fields-manifest.json':'lexical-manifest.json');
 const manifest=JSON.parse(fs.readFileSync(manifestPath,'utf8'));
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const base='https://test262.invalid/';
@@ -69,6 +69,10 @@ async function execute(root,index,variant,engineRoot){
   e.eval(`globalThis.__test262Print=[];globalThis.print=(...xs)=>__test262Print.push(xs.map(String).join(' '));
    globalThis.$262={detachArrayBuffer(buffer){structuredClone(buffer,{transfer:[buffer]});let detached=false;try{buffer.slice()}catch(e){detached=e instanceof TypeError}if(!detached)throw Error('Host did not detach ArrayBuffer');}};
    globalThis.__test262State={state:'pending'};`);
+  // The compiler binding addendum needs cross-script global declaration
+  // instantiation. Use the actual native global script entry, not eval()
+  // reinterpreting a local function scope.
+  if(selection==='lexical-v1')e.eval("$262.evalScript=(source)=>__stasisEvalClassic(String(source),'https://test262.invalid/harness/eval-script.js');");
   for(const include of new Set(includes)){
    const text=readBounded(root,'harness/'+include);
    try{e.eval(`__stasisEvalClassic(${JSON.stringify(text)},${JSON.stringify(base+'harness/'+include)});void 0`)}

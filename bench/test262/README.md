@@ -115,3 +115,44 @@ regression for that syntax and subsequent heap resumption is separate
 from the official Test262 counts. The addendum checks the related
 standard boundaries and does not substitute an authored fixture for an
 official test.
+
+## Stasis-owned host import attribute policy
+
+```sh
+node bench/test262/host-import-attribute-policy.mjs
+node bench/test262/host-import-attribute-policy.mjs /path/to/candidate
+```
+
+This is an independent product policy assertion, **not** a Test262 result.
+The official Test262 import-attribute-value-string-double case assumes its
+host will accept an arbitrary `test262` attribute and reach a deliberately
+invalid imported fixture. Stasis's real embedder rejects unknown attributes
+and only accepts no attribute or exactly `type:'json'`. The regression test
+checks allowed JS/JSON module behavior and denies arbitrary static and
+dynamic attributes before fetching/evaluating unauthorized resources,
+including cached valid modules; it requires no unhandled rejection.
+The original official failure remains reported separately as a
+host-prerequisite incompatibility; no false Test262 pass.
+
+## Separate compiler binding-index addendum
+
+```sh
+git -C ../test262 sparse-checkout add test/language/eval-code/direct test/language/global-code
+STASIS_TEST262_SELECTION=lexical-v1 node bench/test262/run.mjs ../test262 \
+  --engine-root /path/to/candidate --out realworld-results/test262-lexical.json
+# Optional regeneration:
+python3 bench/test262/generate-lexical-manifest.py ../test262
+```
+
+This fixed, separate selection guards the large-module compiler's
+global declaration/module closure name-index optimization: official
+global lexical and var/function declarations, collisions and redeclarations
+across separate scripts, direct eval local/global scoping and strictness,
+module binding aliases, indirect live updates, and re-export cycles and
+negative resolution. For this addendum only, Test262's host
+`$262.evalScript(source)` is implemented via Stasis's existing **native
+global classic-script evaluator**, so each cross-script declaration uses
+real global declaration instantiation and guest errors; it is not a
+local direct-eval substitute. Other unsupported host APIs remain skipped
+before execution. The original 408-case and class-field selections
+are unchanged.
