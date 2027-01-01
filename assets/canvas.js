@@ -555,6 +555,8 @@ function base64(bytes){
   }if(s)all.push(s);return all.join('');
 }
 const SURFACE=Symbol('stasis canvas surface'),offscreenStates=new WeakMap(),placeholders=new WeakMap(),htmlContexts=new WeakMap(),bitmapStates=new WeakMap();
+const graphicsFactories=new Map(),graphics=new WeakMap();
+Object.defineProperty(globalThis,'__stasisRegisterSoftwareCanvasContext',{value:(factory,type='webgl')=>{if(!['webgl','webgl2'].includes(type)||graphicsFactories.has(type)||typeof factory!=='function')throw new TypeError('Graphics provider already registered or invalid');graphicsFactories.set(type,factory);}});
 const imageRaster=globalThis.__stasisTakeImageRaster?.();
 const bitmapSecret={},BITMAP_PIXELS=1024*1024;
 function bitmapSize(w,h){checkSize(w,h);if(!w||!h||w*h>BITMAP_PIXELS)throw quota('ImageBitmap dimensions exceed limit');}
@@ -618,7 +620,7 @@ function connectPublisher(canvas,port){
 }
 function publishCanvas(canvas){
   const s=offscreenStates.get(canvas);
-  if(!s||s.detached||!s.port||!canvas._context2d)return;
+  if(!s||s.detached||!s.port||(!canvas._context2d&&!graphics.has(canvas)))return;
   s.dirty=true;if(s.scheduled||s.waiting)return;
   s.scheduled=true;
   enqueue(()=>{
@@ -647,6 +649,7 @@ function bindPlaceholder(canvas,offscreen){
 function isSurface(value){return !!value&&(bitmapStates.has(value)||!!imageRaster?.(value)||value[SURFACE]===true);}
 function surfacePixels(canvas){
   if(offscreenStates.has(canvas))activeOffscreen(canvas);
+  const gl=graphics.get(canvas);if(gl)return gl.sourcePixels();
   const [w,h]=surfaceDimensions(canvas);checkSize(w,h);
   if(!canvas._data||canvas._data.length!==w*h*4)canvas._data=pxArray(w,h,canvas._context2d?canvas._context2d._alpha:true);
   return canvas._data;
@@ -654,7 +657,14 @@ function surfacePixels(canvas){
 function surfaceContext(canvas,type,options={}){
   const offscreen=offscreenStates.has(canvas)?activeOffscreen(canvas):null;
   if(placeholders.has(canvas))throw new DOMException('Canvas is an OffscreenCanvas placeholder','InvalidStateError');
-  if(String(type)!=='2d')return null;
+  type=String(type);if(type==='experimental-webgl')type='webgl';const gl=graphics.get(canvas);
+  if(gl)return gl.type===type?gl.context:null;
+  if(type==='webgl'||type==='webgl2'){
+    const factory=graphicsFactories.get(type);if(!factory||offscreen?.context||htmlContexts.has(canvas)||canvas._context2d)return null;
+    const readSource=source=>{if(source instanceof ImageData)return {w:source.width,h:source.height,data:new Uint8Array(source.data)};if(!isSurface(source))throw new DOMException('Unsupported texture image source','InvalidStateError');const [w,h]=surfaceDimensions(source),pixels=sourcePixels(source);return {w,h,data:new Uint8Array(pixels),bitmap:bitmapStates.has(source)};};
+    const made=factory(canvas,options||{},()=>publishCanvas(canvas),readSource);if(!made)return null;graphics.set(canvas,{...made,type});if(offscreen)offscreen.context=made.context;else htmlContexts.set(canvas,made.context);publishCanvas(canvas);return made.context;
+  }
+  if(type!=='2d')return null;
   if(offscreen?.context)return offscreen.context;
   if(htmlContexts.has(canvas))return htmlContexts.get(canvas);
   if(canvas._context2d)return canvas._context2d;
@@ -662,7 +672,9 @@ function surfaceContext(canvas,type,options={}){
   if(options.colorSpace&&options.colorSpace!=='srgb')throw new DOMException('Only sRGB Canvas is supported','NotSupportedError');
   const ctx=canvas instanceof OffscreenCanvas?new OffscreenCanvasRenderingContext2D(canvas,options):new CanvasRenderingContext2D(canvas,options);canvas._data=pxArray(canvas.width,canvas.height,ctx._alpha);canvas._context2d=ctx;if(offscreen)offscreen.context=ctx;else htmlContexts.set(canvas,ctx);publishCanvas(canvas);return ctx;
 }
+function checkGraphicsResize(canvas,w,h){graphics.get(canvas)?.resize(w,h,false);}
 function resize(canvas){
+  if(graphics.has(canvas)){graphics.get(canvas).resize(canvas.width,canvas.height);publishCanvas(canvas);return;}
   if(canvas._context2d){canvas._data=pxArray(canvas.width,canvas.height,canvas._context2d._alpha);canvas._context2d._resetState();}
   else canvas._data=null;
   publishCanvas(canvas);
@@ -677,9 +689,9 @@ class OffscreenCanvas extends EventTarget {
   constructor(width,height){super();width=Math.trunc(Number(width));height=Math.trunc(Number(height));checkSize(width,height);offscreenStates.set(this,{w:width,h:height,detached:false,port:null,sequence:0,dirty:false,waiting:false,scheduled:false,context:null});this._data=null;this._context2d=null;}
   get [SURFACE](){return true;}
   get width(){const s=offscreenState(this);return s.detached?0:s.w;}
-  set width(v){const s=activeOffscreen(this),w=Math.trunc(Number(v));(s.port?linkSize:checkSize)(w,s.h);s.w=w;resize(this);}
+  set width(v){const s=activeOffscreen(this),w=Math.trunc(Number(v));(s.port?linkSize:checkSize)(w,s.h);checkGraphicsResize(this,w,s.h);s.w=w;resize(this);}
   get height(){const s=offscreenState(this);return s.detached?0:s.h;}
-  set height(v){const s=activeOffscreen(this),h=Math.trunc(Number(v));(s.port?linkSize:checkSize)(s.w,h);s.h=h;resize(this);}
+  set height(v){const s=activeOffscreen(this),h=Math.trunc(Number(v));(s.port?linkSize:checkSize)(s.w,h);checkGraphicsResize(this,s.w,h);s.h=h;resize(this);}
   _pixels(){activeOffscreen(this);return surfacePixels(this);}
   getContext(type,options){activeOffscreen(this);return surfaceContext(this,type,options);}
   async convertToBlob(){activeOffscreen(this);return pngBlob(this);}
@@ -695,11 +707,11 @@ if(typeof StasisHTMLElement!=='undefined'){
     get height(){return dimension(this.getAttribute('height'),150);}
     set height(v){const h=Math.trunc(Number(v));checkSize(this.width,h);this.setAttribute('height',String(h));}
     setAttribute(name,value){const key=String(name).toLowerCase(),changed=key==='width'||key==='height';
-      if(changed&&this._context2d)checkSize(key==='width'?dimension(value,300):this.width,key==='height'?dimension(value,150):this.height);
+      if(changed&&(this._context2d||graphics.has(this))){const w=key==='width'?dimension(value,300):this.width,h=key==='height'?dimension(value,150):this.height;checkSize(w,h);checkGraphicsResize(this,w,h);}
       super.setAttribute(name,value);if(changed&&!placeholders.has(this))resize(this);
     }
     removeAttribute(name){const key=String(name).toLowerCase(),changed=(key==='width'||key==='height')&&this.hasAttribute(key);
-      if(changed&&this._context2d)checkSize(key==='width'?300:this.width,key==='height'?150:this.height);
+      if(changed&&(this._context2d||graphics.has(this))){const w=key==='width'?300:this.width,h=key==='height'?150:this.height;checkSize(w,h);checkGraphicsResize(this,w,h);}
       super.removeAttribute(name);if(changed&&!placeholders.has(this))resize(this);
     }
     _pixels(){return surfacePixels(this);}

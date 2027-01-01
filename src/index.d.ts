@@ -24,6 +24,10 @@ export interface StasisEngine {
   lastFreezeStats: null | { kind: string; bytes: number; dirtyPageCount: number | null; totalPages: number; freezeMs: number };
 }
 export interface EngineOptions {
+  /** Explicit experimental software WebGL2 in main and dedicated worker realms; restore must select same variant. */
+  experimentalSoftwareWebGL2?: boolean;
+  /** Bounded diagnostic trace for opted-in experimental graphics; changes the guest fingerprint. */
+  experimentalSoftwareWebGL2Trace?: boolean;
   host?: Record<string, (...args: unknown[]) => unknown>;
   clock?: () => number;
   base?: Buffer | null;
@@ -209,3 +213,5 @@ export interface NormalizedFontCapture {
 }
 export declare function verifyNormalizedFontCapture(capture:NormalizedFontCapture):{url:string;weight:number;sourceSha256:string;normalizedSha256:string;normalized:Uint8Array};
 export declare function installNormalizedFontCapture(engine:StasisEngine,capture:NormalizedFontCapture,options:{family:string;handle?:string}):{url:string;weight:number;sourceSha256:string;normalizedSha256:string;handle:string};
+
+export declare function enableExperimentalSoftwareWebGL2(engine: StasisEngine): void;

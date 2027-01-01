@@ -193,3 +193,16 @@ fn parent_promise_burst_preserves_rust_eval_and_worker_fifo() {
     let expected:Vec<_>=(0..140).flat_map(|i|[json!([i,"direct"]),json!([i,"microtask"])]).collect();
     assert_eq!(r.eval("events").unwrap(),json!(expected));
 }
+
+#[test]
+fn default_rust_guest_hides_native_raster_in_main_and_worker_across_restore() {
+    let clock:Clock=Arc::new(||100.0);
+    let mut e=create_engine(host_table(vec![]),clock.clone()).unwrap();setup(&mut e);
+    assert_eq!(e.eval("typeof globalThis.__stasisNativeWebGLSampleColor").unwrap(),json!("undefined"));
+    e.eval(r#"__stasisRegisterModules({'./private.js':'postMessage(typeof globalThis.__stasisNativeWebGLSampleColor);onmessage=()=>postMessage(typeof globalThis.__stasisNativeWebGLSampleColor)'},location.href);globalThis.privateValues=[];globalThis.privateWorker=new Worker('./private.js');privateWorker.onmessage=e=>privateValues.push(e.data);"#).unwrap();
+    tick(&mut e,3);assert_eq!(e.eval("privateValues").unwrap(),json!(["undefined"]));
+    e.eval("privateWorker.postMessage('cold')").unwrap();let image=e.snapshot_full();e.dispose();
+    let mut r=restore_engine(&[&image],None,host_table(vec![]),clock).unwrap();tick(&mut r,3);
+    assert_eq!(r.eval("typeof globalThis.__stasisNativeWebGLSampleColor").unwrap(),json!("undefined"));
+    assert_eq!(r.eval("privateValues").unwrap(),json!(["undefined","undefined"]));
+}

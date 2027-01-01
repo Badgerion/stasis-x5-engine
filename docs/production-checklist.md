@@ -32,7 +32,7 @@ API is an explicit follow-up, not a silent pass.
   diagram workflow; do not claim media decoding without a decoder.
 - [x] JS Paint: window relationship and accurate drawing/geometry; preserve
   Excalidraw's strict painted-pixel regression.
-- [ ] Modern 2048: actual gameplay and rendering (WebGL path); distinguish
+- [x] Modern 2048: actual gameplay and rendering (explicit opt-in bounded WebGL2 path); distinguish
   legacy 2048 from current deployment.
 - [x] OpenStreetMap: actual geographic graphical tile rendering and interaction,
   using independently licensed self-rendered coastline fixtures; exact native
@@ -109,6 +109,22 @@ existing capabilities still require corresponding regression gates.
 A focused automation/CDP adapter for Puppeteer/Playwright is a separate
 follow-up to this release checklist, not a prerequisite for the runtime
 feature-level gates.
+
+## Final modern game gate (explicit opt-in)
+
+The original deployed modern 2048 application selected the genuine software
+WebGL2 renderer, loaded its original raw font and eighteen SVG resources,
+transferred its original canvas and painted a real visible 576×576 bitmap.
+The actual ArrowLeft changed both persisted model and rendered pixels; a
+9,016,697-byte full checkpoint preserved the same canvas identity, exact model
+and bitmap in a fresh process. The original ArrowDown then changed both again
+and the displayed score advanced to 4. The bounded native sampler-color
+raster kernel retained exact JS differential pixels across 36 cases; unsupported
+shader plans or active depth/stencil stay on the existing bounded JS path.
+The deliberate third-party analytics denial remains explicit. See [actual
+rendered game proof](software-shader-stage.md). This is a scoped opt-in
+functional gate, not general WebGL2, display-rate performance or default
+browser parity.
 
 ## Release decision
 
