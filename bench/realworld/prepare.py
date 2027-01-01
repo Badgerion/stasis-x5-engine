@@ -6,6 +6,19 @@ import json,subprocess,hashlib,sys
 root=Path(__file__).resolve().parents[2]/"realworld-results"
 root.mkdir(exist_ok=True)
 cases={
+ 'play2048':('https://play2048.co/','broad_play2048.html'),
+ 'sqljs':('https://sql.js.org/examples/GUI/','broad_sqljs.html'),
+ 'sqlite':('https://sqlite.org/fiddle/','broad_sqlite.html'),
+ '2048':('https://gabrielecirulli.github.io/2048/','broad_2048.html'),
+ 'backbone':('https://todomvc.com/examples/backbone/','broad_backbone.html'),
+ 'lit':('https://todomvc.com/examples/lit/dist/','broad_lit.html'),
+ 'jquery':('https://jqueryui.com/resources/demos/datepicker/default.html','broad_jquery.html'),
+ 'codemirror':('https://codemirror.net/5/demo/complete.html','broad_codemirror.html'),
+ 'paint':('https://jspaint.app/','broad_paint.html'),
+ 'osm':('https://www.openstreetmap.org/','broad_osm.html'),
+ 'mermaid':('https://mermaid.live/','broad_mermaid.html'),
+ 'markdown':('https://dillinger.io/','broad_markdown.html'),
+ 'json':('https://jsoneditoronline.org/','broad_json.html'),
  'calc':('https://www.calculator.net/scientific-calculator.html','www_calculator_net_scientific_calculator_html.html'),
  'stopwatch':('https://www.timeanddate.com/stopwatch/','www_timeanddate_com_stopwatch_.html'),
  'react':('https://react.dev/learn/state-a-components-memory','react_dev_learn_state_a_components_memory.html'),
@@ -47,7 +60,7 @@ def download(u,folder):
 def prepare(item):
  name,(url,html)=item
  if not (root/html).exists(): subprocess.run(['curl','--proto','=https','--max-time','30','--max-filesize','8388608','-fsS',url,'-o',str(root/html)],check=True)
- folder=root/name;folder.mkdir(exist_ok=True);p=Page();p.feed((root/html).read_text());base=urljoin(url,p.base or url);host=urlsplit(url).hostname;allowed={host}|({'d26tpo4cm8sb6k.cloudfront.net'} if name=='calc' else {'c.tadst.com'} if name=='stopwatch' else set());entries=[];resources={};omitted=[]
+ folder=root/name;folder.mkdir(exist_ok=True);p=Page();p.feed((root/html).read_text());base=urljoin(url,p.base or url);host=urlsplit(url).hostname;allowed={host}|({'d26tpo4cm8sb6k.cloudfront.net'} if name=='calc' else {'c.tadst.com'} if name=='stopwatch' else {'code.jquery.com'} if name=='jquery' else {'cdnjs.cloudflare.com'} if name=='sqljs' else set());entries=[];resources={};omitted=[]
  for s in p.scripts:
   a=s['attrs'];t=(a.get('type') or '').lower();src=urljoin(base,a['src']) if a.get('src') else None
   if t not in ('','text/javascript','application/javascript','module') or 'nomodule' in a:
