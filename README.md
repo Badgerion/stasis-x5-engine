@@ -110,6 +110,14 @@ remains only as a reference. See the WASM package section below. Native ESM and 
 are available from both hosts; a tested Node → Rust → Node transfer preserves
 module bindings, a pending request, DOM and event listeners.
 
+## Production web-platform roadmap
+
+See the [six-milestone production roadmap](docs/production-web-platform-roadmap.md)
+for upstream conformance, network identity, graphics/media, permissions/security,
+independent top-sites verification and release gates. The earlier
+[upstream-first checklist](docs/upstream-compatibility-checklist.md) retains its
+remaining fixture-gated tests. The roadmap tracks targets, not claimed parity.
+
 ## Release-blocker stabilization
 
 The engine now includes bounded QuickJS/WASM execution, trap-safe pool
