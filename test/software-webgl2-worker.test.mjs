@@ -25,3 +25,23 @@ test('actual transferred ImageBitmap becomes a real worker WebGL2 texture, not m
   for(let i=0;i<24;i++)e.tick();assert.deepEqual(e.eval('result'),{pixel:[255,0,0,255],error:0,bitmapClosed:true,bad:1282});assert.deepEqual(e.eval('cx.drawImage(html,0,0);[...cx.getImageData(1,1,1,1).data]'),[255,0,0,255]);assert.equal(e.eval('bitmap.width'),0);
  }finally{e.dispose();}
 });
+
+test('graphics extension is engine-only, ordinary worker byte cap unchanged and no frame authority expansion',async()=>{
+ for(const graphics of [false,true]){
+  const e=await createEngine({pool:false,clock:()=>0,experimentalSoftwareWebGL2:graphics});
+  try{
+   const base='https://gl.example/app';e.runScripts([],base);
+   assert.equal(e.eval("typeof __stasisNativeInstallGraphicsSource"),'undefined');
+   assert.throws(()=>e.eval("__stasisNativeWorkerCreate('https://gl.example/oversized.js','',' '.repeat(256*1024+1),false)"),/worker source exceeds limits/);
+   const workerSource="postMessage([typeof WebGL2RenderingContext,typeof __stasisNativeInstallGraphicsSource,typeof __stasisNativeWebGLSampleColor]);";
+   e.registerModules({'https://gl.example/scope.js':workerSource},base);
+   e.eval("globalThis.result=null;globalThis.w=new Worker('scope.js');w.onmessage=e=>result=e.data;const f=document.createElement('iframe');f.setAttribute('sandbox','allow-scripts');f.srcdoc='<p>scope</p>';document.body.append(f)");
+   for(let i=0;i<10;i++)e.tick();
+   assert.deepEqual(e.eval('result'),[graphics?'function':'undefined','undefined','undefined']);
+   const id=e.eval('__stasisFrameIds()[0].id');
+   e.evalFrame(id,`globalThis.result=null;const b=URL.createObjectURL(new Blob([${JSON.stringify(workerSource)}]));globalThis.w=new Worker(b);w.onmessage=e=>result=e.data;`);
+   for(let i=0;i<10;i++)e.tick();
+   assert.deepEqual(e.evalFrame(id,'result'),['undefined','undefined','undefined']);
+  }finally{e.dispose();}
+ }
+});

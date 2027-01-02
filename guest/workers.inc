@@ -12,6 +12,7 @@
 #define WORKER_TRANSFER_MAX 64
 #define WORKER_SOURCE_MAX (8u * 1024 * 1024)
 #define WORKER_BOOTSTRAP_MAX (256u * 1024)
+#define WORKER_GRAPHICS_SOURCE_MAX (256u * 1024) /* immutable host-selected graphics profile */
 #define WORKER_INTL_SOURCE_MAX (1024u * 1024) /* engine-only immutable generated Intl source */
 #define FRAME_WORKER_CAPTURE_MAX (16u * 1024 * 1024)
 #define FRAME_WORKER_CAPTURE_GUEST (32u * 1024 * 1024)
@@ -73,6 +74,28 @@ static JSValue worker_install_intl_source(JSContext *c,JSValueConst t,int argc,J
     if(!copy){JS_FreeCString(c,source);return JS_ThrowOutOfMemory(c);}
     memcpy(copy,source,len);copy[len]=0;JS_FreeCString(c,source);
     worker_intl_source=copy;worker_intl_source_len=len;
+    return JS_UNDEFINED;
+}
+
+/* One immutable optional engine-owned graphics source, installed only during
+   the host-selected main bootstrap. No worker/frame may enroll or replace it.
+   The ordinary worker bootstrap byte limit is unchanged. */
+static char *worker_graphics_source;
+static size_t worker_graphics_source_len;
+static JSValue worker_install_graphics_source(JSContext *c,JSValueConst t,int argc,JSValueConst *argv)
+{
+    (void)t;
+    if(c!=ctx || worker_graphics_source || worker_seq || argc!=1 || !JS_IsString(argv[0]))
+        return JS_ThrowTypeError(c,"graphics source initialization is engine-only");
+    size_t len=0;const char *source=JS_ToCStringLen(c,&len,argv[0]);
+    if(!source)return JS_EXCEPTION;
+    if(!len||len>WORKER_GRAPHICS_SOURCE_MAX||memchr(source,0,len)){
+        JS_FreeCString(c,source);return JS_ThrowRangeError(c,"graphics source exceeds limit");
+    }
+    char *copy=malloc(len+1);
+    if(!copy){JS_FreeCString(c,source);return JS_ThrowOutOfMemory(c);}
+    memcpy(copy,source,len);copy[len]=0;JS_FreeCString(c,source);
+    worker_graphics_source=copy;worker_graphics_source_len=len;
     return JS_UNDEFINED;
 }
 
@@ -1150,6 +1173,22 @@ static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSV
         JS_FreeValue(child,tail);
     }
     if(!frame){
+        /* Opt-in graphics are a separate trusted parse/evaluation so growth
+           of the immutable implementation cannot expand arbitrary bootstrap
+           admission, or duplicate its source for every worker. Frame-owned
+           workers retain their previous non-graphics scope. */
+        if(!owner && worker_graphics_source){
+            worker_enter_child(owner);
+            JSValue graphics=JS_Eval(child,worker_graphics_source,worker_graphics_source_len,"<stasis-worker-graphics>",JS_EVAL_TYPE_GLOBAL);
+            worker_leave_child(owner);
+            if(JS_IsException(graphics)){worker_clear_exception(child);w->closed=1;worker_reap_closed();return JS_ThrowTypeError(c,"worker graphics bootstrap failed");}
+            JS_FreeValue(child,graphics);
+        }
+        JSValue child_global=JS_GetGlobalObject(child);
+        JSAtom sample=JS_NewAtom(child,"__stasisNativeWebGLSampleColor");
+        int removed=JS_DeleteProperty(child,child_global,sample,0);
+        JS_FreeAtom(child,sample);JS_FreeValue(child,child_global);
+        if(removed<0){worker_clear_exception(child);w->closed=1;worker_reap_closed();return JS_ThrowTypeError(c,"worker graphics capability cleanup failed");}
         if(!worker_intl_source){w->closed=1;worker_reap_closed();return JS_ThrowTypeError(c,"worker Intl source unavailable");}
         worker_enter_child(owner);
         JSValue intl=JS_Eval(child,worker_intl_source,worker_intl_source_len,"<stasis-worker-intl>",JS_EVAL_TYPE_GLOBAL);
@@ -1284,6 +1323,8 @@ static void install_worker_main_api(JSContext *c, JSValue global)
     worker_def(c,global,"__stasisNativePortPost",port_post,4);
     JS_DefinePropertyValueStr(c,global,"__stasisNativeInstallIntlSource",
         JS_NewCFunction(c,worker_install_intl_source,"__stasisNativeInstallIntlSource",1),JS_PROP_CONFIGURABLE);
+    JS_DefinePropertyValueStr(c,global,"__stasisNativeInstallGraphicsSource",
+        JS_NewCFunction(c,worker_install_graphics_source,"__stasisNativeInstallGraphicsSource",1),JS_PROP_CONFIGURABLE);
     worker_def(c,global,"__stasisNativeWorkerCreate",worker_main_create,4);
     worker_def(c,global,"__stasisNativeFrameCreate",frame_main_create,6);
     worker_def(c,global,"__stasisNativeWorkerSend",worker_main_send,4);

@@ -5,8 +5,9 @@
   // Optional source comes only from the host-selected immutable bootstrap
   // variant, is captured before application scripts, and never exposed to
   // page/frame code as a worker bootstrap injection API.
-  const experimentalGraphicsBootstrap=typeof globalThis.__stasisDedicatedGraphicsBootstrap==='string'?globalThis.__stasisDedicatedGraphicsBootstrap:'';
+  if(typeof globalThis.__stasisDedicatedGraphicsBootstrap==='string'&&globalThis.__stasisDedicatedGraphicsBootstrap)globalThis.__stasisNativeInstallGraphicsSource(globalThis.__stasisDedicatedGraphicsBootstrap);
   delete globalThis.__stasisDedicatedGraphicsBootstrap;
+  delete globalThis.__stasisNativeInstallGraphicsSource;
   const traceGraphics=globalThis.__stasisGraphicsTraceEnabled===true;
   if(traceGraphics)globalThis.__stasisGraphicsTraceLog=[];
   function makeCloneCodec(canvasHooks) {
@@ -717,7 +718,7 @@
   }
   return pump;
   }
-  const pump=installDedicatedWorkers(codec,bootstrapCode+experimentalGraphicsBootstrap+'\n;delete globalThis.__stasisNativeWebGLSampleColor;',canonical,docAddress,url=>sameOrigin(url,docAddress()),sourceGateway,()=>true,traceGraphics,__stasisCryptoRealm.isTrusted);
+  const pump=installDedicatedWorkers(codec,bootstrapCode,canonical,docAddress,url=>sameOrigin(url,docAddress()),sourceGateway,()=>true,traceGraphics,__stasisCryptoRealm.isTrusted);
   Object.defineProperty(globalThis,'__stasisPumpWorkers',{value:()=>pump()});
   // No timer flood and no concurrent callbacks: host only invokes this
   // through a fresh eval/checkpoint when native queues are under pressure.

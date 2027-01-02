@@ -46,6 +46,15 @@ if(chunksReplay){
    chunkSources.set('https://www.figma.com/webpack-artifacts/assets/'+name,{source:bytes.toString('utf8'),sha256:digest});
  }
 }
+const importShimReplay=process.env.STASIS_FIGMA_IMPORT_SHIM_REPLAY==='1';
+const importShimURL='https://static.figma.com/fullscreen/5f1fc19880ac1cdc3828da08f977f93e36abfac8/import/import.shim.js';
+if(importShimReplay){
+ if(!chunksReplay)throw Error('Import shim replay requires all immutable prerequisites');
+ const bytes=fs.readFileSync(path.join(d,'import-shim.decoded'));
+ const digest='e98943125c1c341297ae743bd37374fa3d679294e28774c7bf49119aa00accdd';
+ if(bytes.length!==3983||sha(bytes)!==digest)throw Error('Immutable import shim capture mismatch');
+ chunkSources.set(importShimURL,{source:bytes.toString('utf8'),sha256:digest});
+}
 const rendererReplay=process.env.STASIS_FIGMA_RENDERER_WASM_REPLAY==='1';
 const rendererURL='https://static.figma.com/fullscreen/e3338e0f8200840f25d8a19296c2c008ddfb5127/prototype-lib/compiled_wasm.wasm';
 const rendererSha='825d70ac2362a4942c6cb2dea7c4eda1bc0df2b46f2f01702f51b5fccfcc9e7d';
@@ -63,7 +72,7 @@ if(rendererReplay){
  if(!Number.isInteger(rendererMemoryMiB)||rendererMemoryMiB<768||rendererMemoryMiB>1536)throw Error('Renderer replay requires explicit 768–1536 MiB outer guest admission');
 }
 function publicStaticModule(u){
- if(publicGlueCandidates.includes(u))return u;
+ if(publicGlueCandidates.includes(u)||(importShimReplay&&u===importShimURL))return u;
  if(/^https:\/\/www\.figma\.com\/webpack-artifacts\/assets\/[A-Za-z0-9_-]+-[a-f0-9]{16}\.min\.js$/.test(u))return u;
  return null;
 }
@@ -71,7 +80,7 @@ function publicStaticModule(u){
 // The diagnostic grants no external socket authority. Report attempts
 // using only protocol, known public parent domain, route shape and counts.
 function classifyAttempt(value){
- try{const u=new URL(value),domain=u.hostname==='figma.com'||u.hostname.endsWith('.figma.com')?'figma.com':u.hostname==='figma.net'||u.hostname.endsWith('.figma.net')?'figma.net':'[other-host]',known=new Set(['ws','websocket','socket','multiplayer','api','sync','connect']);return {scheme:u.protocol,domain,route:u.pathname.split('/').map(p=>!p?'':known.has(p.toLowerCase())?p.toLowerCase():'[segment]').join('/'),queryCount:[...u.searchParams].length};}catch{return {scheme:'invalid',domain:'[redacted]',route:'[redacted]',queryCount:0};}
+ try{const u=new URL(value),domain=u.hostname==='figma.com'||u.hostname.endsWith('.figma.com')?'figma.com':u.hostname==='figma.net'||u.hostname.endsWith('.figma.net')?'figma.net':'[other-host]',known=new Set(['ws','websocket','socket','multiplayer','api','sync','connect','webpack-artifacts','assets','fullscreen','prototype-lib','fullscreen-wasm','render-worker-wasm','compiled_wasm.js','compiled_wasm.wasm','proto','prototype','file','files','design','document','session','token','user','users','embed','preview','bootstrap','render','shapes','file_data','file-data','file_version','file-version','logging','analytics','goals','flags','datadog','statsig','launchdarkly','font','fonts','static','cdn','wasm']);return {scheme:u.protocol,domain,route:u.pathname.split('/').map(p=>!p?'':known.has(p.toLowerCase())?p.toLowerCase():'[segment]').join('/'),queryCount:[...u.searchParams].length,publicImmutableFullscreen: /^https:\/\/static\.figma\.com\/fullscreen\/[a-f0-9]{40}\/[A-Za-z0-9_-]{1,50}\/[A-Za-z0-9_.-]{1,80}\.js$/.test(value)?value:null,publicImmutableChunk: /^https:\/\/www\.figma\.com\/webpack-artifacts\/assets\/[A-Za-z0-9_-]+-[a-f0-9]{16}\.min\.js$/.test(value)?value:null,staticFileType:/\.(js|wasm|json|png|svg|woff2?)$/.exec(u.pathname)?.[1]||null};}catch{return {scheme:'invalid',domain:'[redacted]',route:'[redacted]',queryCount:0};}
 }
 function protect(value){return socketDiagnostic?String(value).replace(/(?:wss?|https?):\/\/[^\s'"<>]+/gi,raw=>{if(m.assets[raw]||raw===url)return raw;const stackFrame=/^(https:\/\/www\.figma\.com\/webpack-artifacts\/assets\/[A-Za-z0-9._-]+\.js)(?::[0-9]+){1,2}[),;]?$/.exec(raw);if(stackFrame&&m.assets[stackFrame[1]])return raw;const u=classifyAttempt(raw);return `${u.scheme}//${u.domain}${u.route}[query-count:${u.queryCount}]`; }):String(value);}
 const report={engine:'actual packaged WASM',url,pid:process.pid,steps:[],scripts:[],moduleRequests:[],network:[],sockets:[],socketDiagnostic,traceActual,inlineOnly,dictionaryReplay,glueReplay,chunksReplay,rendererReplay,rendererMemoryMiB,capturedRendererCompletions:[],capturedDictionaryCompletions:[],outcome:'NOT_PROVEN'};
@@ -88,7 +97,7 @@ function installTrace(){
  // Observe but never alter the real classic script and fetch outcomes. Only
  // exact literal anonymous static WASM artifacts in the original HTML may
  // enter a local capture candidate list. No other full URL or session data.
- e.eval(`(()=>{const candidates=new Set(${JSON.stringify(publicWasmCandidates)});globalThis.__figmaClassicErrors=[];globalThis.__figmaStaticWasmAttempts=[];globalThis.__figmaWasmCalls=[];
+ e.eval(`(()=>{const candidates=new Set(${JSON.stringify(publicWasmCandidates)});globalThis.__figmaClassicErrors=[];globalThis.__figmaStaticWasmAttempts=[];globalThis.__figmaWasmCalls=[];globalThis.__figmaWasmSettled=[];
  const wasm=globalThis.WebAssembly;
  for(const key of ['compile','compileStreaming','instantiate','instantiateStreaming']){
   const d=Object.getOwnPropertyDescriptor(wasm,key);
@@ -104,12 +113,14 @@ function installTrace(){
       }}catch(_){}
       __figmaWasmCalls.push({method:key,argc:args.length,inputType:typeof args[0],importNamespaceCount,namespaceAEntryCount});
     }
-    return Reflect.apply(target,self,args);
+    const result=Reflect.apply(target,self,args);
+    if(result&&typeof result.then==='function')Promise.prototype.then.call(result,value=>{try{__figmaWasmSettled.push({method:key,state:"fulfilled",exportCount:value instanceof WebAssembly.Module?WebAssembly.Module.exports(value).length:value instanceof WebAssembly.Instance?Object.keys(value.exports).length:value?.instance instanceof WebAssembly.Instance?Object.keys(value.instance.exports).length:null});}catch(err){__figmaWasmSettled.push({method:key,state:"observer-error",reason:String(err)});}},error=>{__figmaWasmSettled.push({method:key,state:"rejected",reason:String(error).slice(0,300)});});
+    return result;
   }})});
  }
  const originalClassic=__stasisEvalClassicSource,originalFetch=globalThis.fetch;globalThis.__stasisEvalClassicSource=function(...args){try{return Reflect.apply(originalClassic,this,args)}catch(err){if(__figmaClassicErrors.length<30)__figmaClassicErrors.push({filename:String(args[1]||''),error:String(err),stack:String(err.stack||'').slice(0,3000)});throw err}};globalThis.fetch=function(...args){const arg=args[0];try{const u=typeof arg==='string'?arg:arg instanceof URL?arg.href:arg instanceof Request?arg.url:null;if(candidates.has(u)&&__figmaStaticWasmAttempts.length<8)__figmaStaticWasmAttempts.push(u)}catch(_){}return Reflect.apply(originalFetch,this,args)};})()`);
 }
-function readTrace(){if(traceActual&&e){report.classicErrors=e.eval('globalThis.__figmaClassicErrors||[]').map(x=>({filename:protect(x.filename),error:protect(x.error),stack:protect(x.stack)}));report.staticWasmAttempts=e.eval('globalThis.__figmaStaticWasmAttempts||[]').filter(u=>publicWasmCandidates.includes(u));report.rendererBoundary=e.eval(`(()=>{const p=globalThis.FULLSCREEN_PRELOADS,keys=['compiledWasm','wasmResponse','compileWasmStart','compileWasmEndPromise','js'];return {glueFactory:typeof globalThis.executeFullscreenEmscriptenCode,preloadFields:keys.filter(k=>p&&Object.prototype.hasOwnProperty.call(p,k)),wasmCalls:globalThis.__figmaWasmCalls||[]}})()`);}}
+function readTrace(){if(traceActual&&e){report.classicErrors=e.eval('globalThis.__figmaClassicErrors||[]').map(x=>({filename:protect(x.filename),error:protect(x.error),stack:protect(x.stack)}));report.staticWasmAttempts=e.eval('globalThis.__figmaStaticWasmAttempts||[]').filter(u=>publicWasmCandidates.includes(u));report.rendererBoundary=e.eval(`(()=>{const p=globalThis.FULLSCREEN_PRELOADS,keys=['compiledWasm','wasmResponse','compileWasmStart','compileWasmEndPromise','js'];return {glueFactory:typeof globalThis.executeFullscreenEmscriptenCode,preloadFields:keys.filter(k=>p&&Object.prototype.hasOwnProperty.call(p,k)),wasmCalls:globalThis.__figmaWasmCalls||[],wasmSettled:globalThis.__figmaWasmSettled||[]}})()`);}}
 function drainSockets(){
  if(!wsPolicy)return;
  const raw=e.eval('globalThis.__stasisWebSocketPending()');
@@ -142,7 +153,7 @@ try{
   const deferred=m.entries.filter(x=>x.deferred);
   for(const entry of deferred){run([entry]);pump(1)}
   e.eval("document.dispatchEvent(new Event('DOMContentLoaded',{bubbles:true}));document.readyState='complete';window.dispatchEvent(new Event('load'))");
-  pump(20);report.after=inspect();}
+  pump(40);report.after=inspect();}
  }
 }catch(x){report.fatal=protect(x).slice(0,1000);process.exitCode=1}
 finally{try{report.final=inspect();readTrace();report.guestBytes=e._inst?.memory?.buffer?.byteLength??null}catch{}e?.dispose();fs.writeFileSync(path.join(d,socketDiagnostic?(rendererReplay?'renderer-replay.json':chunksReplay?'chunks-replay.json':glueReplay?'glue-replay.json':dictionaryReplay?'dictionary-replay.json':inlineOnly?'ws-inline.json':traceActual?'ws-stack.json':'ws-boot.json'):'boot.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report))}

@@ -129,3 +129,26 @@ independent source checkout's full pre-phase test had two unrelated
 failures: the reproduced pre-phase boot-memory regression, now corrected
 and verified, and a missing Preact node_modules fixture. All actual
 timing tests and the 100-cycle DOM identity test in that run passed.
+
+## Trusted timer-admission serialization
+
+The stage-four worker authority regression deliberately installs
+`Array.prototype.toJSON` to forge a native callback's arguments. This exposed
+a separate path: the admitted timer-ID array was serialized with the page's
+inherited hook, causing the trusted host tick to reject its batch. The
+admission record and its genuine Array now have null prototypes; the latter
+uses the bootstrap-captured `Object.setPrototypeOf`. Native eval and error
+envelopes also use null prototypes, so an inherited `Object.prototype.toJSON`
+cannot replace the host transport envelope. Node and Rust retain the same
+bounded 16-ID validation, per-task checkpoints, ordering and clock cutoff.
+Application values retain ordinary JSON serialization semantics.
+
+Exact guest SHA-256 `0accfb509dfc353d8961a936a74b52f93166e74066745785cffc9fc1197dbb04`,
+bootstrap `c5b4dec3a466aeee657e687c5f912ceace88d2c35df72cee7e2aaa4981017a7a`.
+Five focused Node tests passed, including the unmodified cross-origin classic
+worker authority test and a new regression with both Array and Object
+prototype hooks across microtasks and cold restoration. The two budget gates
+also passed: explicit 16 MiB capped startup and the original three-tenant
+frame-worker pool (all 16 MiB, retained 16 MiB, six hits).
+All four native Rust timer checkpoint tests passed, including the new
+prototype-poisoning regression, on an isolated release target.
