@@ -130,15 +130,30 @@ function imageSettings(settings){
   if(settings?.colorSpace&&settings.colorSpace!=='srgb')throw new DOMException('Only sRGB Canvas is supported','NotSupportedError');
   if(settings?.pixelFormat&&settings.pixelFormat!=='rgba-unorm8')throw new DOMException('Only 8-bit RGBA is supported','NotSupportedError');
 }
+// ImageData has private, realm-owned state, not enumerable wrapper fields.
+const imageDataStates=new WeakMap();
+const typedArrayProto=Object.getPrototypeOf(Uint8ClampedArray.prototype);
+const imageArrayTag=Object.getOwnPropertyDescriptor(typedArrayProto,Symbol.toStringTag).get;
+const imageArrayLength=Object.getOwnPropertyDescriptor(typedArrayProto,'length').get;
+function isImageArray(value){return imageArrayTag.call(value)==='Uint8ClampedArray';}
+function imageDataState(value){const state=imageDataStates.get(value);if(!state)throw new TypeError('Illegal ImageData invocation');return state;}
+function readableImageData(value){
+  const state=imageDataState(value);
+  if(imageArrayLength.call(state.pixels)!==state.w*state.h*4)throw new DOMException('Detached or resized ImageData pixels','DataCloneError');
+  return state;
+}
 class ImageData {
   constructor(a,b,c,d){
-    if(a instanceof Uint8ClampedArray&&c&&typeof c==='object'){d=c;c=undefined;}
-    imageSettings(a instanceof Uint8ClampedArray?d:c);
-    if(a instanceof Uint8ClampedArray){const w=Number(b),h=c===undefined?a.length/(w*4):Number(c);if(!w||!h||a.length!==w*h*4)throw new DOMException('Invalid ImageData dimensions','IndexSizeError');checkSize(w,h);this._data=a;this._width=w;this._height=h;}
-    else{const w=Number(a),h=Number(b);if(!w||!h)throw new DOMException('Invalid ImageData dimensions','IndexSizeError');checkSize(w,h);this._data=pxArray(w,h);this._width=w;this._height=h;}
+    const array=isImageArray(a);
+    if(array&&c&&typeof c==='object'){d=c;c=undefined;}
+    imageSettings(array?d:c);
+    if(array){const w=Number(b),length=imageArrayLength.call(a),h=c===undefined?length/(w*4):Number(c);if(!w||!h||length!==w*h*4)throw new DOMException('Invalid ImageData dimensions','IndexSizeError');checkSize(w,h);imageDataStates.set(this,{pixels:a,w,h});}
+    else{const w=Number(a),h=Number(b);if(!w||!h)throw new DOMException('Invalid ImageData dimensions','IndexSizeError');checkSize(w,h);imageDataStates.set(this,{pixels:pxArray(w,h),w,h});}
   }
-  get data(){return this._data}get width(){return this._width}get height(){return this._height}get colorSpace(){return 'srgb'}
+  get data(){return imageDataState(this).pixels}get width(){return imageDataState(this).w}get height(){return imageDataState(this).h}get colorSpace(){imageDataState(this);return 'srgb'}
+  get pixelFormat(){imageDataState(this);return 'rgba-unorm8'}
 }
+Object.defineProperty(ImageData.prototype,Symbol.toStringTag,{value:'ImageData',configurable:true});
 class PathData {
   constructor(other){this.parts=other?other.parts.map(x=>({points:x.points.map(p=>p.slice()),closed:x.closed})):[];this.count=this.parts.reduce((n,p)=>n+p.points.length,0);}
   current(){return this.parts.at(-1);}
@@ -736,6 +751,12 @@ globalThis.DOMMatrix=DOMMatrix;
 // not exposed to application code as a way to get at the private port.
 return {
   configureChannels,
+  isImageData:value=>imageDataStates.has(value),
+  readImageData(value){const s=readableImageData(value);return {w:s.w,h:s.h,pixels:s.pixels};},
+  adoptImageData(w,h,pixels){
+    if(!isImageArray(pixels)||!Number.isSafeInteger(w)||!Number.isSafeInteger(h)||w<=0||h<=0||imageArrayLength.call(pixels)!==w*h*4)throw new DOMException('Invalid ImageData clone pixels','DataCloneError');
+    return new ImageData(pixels,w,h);
+  },
   isBitmap:value=>bitmapStates.has(value),
   readBitmap(value){const s=bitmapState(value);return {w:s.w,h:s.h,pixels:s.pixels};},
   closeBitmap:detachBitmap,

@@ -40,9 +40,17 @@
       const value=Array.isArray(option)?option:option?.transfer;
       const buffers=[],ports=[],handles=[],canvases=[],hidden=[],bitmaps=[],result={buffers,ports,handles,canvases,hidden,bitmaps};
       if(value===undefined||value===null)return result;
-      const seen=new Set();
+      // WebIDL sequence<object> conversion precedes transferable validation.
+      // Reject primitives before committing any port or buffer transfer.
+      const items=[];
       for(const item of value){
-        if(seen.size>=64||seen.has(item))throw bad('Transfer list must contain distinct transferable objects');
+        if(item===null||(typeof item!=='object'&&typeof item!=='function'))throw new TypeError('Transfer list elements must be objects');
+        if(items.length>=64)throw bad('Transfer list exceeds capacity');
+        items.push(item);
+      }
+      const seen=new Set();
+      for(const item of items){
+        if(seen.has(item))throw bad('Transfer list must contain distinct transferable objects');
         seen.add(item);
         if(cls(item)===bufferClass)buffers.push(item);
         else if(canvasHooks?.isBitmap(item)){const info=canvasHooks.readBitmap(item);buffers.push(info.pixels.buffer);bitmaps.push({value:item,...info});}
@@ -55,12 +63,20 @@
       return result;
     }
     function encode(value,transferPorts=[],transferCanvases=[],hidden=[]) {
-      const refs=new Map(), nodes=[], pending=[];
+      const refs=new Map(), nodes=[], pending=[],imageData=[];
       let properties=0;
       function ref(v) {
         if(v===null || typeof v==='undefined'||typeof v==='boolean'||typeof v==='number'||typeof v==='string'||typeof v==='bigint') return [0,v];
         if(typeof v!=='object' || (domNode && v instanceof domNode)) throw bad('Value cannot be structured-cloned');
         if(refs.has(v))return [1,refs.get(v)];
+        if(canvasHooks?.isImageData(v)){
+          const info=canvasHooks.readImageData(v);
+          if(nodes.length>=MAX_NODES)throw bad('Structured-clone graph exceeds node limit');
+          const index=nodes.length;refs.set(v,index);nodes.push(null);
+          nodes[index]=['imagedata',info.w,info.h,ref(info.pixels)];
+          imageData.push({value:v,...info});
+          return [1,index];
+        }
         if(canvasHooks?.isBitmap(v)){
           const info=canvasHooks.readBitmap(v);
           if(nodes.length>=MAX_NODES)throw bad('Structured-clone graph exceeds node limit');
@@ -141,6 +157,10 @@
           if(refs.get(info[0])!==desc[2][1]||info[1]!==desc[3]||info[2]!==desc[4])throw bad('View changed during structured clone');
         }
       }
+      for(const item of imageData){
+        const current=canvasHooks.readImageData(item.value);
+        if(current.pixels!==item.pixels||current.w!==item.w||current.h!==item.h)throw bad('ImageData changed during structured clone');
+      }
       return [root,nodes,hidden];
     }
     function decode(graph,ports=[]) {
@@ -169,7 +189,7 @@
           case 'date':out[i]=new Date(n[1]);break;
           case 'regex':out[i]=new RegExp(n[1],n[2]);break;
           case 'buffer':if(cls(n[1])!==bufferClass)throw bad('Invalid buffer');out[i]=n[1];break;
-          case 'view':break;
+          case 'view':case 'imagedata':break;
           case 'map':out[i]=new Map();break;
           case 'set':out[i]=new Set();break;
           case 'error':{const constructors={Error,TypeError,RangeError,ReferenceError,SyntaxError,URIError,EvalError};const ctor=Object.prototype.hasOwnProperty.call(constructors,n[1])?constructors[n[1]]:Error;out[i]=new ctor(n[2]);if(n[3]!==null)define(out[i],'stack',{value:n[3],writable:true,configurable:true});break;}
@@ -181,6 +201,13 @@
         const n=nodes[i], buffer=val(n[2]); if(cls(buffer)!==bufferClass)throw bad('Invalid view buffer');
         const ctor=n[1]==='DataView'?DataView:typedByName.get(n[1]);
         if(!ctor)throw bad('Invalid typed view');out[i]=n[4]===undefined?new ctor(buffer,n[3]):new ctor(buffer,n[3],n[4]);
+      }
+      // ImageData uses a reference to the same decoded typed view, so graph
+      // aliases (including its backing buffer) retain their identity.
+      for(let i=0;i<nodes.length;i++)if(nodes[i][0]==='imagedata'){
+        const n=nodes[i];
+        if(!canvasHooks||n.length!==4)throw bad('ImageData support unavailable or invalid clone node');
+        out[i]=canvasHooks.adoptImageData(n[1],n[2],val(n[3]));
       }
       let properties=0;
       for(let i=0;i<nodes.length;i++) {
@@ -373,6 +400,7 @@
     class MessageEvent extends Event {
       constructor(type,opts={}){super(type,opts);this.data=Object.prototype.hasOwnProperty.call(opts,'data')?opts.data:null;this.origin=opts.origin||'';this.lastEventId='';this.source=null;this.ports=opts.ports||Object.freeze([]);}
     }
+    Object.defineProperty(MessageEvent.prototype,Symbol.toStringTag,{value:'MessageEvent',configurable:true});
     class ErrorEvent extends Event {
       constructor(type,opts={}){super(type,opts);this.message=String(opts.message||'');this.filename=String(opts.filename||'');this.lineno=0;this.colno=0;this.error=opts.error??null;}
     }
@@ -551,6 +579,7 @@
   class MessageEvent extends Event {
     constructor(type,opts={}){super(type,opts);this.data=Object.prototype.hasOwnProperty.call(opts,'data')?opts.data:null;this.origin=opts.origin||'';this.source=null;this.ports=opts.ports||Object.freeze([]);this.lastEventId='';}
   }
+  Object.defineProperty(MessageEvent.prototype,Symbol.toStringTag,{value:'MessageEvent',configurable:true});
   class ErrorEvent extends Event {
     constructor(type,opts={}){super(type,opts);this.message=String(opts.message||'');this.filename=String(opts.filename||'');this.lineno=0;this.colno=0;this.error=opts.error??null;}
   }
@@ -836,6 +865,7 @@
         constructor(type,options={}){super(type,options);this.data=Object.prototype.hasOwnProperty.call(options,'data')?options.data:null;this.origin=options.origin||'';this.source=options.source||null;this.ports=options.ports||Object.freeze([]);this.lastEventId='';}
       }
       globalThis.MessageEvent=MessageEvent;
+      Object.defineProperty(MessageEvent.prototype,Symbol.toStringTag,{value:'MessageEvent',configurable:true});
       class ErrorEvent extends Event {
         constructor(type,options={}){super(type,options);this.message=String(options.message||'');this.filename=String(options.filename||'');this.lineno=0;this.colno=0;this.error=options.error??null;}
       }
