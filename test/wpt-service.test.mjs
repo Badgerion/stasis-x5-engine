@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {serviceURL,serviceDocumentURL,serviceClassification,requestService,workerImportReferences,Prerequisite} from '../bench/conformance/wpt-service.mjs';
+import {serviceURL,serviceDocumentURL,serviceClassification,requestService,workerImportReferences,staticFramePlan,Prerequisite} from '../bench/conformance/wpt-service.mjs';
 test('WPT service transport accepts only named test domains and fixed HTTP(S) ports',async()=>{
  assert.equal(serviceURL('https://www1.not-web-platform.test:8443/a?b=1#x').href,'https://www1.not-web-platform.test:8443/a?b=1');
  for(const url of ['http://127.0.0.1:8000/','https://web-platform.test.evil.example:8443/','http://web-platform.test:80/','https://user@web-platform.test:8443/','file:///etc/passwd','http://web-platform.test:8443/']){
@@ -13,6 +13,7 @@ test('service admits window and classic dedicated-worker wrappers but not other 
  assert.equal(serviceClassification(c('fetch/a.sub.any.js','fetch/a.sub.any.html?x=y')).mode,'service-window');
  assert.equal(serviceDocumentURL(c('fetch/a.https.any.js','fetch/a.https.any.html')),'https://web-platform.test:8443/fetch/a.https.any.html');
  assert.equal(serviceClassification(c('a.any.js','a.any.worker.html?variant')).mode,'service-worker');
+ assert.equal(serviceClassification(c('a.worker.js','a.worker.html')).mode,'service-worker');
  for(const x of [c('a.any.js','a.any.worker-module.html'),c('a.any.js','a.any.sharedworker.html'),c('a.h2.any.js','a.h2.any.html'),c('a.html','a.html?pipe=header(foo,bar)'),c('a.html','a.html','reftest')])assert.ok(serviceClassification(x).reason);
 });
 
@@ -36,4 +37,12 @@ test('worker graph admits only bounded literal import references',()=>{
  assert.deepEqual(workerImportReferences('test(() => {}, "actual test");'),[]);
  for(const code of ['importScripts(name)','importScripts("a.js" + "b.js")','const f=importScripts; f("a.js")','importScripts("a\\u002ejs")'])
   assert.throws(()=>workerImportReferences(code),Prerequisite,code);
+});
+
+test('static frame plans admit only HTTPS cross-origin or opaque frames without new authority',()=>{
+ const base='https://web-platform.test:8443/test.html';
+ assert.deepEqual(staticFramePlan('<iframe sandbox="allow-scripts" src="child.html"></iframe><iframe src="https://www.web-platform.test:8443/frame.html"></iframe><iframe sandbox srcdoc="&lt;p&gt;hello&lt;/p&gt;"></iframe>',base),
+ [{inline:false,url:'https://web-platform.test:8443/child.html'},{inline:false,url:'https://www.web-platform.test:8443/frame.html'},{inline:true,html:'<p>hello</p>'}]);
+ for(const html of ['<iframe src="child.html"></iframe>','<iframe srcdoc="x"></iframe>','<iframe sandbox="allow-scripts allow-same-origin" srcdoc="x"></iframe>','<iframe src="https://outside.example/"></iframe>','<iframe sandbox src="http://web-platform.test:8000/a"></iframe>','<iframe sandbox src="child.html?pipe=header(X,yes)"></iframe>','<iframe sandbox="allow-popups" src="child.html"></iframe>','<base href="https://web-platform.test:8443/"><iframe sandbox src="child.html"></iframe>'])
+  assert.throws(()=>staticFramePlan(html,base),Prerequisite,html);
 });

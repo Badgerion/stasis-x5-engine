@@ -227,3 +227,14 @@ Reference: [WHATWG Fetch standard](https://fetch.spec.whatwg.org/).
   4/4. The same 86-case matrix now runs the worker AbortSignal.any case;
   actual failure evidence and a separate WebCryptoAPI cluster are tracked.
   Standalone/module/shared/service workers and frame execution remain open.
+
+- Sixth production increment: [standalone workers and bounded frame service](production-wpt-frame-service.md)
+  runs original standalone worker test bodies and genuine static captured
+  iframe documents/scripts using the existing host policy. The same
+  86-case matrix gains one actual passing standalone worker assertion;
+  the selected DedicatedWorkerGlobalScope directory has six passing and
+  one failing assertion. Controlled opaque and cross-origin frame roundtrips passed
+  separately, while the original HTTPS Presentation sandboxing test
+  loaded the actual child but timed out on a missing parent.window
+  alias. This produces concrete runtime evidence, not an iframe
+  conformance claim. Dynamic and same-origin browsing contexts remain open.
