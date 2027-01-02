@@ -203,3 +203,11 @@ Reference: [WHATWG Fetch standard](https://fetch.spec.whatwg.org/).
   prerequisites. 90 actual variants: 55 pass, seven genuine Temporal failures,
   28 unsupported host/stage cases, 103,880 unrun. This is diagnostic evidence,
   not a complete Test262 pass. Preserve the finite prior Test262 regression.
+- Third production increment: [bounded official WPT local HTTP(S) service](production-wpt-local-service.md)
+  executes genuine generated window documents, external classic scripts,
+  native Fetch through upstream endpoints, server substitutions and
+  certificate-validated loopback TLS. Real CORS no-preflight window case
+  passes all 15 assertions across domains, ports and protocols. The same
+  86-case matrix unlocks eight formerly unsupported cases to actual assertions;
+  its source and service profiles remain separate. Worker/iframe resource
+  execution, testdriver and whole-platform coverage remain open.
