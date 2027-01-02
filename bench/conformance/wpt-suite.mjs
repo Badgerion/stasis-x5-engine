@@ -24,14 +24,15 @@ function local(root,relative,expectedBlob){
  return bytes.toString('utf8');
 }
 if(process.argv[2]==='--child'){
- const root=process.argv[3],c=JSON.parse(process.argv[4]),mode=process.argv[5];
+ const root=process.argv[3],c=JSON.parse(process.argv[4]),mode=process.argv[5],harnessOutput=process.argv[6]??'default';
  const {createEngine}=await import('../../src/index.js');
  const source=local(root,c.source,c.gitBlobSha),harness=local(root,'resources/testharness.js');
  const service=mode.startsWith('service-');
+ if(!['default','off'].includes(harnessOutput)||!service&&harnessOutput!=='default')throw Error('Invalid harness output mode');
  const e=service?null:await createEngine({pool:false,maxGuestMemoryBytes:128*1024*1024});
  try{
   const base='https://wpt.test/',url=new URL(c.url,base).href;
-  const outcome=service?await windowServiceTests(c,root,source,mode):{report:mode==='worker'?workerTests(e,{mode},source,url,harness):windowTests(e,{mode},source,url,harness,base)};
+  const outcome=service?await windowServiceTests(c,root,source,mode,{harnessOutput}):{report:mode==='worker'?workerTests(e,{mode},source,url,harness):windowTests(e,{mode},source,url,harness,base)};
   const {report,transport,frameLifecycle,workerGraph}=outcome;
   const status=report.status===2||report.tests?.some(t=>t.status===2)?'timeout':report.status===0&&report.tests?.length&&report.tests.every(t=>t.status===0)?'pass':'fail';
   console.log(JSON.stringify({id:c.id,status,report,...(transport?{transport}:{}),...(frameLifecycle?{frameLifecycle}:{}),...(workerGraph?{workerGraph}:{})}));
@@ -39,7 +40,7 @@ if(process.argv[2]==='--child'){
  finally{e?.dispose();}
 }else{
  const args=Object.fromEntries(process.argv.slice(2).map(x=>{const i=x.indexOf('=');if(i<0)return [x,true];return [x.slice(0,i),x.slice(i+1)];}));
- if(!args['--checkout']||!args['--manifest']||!args['--out'])throw Error('Usage: --checkout=/path --manifest=/path/MANIFEST.json --out=/path/report.json [--lock=/path/lock.json] [--inventory-only] [--service] [--prefix=dom/] [--offset=0] [--limit=20] [--shard=0/1] [--timeout-ms=20000]');
+ if(!args['--checkout']||!args['--manifest']||!args['--out'])throw Error('Usage: --checkout=/path --manifest=/path/MANIFEST.json --out=/path/report.json [--lock=/path/lock.json] [--inventory-only] [--service] [--harness-output=off] [--prefix=dom/] [--offset=0] [--limit=20] [--shard=0/1] [--timeout-ms=20000]');
  const root=fs.realpathSync(args['--checkout']), manifestBytes=fs.readFileSync(args['--manifest']);
  const git=(...a)=>spawnSync('git',['-C',root,...a],{encoding:'utf8'});
  const rev=git('rev-parse','HEAD');if(rev.status!==0||rev.stdout.trim()!==pinned)throw Error('WPT checkout does not match pinned revision '+pinned);
@@ -52,14 +53,16 @@ if(process.argv[2]==='--child'){
  if(![shard,n,limit,offset,timeout].every(Number.isSafeInteger)||n<1||shard<0||shard>=n||limit<0||offset<0||timeout<1||timeout>120000)throw Error('Invalid shard, limit or timeout');
  const selected=cases.filter(c=>c.source.startsWith(prefix)&&parseInt(hash(c.id).slice(0,8),16)%n===shard)
   .map(c=>({c,key:hash(c.id)})).sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0).map(x=>x.c);
- const profile=args['--service']?'local-wpt-service-v4':'bounded-source-v1';
+ const harnessOutput=args['--harness-output']??'default';
+ if(!['default','off'].includes(harnessOutput)||!args['--service']&&harnessOutput!=='default')throw Error('Invalid harness output mode (off requires --service)');
+ const profile=args['--service']?(harnessOutput==='off'?'local-wpt-service-v4-headless-output-v1':'local-wpt-service-v4'):'bounded-source-v1';
  const results=[];
  if(!args['--inventory-only']) for(const c of selected.slice(offset,offset+limit)){
   let cls;
-  try{cls=profile==='local-wpt-service-v4'?serviceClassification(c):c.type==='testharness'?classification(c,local(root,c.source,c.gitBlobSha)):classification(c,'');}
+  try{cls=args['--service']?serviceClassification(c):c.type==='testharness'?classification(c,local(root,c.source,c.gitBlobSha)):classification(c,'');}
   catch(error){results.push({id:c.id,status:'error',message:String(error)});continue;}
   if(!cls.mode){results.push({id:c.id,status:'unsupported',reason:cls.reason});continue;}
-  const p=spawnSync(process.execPath,['--max-old-space-size=256',fileURLToPath(import.meta.url),'--child',root,JSON.stringify(c),cls.mode],{encoding:'utf8',timeout,killSignal:'SIGKILL',maxBuffer:16*1024*1024});
+  const p=spawnSync(process.execPath,['--max-old-space-size=256',fileURLToPath(import.meta.url),'--child',root,JSON.stringify(c),cls.mode,harnessOutput],{encoding:'utf8',timeout,killSignal:'SIGKILL',maxBuffer:16*1024*1024});
   let result;
   if(p.error?.code==='ETIMEDOUT') result={id:c.id,status:'timeout',reason:'child wall deadline'};
   else if(p.status!==0)result={id:c.id,status:'error',message:(p.stderr??'').slice(0,4096),exit:p.status,signal:p.signal};
@@ -70,7 +73,7 @@ if(process.argv[2]==='--child'){
  const repo=path.resolve(here,'../..');
  const runtimeFingerprint=fingerprint(repo,['src','assets','package.json','package-lock.json']);
  const runnerFingerprint=fingerprint(repo,['bench/conformance/wpt-suite.mjs','bench/conformance/wpt-harness.mjs','bench/conformance/wpt-inventory.mjs','bench/conformance/wpt-merge.mjs','bench/conformance/wpt-service.mjs','bench/conformance/wpt-local-service.sh']);
- const report={profile,runtimeFingerprint,runnerFingerprint,platform:process.platform,arch:process.arch,upstream:pinned,manifestSha256:hash(manifestBytes),manifestVersion:version,guestSha256:hash(fs.readFileSync(path.resolve(here,'../../assets/guest.wasm'))),guestBootstrapSha256:hash(fs.readFileSync(path.resolve(here,'../../assets/guest.js'))),node:process.version,support,selection:{order:'sha256(id)',prefix,shard,n,offset,limit,timeout,eligible:selected.length},...summarize(cases,results),results};
+ const report={profile,harnessOutput,runtimeFingerprint,runnerFingerprint,platform:process.platform,arch:process.arch,upstream:pinned,manifestSha256:hash(manifestBytes),manifestVersion:version,guestSha256:hash(fs.readFileSync(path.resolve(here,'../../assets/guest.wasm'))),guestBootstrapSha256:hash(fs.readFileSync(path.resolve(here,'../../assets/guest.js'))),node:process.version,support,selection:{order:'sha256(id)',prefix,shard,n,offset,limit,timeout,eligible:selected.length},...summarize(cases,results),results};
  // Inventory and report are separate machine-readable artifacts; every
  // unattempted manifest variant remains in the denominator.
  if(args['--inventory-only']||args['--inventory-out'])fs.writeFileSync(args['--inventory-out']??args['--out']+'.inventory.json',JSON.stringify({upstream:pinned,manifestSha256:report.manifestSha256,cases}));

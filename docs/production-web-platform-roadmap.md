@@ -270,3 +270,14 @@ Reference: [WHATWG Fetch standard](https://fetch.spec.whatwg.org/).
   official WPT pass. Full Node 342/342 and Rust 175/175 regressions passed;
   same fixed 86-case matrix unchanged. This identifies resource-profile
   and harness-scaling work, without raising default engine limits.
+
+- Tenth production increment: [explicit scalable harness output profile](production-wpt-headless-output.md).
+  The upstream public output setting eliminates verbose per-call assertion
+  records, while preserving the genuine original tests and named verdicts.
+  Separate headless profile reaches 14/14 dedicated-worker cases and
+  32 passing named subtests within the existing 128 MiB cap; default
+  remains 13/14. Paired fixed 86-case sample has identical statuses,
+  including all failures. Independent unfiltered SHA-256-ordered first
+  128 manifest cases: 4 pass, 11 fail, 4 timeout, 108 unsupported, 1 error.
+  Reports retain every category; new evidence prioritizes broader
+  executor/resource/realm support. Runtime remains unchanged.
