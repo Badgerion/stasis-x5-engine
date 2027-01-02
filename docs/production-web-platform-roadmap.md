@@ -32,9 +32,11 @@ These are evidence of progress, not an estimate of the entire web platform.
 ## 1. Full web-platform conformance (in progress)
 
 ### Test infrastructure and scoreboard
-- [ ] Pin and inventory the complete upstream [Web Platform Tests](https://github.com/web-platform-tests/wpt)
+- [x] Pin and inventory the complete upstream [Web Platform Tests](https://github.com/web-platform-tests/wpt)
   manifest and [Test262](https://github.com/tc39/test262) tree. Record suite
-  revisions, case/variant identifiers, test types and per-feature totals.
+  revisions, case/variant identifiers, test types and raw corpus totals.
+- [ ] Map the full inventory to maintained web-feature/language-feature groups and
+  publish per-feature totals, beyond the existing test-type and directory counts.
 - [ ] Build scalable upstream-harness integration for window, worker, multi-realm,
   HTTPS/multi-origin/server-dependent, reftest/visual and testdriver/manual cases.
   Run sharded/resumable batches with bounded wall time, memory and artifacts.
@@ -185,3 +187,14 @@ Reference: [WHATWG Fetch standard](https://fetch.spec.whatwg.org/).
   items verified on main, three fixture-gated items remain. Start with
   section 1's inventory, runner and baseline before choosing implementation
   clusters. Other sections are explicitly not started in this milestone.
+- First production increment: [complete pinned inventory and executable ledger](production-conformance-infrastructure.md)
+  tracks 136,130 WPT case variants and 103,970 independent Test262 execution
+  variants. Full runtime/runner fingerprints and explicit failure, timeout,
+  unsupported and unrun categories are mandatory for aggregate results.
+  The [independent reference profiles](production-reference-profile.md)
+  establish a separate aligned stable corpus and genuine Chrome/Firefox
+  reference assertion intersection. A same-revision 86-case Stasis shard
+  produced 145 matched passing reference assertions, with all 2,144,324
+  shared passing reference assertions accounted for, including unrun and
+  unmatched. These are initial measurement tools, not a completed
+  conformance runner or a release score.

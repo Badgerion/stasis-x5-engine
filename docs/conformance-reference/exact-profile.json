@@ -1,0 +1,61 @@
+{
+  "format": "stasis-wpt-reference-profile-v1",
+  "references": [
+    {
+      "assertion_rows": {
+        "ERROR": 1,
+        "FAIL": 51035,
+        "NOTRUN": 521,
+        "PASS": 2235382,
+        "PRECONDITION_FAILED": 459,
+        "TIMEOUT": 309
+      },
+      "browser_channel": "canary",
+      "browser_version": "162.0.8252.0",
+      "case_rows": {
+        "CRASH": 12,
+        "ERROR": 116,
+        "FAIL": 2001,
+        "OK": 96339,
+        "PASS": 31195,
+        "SKIP": 386,
+        "TIMEOUT": 322
+      },
+      "duplicate_assertion_rows": 0,
+      "duplicate_case_rows": 0,
+      "os": "linux",
+      "os_version": "22.04",
+      "product": "chrome",
+      "report_sha256": "055816fb8cb4c8f12b6fda736545864f5e948f56fe1b17b52844248966cf0357",
+      "revision": "2aa891eb3024f058cba64dd21b947b49320ecafd",
+      "time_end": 1798830074367,
+      "time_start": 1798824622506,
+      "unique_cases": {
+        "CRASH": 12,
+        "ERROR": 116,
+        "FAIL": 2001,
+        "OK": 96339,
+        "PASS": 31195,
+        "SKIP": 386,
+        "TIMEOUT": 322
+      },
+      "unique_named_assertions": {
+        "ERROR": 1,
+        "FAIL": 51035,
+        "NOTRUN": 521,
+        "PASS": 2235382,
+        "PRECONDITION_FAILED": 459,
+        "TIMEOUT": 309
+      }
+    }
+  ],
+  "revision": "2aa891eb3024f058cba64dd21b947b49320ecafd",
+  "scope_note": "Reference reports only. Compare with pinned manifest and Stasis ledger separately; absent tests and unrun assertions are not passes.",
+  "shared_reference": {
+    "missing": [
+      "firefox"
+    ],
+    "status": "missing_reference"
+  },
+  "stasis_pass_rate": null
+}
