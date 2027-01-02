@@ -1,0 +1,127 @@
+{
+  "results": [
+    {
+      "report": {
+        "tests": [
+          {
+            "name": "opaque captured child receives and returns a real message",
+            "status": 0,
+            "message": null
+          }
+        ],
+        "status": 0,
+        "message": null
+      },
+      "transport": [
+        {
+          "url": "https://web-platform.test:8443/fixture.https.html",
+          "method": "GET",
+          "status": 200,
+          "bytes": 631
+        },
+        {
+          "url": "https://web-platform.test:8443/resources/testharness.js",
+          "method": "GET",
+          "status": 200,
+          "bytes": 198420
+        },
+        {
+          "url": "https://web-platform.test:8443/child.html",
+          "method": "GET",
+          "status": 200,
+          "bytes": 60
+        },
+        {
+          "url": "https://web-platform.test:8443/child.js",
+          "method": "GET",
+          "status": 200,
+          "bytes": 163
+        }
+      ],
+      "frameLifecycle": {
+        "planned": 1,
+        "loaded": 1,
+        "resolved": [
+          "https://web-platform.test:8443/child.html"
+        ],
+        "parentLoadDispatched": true,
+        "console": [],
+        "children": [
+          {
+            "id": 1,
+            "loaded": true,
+            "details": {
+              "href": "https://web-platform.test:8443/child.html",
+              "origin": "null",
+              "readyState": "complete",
+              "parentWindowAlias": false,
+              "console": []
+            }
+          }
+        ]
+      }
+    },
+    {
+      "report": {
+        "tests": [
+          {
+            "name": "cross-origin captured child receives and returns a real message",
+            "status": 0,
+            "message": null
+          }
+        ],
+        "status": 0,
+        "message": null
+      },
+      "transport": [
+        {
+          "url": "https://web-platform.test:8443/cross.https.html",
+          "method": "GET",
+          "status": 200,
+          "bytes": 707
+        },
+        {
+          "url": "https://web-platform.test:8443/resources/testharness.js",
+          "method": "GET",
+          "status": 200,
+          "bytes": 198420
+        },
+        {
+          "url": "https://www.web-platform.test:8443/child.html",
+          "method": "GET",
+          "status": 200,
+          "bytes": 60
+        },
+        {
+          "url": "https://www.web-platform.test:8443/child.js",
+          "method": "GET",
+          "status": 200,
+          "bytes": 163
+        }
+      ],
+      "frameLifecycle": {
+        "planned": 1,
+        "loaded": 1,
+        "resolved": [
+          "https://www.web-platform.test:8443/child.html"
+        ],
+        "parentLoadDispatched": true,
+        "console": [],
+        "children": [
+          {
+            "id": 1,
+            "loaded": true,
+            "details": {
+              "href": "https://www.web-platform.test:8443/child.html",
+              "origin": "https://www.web-platform.test:8443",
+              "readyState": "complete",
+              "parentWindowAlias": false,
+              "console": []
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "policyDenialVerified": true
+}

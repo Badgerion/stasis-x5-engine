@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
-import { NetworkPolicy } from '../../src/index.js';
+import { NetworkPolicy, createEngine, nativeLayout, frameResolverHostEntry } from '../../src/index.js';
 const PORTS={ 'http:':new Set(['8000','8001']), 'https:':new Set(['8443','8444']) };
 const domains=['web-platform.test','not-web-platform.test'];
 export class Prerequisite extends Error {}
@@ -26,6 +26,7 @@ export function serviceClassification(c) {
  if(/\.h2\./.test(c.source))return {reason:'requires HTTP/2 executor'};
  if(/\.(html|htm)$/.test(c.source)&&c.url.split(/[?#]/)[0]===c.source)return {mode:'service-window'};
  if(/\.any\.js$/.test(c.source)&&c.url.split(/[?#]/)[0]===c.source.replace(/\.js$/,'.worker.html'))return {mode:'service-worker'};
+ if(/\.worker\.js$/.test(c.source)&&c.url.split(/[?#]/)[0]===c.source.replace(/\.js$/,'.html'))return {mode:'service-worker'};
  if(/\.any\.js$/.test(c.source)&&c.url.split(/[?#]/)[0]===c.source.replace(/\.js$/,'.html'))return {mode:'service-window'};
  if(/\.window\.js$/.test(c.source)&&c.url.split(/[?#]/)[0]===c.source.replace(/\.window\.js$/,'.window.html'))return {mode:'service-window'};
  return {reason:'service adapter currently supports window documents and generated classic dedicated-worker wrappers only'};
@@ -75,9 +76,37 @@ export function workerImportReferences(code){
  if(/\bimportScripts\b/.test(remainder))throw new Prerequisite('requires dynamic worker import graph');
  return references;
 }
-export async function windowServiceTests(e,c,root,source,mode='service-window'){
+const viewport={width:800,height:600};
+function elements(html){
+ const tree=nativeLayout(html,viewport,{nativeTransferred:false,compactStyles:true});
+ const result=[];
+ function walk(n){if(n.kind==='element')result.push(n);for(const c of n.children??[])walk(c)}
+ walk(tree);return result;
+}
+export function staticFramePlan(html,base){
+ const nodes=elements(html);
+ if(nodes.some(n=>n.name==='base'))throw new Prerequisite('base URL requires document navigation semantics');
+ const frames=nodes.filter(n=>n.name==='iframe');
+ if(frames.length>8)throw new Prerequisite('static frame count exceeds guest bound');
+ return frames.map(n=>{
+  const a=new Map(n.attributes??[]);
+  if([...a.keys()].some(k=>!['id','class','style','title','width','height','name','src','srcdoc','sandbox','onload','onerror'].includes(k)))throw new Prerequisite('iframe requires unsupported attributes');
+  const sandbox=a.has('sandbox')?a.get('sandbox').toLowerCase().trim().split(/\s+/):null;
+  if(sandbox?.some(t=>t&&!['allow-scripts','allow-same-origin'].includes(t)))throw new Prerequisite('unsupported frame sandbox token');
+  const opaque=sandbox!==null&&!sandbox.includes('allow-same-origin');
+  if(a.has('srcdoc')){
+   if(!opaque)throw new Prerequisite('same-origin srcdoc requires real DOM alias semantics');
+   return {inline:true,html:a.get('srcdoc')};
+  }
+  const target=serviceURL(a.get('src')??'',base);
+  if(!a.get('src')||target.protocol!=='https:'||(!opaque&&target.origin===new URL(base).origin)||target.searchParams.has('pipe'))
+   throw new Prerequisite('requires unsupported frame navigation or same-origin DOM alias');
+  return {inline:false,url:target.href};
+ });
+}
+export async function windowServiceTests(c,root,source,mode='service-window'){
  const url=serviceDocumentURL(c),ca=fs.readFileSync(root+'/tools/certs/cacert.pem');
- const log=[];let bytes=0;
+ const log=[];let bytes=0,e=null,frameInfo=null;
  async function get(target,options={}){
   if(log.length>=64||bytes>8*1024*1024)throw new Prerequisite('service request budget exhausted');
   let r;try{r=await requestService(target,{ca,...options})}catch(error){log.push({url:String(target),method:options.method??'GET',error:String(error).slice(0,300)});throw error}bytes+=r.body.length;
@@ -90,6 +119,7 @@ export async function windowServiceTests(e,c,root,source,mode='service-window'){
   if(r.headers.some(([k])=>policyHeaders.test(k)))throw new Prerequisite('resource response requires browser policy header semantics');
   const mime=r.headers.find(([k])=>k==='content-type')?.[1].split(';')[0].trim().toLowerCase();
   if(kind==='script'&&!['application/javascript','text/javascript','application/ecmascript','text/ecmascript'].includes(mime))throw new Prerequisite('script MIME policy not supported: '+mime);
+  if(kind==='stylesheet'&&mime!=='text/css')throw new Prerequisite('stylesheet MIME not supported: '+mime);
   if(kind==='html'&&mime!=='text/html')throw new Prerequisite('document MIME not supported: '+mime);
   return r.body.toString('utf8');
  }
@@ -99,8 +129,68 @@ export async function windowServiceTests(e,c,root,source,mode='service-window'){
  const expected=fs.readFileSync(root+'/resources/testharness.js');
  const h=await get(new URL('/resources/testharness.js',url).href);
  if(h.status!==200||!h.body.equals(expected))throw new Error('WPT service harness does not match pinned source');
- e.loadNativeDocument(html,{viewport:{width:800,height:600}});e.runScripts([],url);
- const blockers=e.eval(`Array.from(document.querySelectorAll('base,iframe,frame,img,audio,video,object,embed,link')).filter(e=>e.tagName!=='LINK'||!(e.getAttribute('rel')||'').toLowerCase().split(/\\s+/).every(x=>['help','author','license','canonical'].includes(x))).map(e=>e.tagName)`);
+ const frames=staticFramePlan(html,url),captures=new Map(),resolved=[];
+ let loadDispatched=false;
+ if(frames.length)frameInfo=()=>{
+  const ids=e?.eval('__stasisFrameIds()')??[];
+  return {planned:frames.length,loaded:ids.filter(f=>f.loaded).length,resolved:[...resolved],parentLoadDispatched:loadDispatched,
+   console:(e?.eval('__stasisReadConsoleLog().records')??[]).slice(-8).map(r=>({level:r.level,message:r.message.slice(0,500)})),
+   children:ids.map(f=>({id:f.id,loaded:f.loaded,details:e.evalFrame(f.id,"({href:location.href,origin:self.origin,readyState:document.readyState,parentWindowAlias:parent.window===parent,console:__stasisReadConsoleLog().records.slice(-4).map(r=>({level:r.level,message:r.message.slice(0,500)}))})")}))};
+ };
+ async function captureFrameContent(content,base,inline=false){
+  const resources={},stylesheets={};
+  for(const n of elements(content)){
+   const a=new Map(n.attributes??[]);
+   if(['iframe','frame','base','img','audio','video','object','embed'].includes(n.name)||
+      n.name==='meta'&&a.has('http-equiv'))throw new Prerequisite('nested or policy-dependent frame resource');
+   if(n.name==='link'){
+    const rel=(a.get('rel')??'').toLowerCase();
+    if(['help','author','license','canonical'].includes(rel))continue;
+    if(inline||rel!=='stylesheet'||!a.get('href')||[...a.keys()].some(k=>!['rel','href','type'].includes(k)))throw new Prerequisite('unsupported frame link resource');
+    const target=serviceURL(a.get('href'),base);
+    if(target.origin!==new URL(base).origin)throw new Prerequisite('cross-origin frame stylesheet');
+    const css=text(await get(target.href),'stylesheet');
+    if(/@import|url\s*\(/i.test(css))throw new Prerequisite('nested stylesheet resource');
+    stylesheets[target.href]=css;
+   }
+   if(n.name==='style'&&/@import|url\s*\(/i.test((n.children??[]).map(x=>x.text??'').join('')))throw new Prerequisite('nested inline stylesheet resource');
+   if(n.name==='script'){
+    if([...a.keys()].some(k=>!['src','type','id'].includes(k))||!['','text/javascript','application/javascript'].includes((a.get('type')??'').toLowerCase()))throw new Prerequisite('unsupported frame script schedule or type');
+    let code=(n.children??[]).map(x=>x.text??'').join('');
+    if(a.has('src')){
+     if(inline)throw new Prerequisite('srcdoc external scripts require inline capture policy');
+     const target=serviceURL(a.get('src'),base);
+     if(target.origin!==new URL(base).origin)throw new Prerequisite('cross-origin frame script');
+     const response=await get(target.href);
+     code=text(response,'script');
+     resources[target.href]=code;
+     if(target.pathname==='/resources/testharness.js'){
+      if(!response.body.equals(expected))throw Error('frame harness does not match pinned source');
+      continue;
+     }
+     if(target.pathname==='/resources/testharnessreport.js')continue;
+    }
+    checkSource(code);
+    if(/\b(?:fetch|XMLHttpRequest|importScripts)\s*\(/.test(code))throw new Prerequisite('frame network/dependency requires separate capture policy');
+   }
+  }
+  return {resources,stylesheets};
+ }
+ for(const frame of frames){
+  if(frame.inline){await captureFrameContent(frame.html,url,true);continue;}
+  if(captures.has(frame.url))continue;
+  const response=await get(frame.url),content=text(response,'html');
+  const extra=await captureFrameContent(content,frame.url);
+  captures.set(frame.url,{url:frame.url,status:response.status,headers:response.headers,html:content,allowScripts:true,...extra});
+ }
+ const host=captures.size?frameResolverHostEntry([...captures.keys()],target=>{resolved.push(target);return captures.get(target)}):{};
+ // Prevalidate every captured document using the real host policy before
+ // creating the guest; oversize or malformed resources must not pass.
+ for(const target of captures.keys())host.__stasisResolveFrameDocument(target);
+ resolved.length=0;
+ e=await createEngine({host,pool:false,maxGuestMemoryBytes:128*1024*1024});
+ e.loadNativeDocument(html,{viewport});e.runScripts([],url);
+ const blockers=e.eval(`Array.from(document.querySelectorAll('base,frame,img,audio,video,object,embed,link')).filter(e=>e.tagName!=='LINK'||!(e.getAttribute('rel')||'').toLowerCase().split(/\\s+/).every(x=>['help','author','license','canonical'].includes(x))).map(e=>e.tagName)`);
  if(blockers.length)throw new Prerequisite('document subresource not supported: '+blockers.join(','));
  const scripts=e.eval("Array.from(document.querySelectorAll('script')).map(s=>({src:s.getAttribute('src'),text:s.textContent,attrs:Array.from(s.attributes).map(a=>[a.name,a.value])}))");
  if(!scripts.length||scripts.length>32)throw new Prerequisite('no supported ordered scripts or script budget exceeded');
@@ -113,7 +203,7 @@ export async function windowServiceTests(e,c,root,source,mode='service-window'){
   const match=wrappers.length===1&&wrappers[0].text.match(/^\s*fetch_tests_from_worker\(new Worker\("([^"\\\r\n]+)"\)\);\s*$/);
   if(!match)throw new Prerequisite('unsupported generated worker launch');
   const entry=serviceURL(match[1],url);
-  if(entry.origin!==new URL(url).origin||entry.pathname!=='/'+c.source.replace(/\.js$/,'.worker.js'))throw new Prerequisite('unexpected generated worker entry');
+  if(entry.origin!==new URL(url).origin||entry.pathname!=='/'+(/\.any\.js$/.test(c.source)?c.source.replace(/\.js$/,'.worker.js'):c.source))throw new Prerequisite('unexpected generated worker entry');
   const captured=new Map();
   async function capture(target){
    target=serviceURL(target,entry.href);
@@ -160,8 +250,14 @@ export async function windowServiceTests(e,c,root,source,mode='service-window'){
   }
  }
  if(!attached)throw new Prerequisite('official harness not attached');
- e.eval("document.readyState='interactive';document.dispatchEvent(new Event('DOMContentLoaded',{bubbles:true}));document.readyState='complete';window.dispatchEvent(new Event('load'));true");
+ e.eval("document.readyState='interactive';document.dispatchEvent(new Event('DOMContentLoaded',{bubbles:true}));true");
  for(let i=0;i<256;i++){
+  // Preserve the old no-frame lifecycle. For admitted frames, allow actual
+  // child realms to finish first rather than manufacturing frame load events.
+  if(!loadDispatched&&(!frames.length||e.eval('__stasisFrameIds().filter(f=>f.loaded).length')===frames.length)){
+   e.eval("document.readyState='complete';window.dispatchEvent(new Event('load'));true");
+   loadDispatched=true;
+  }
   e.tick();
   const queued=e.pendingNetwork().filter(x=>x.state==='queued').length;
   const batch=e.drainNetwork(policy);
@@ -176,9 +272,9 @@ export async function windowServiceTests(e,c,root,source,mode='service-window'){
    if(!e.completeNetwork(policy,r.sequence,response))throw Error('network completion rejected');
   }
   const result=e.eval('__wptServiceResult');
-  if(result)return {report:result,transport:log};
+  if(result&&loadDispatched)return {report:result,transport:log,...(frameInfo?{frameLifecycle:frameInfo()}:{})};
   if(!batch.requests.length)await new Promise(resolve=>setTimeout(resolve,2));
  }
  throw Error('WPT '+mode+' test did not complete within 256 ticks');
- }catch(error){error.transport=log;throw error}
+ }catch(error){error.transport=log;if(frameInfo)try{error.frameLifecycle=frameInfo()}catch{}throw error}finally{e?.dispose()}
 }
