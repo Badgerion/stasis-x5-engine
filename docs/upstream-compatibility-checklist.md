@@ -35,3 +35,7 @@ See [exact integrated verification](upstream-stage1-validation.md), [Test262 evi
 ## Stage-two verification
 
 See [exact stage-two verification](upstream-stage2-validation.md), [compiler source-position evidence](compiler-source-position-index.md) and [resumable WebSocket evidence](resumable-websocket.md). The original workbench module executes, but the separate editor/paint/cold interaction gate remains open.
+
+## Stage-three verification
+
+[Exact integrated stage-three verification](upstream-stage3-validation.md) passed all 308 JavaScript and 166 Rust tests, including restoration of the original 16 MiB retained-instance budget. The remaining heavy application gates are still open.
