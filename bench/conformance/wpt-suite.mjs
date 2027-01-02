@@ -32,10 +32,10 @@ if(process.argv[2]==='--child'){
  try{
   const base='https://wpt.test/',url=new URL(c.url,base).href;
   const outcome=service?await windowServiceTests(c,root,source,mode):{report:mode==='worker'?workerTests(e,{mode},source,url,harness):windowTests(e,{mode},source,url,harness,base)};
-  const {report,transport,frameLifecycle}=outcome;
+  const {report,transport,frameLifecycle,workerGraph}=outcome;
   const status=report.status===2||report.tests?.some(t=>t.status===2)?'timeout':report.status===0&&report.tests?.length&&report.tests.every(t=>t.status===0)?'pass':'fail';
-  console.log(JSON.stringify({id:c.id,status,report,...(transport?{transport}:{}),...(frameLifecycle?{frameLifecycle}:{})}));
- }catch(error){console.log(JSON.stringify({id:c.id,status:error instanceof Prerequisite?'unsupported':/did not complete/.test(String(error))?'timeout':'error',message:String(error),...(error.transport?{transport:error.transport}:{}),...(error.frameLifecycle?{frameLifecycle:error.frameLifecycle}:{})}));}
+  console.log(JSON.stringify({id:c.id,status,report,...(transport?{transport}:{}),...(frameLifecycle?{frameLifecycle}:{}),...(workerGraph?{workerGraph}:{})}));
+ }catch(error){console.log(JSON.stringify({id:c.id,status:error instanceof Prerequisite?'unsupported':/did not complete/.test(String(error))?'timeout':'error',message:String(error),...(error.transport?{transport:error.transport}:{}),...(error.frameLifecycle?{frameLifecycle:error.frameLifecycle}:{}),...(error.workerGraph?{workerGraph:error.workerGraph}:{})}));}
  finally{e?.dispose();}
 }else{
  const args=Object.fromEntries(process.argv.slice(2).map(x=>{const i=x.indexOf('=');if(i<0)return [x,true];return [x.slice(0,i),x.slice(i+1)];}));
@@ -52,11 +52,11 @@ if(process.argv[2]==='--child'){
  if(![shard,n,limit,offset,timeout].every(Number.isSafeInteger)||n<1||shard<0||shard>=n||limit<0||offset<0||timeout<1||timeout>120000)throw Error('Invalid shard, limit or timeout');
  const selected=cases.filter(c=>c.source.startsWith(prefix)&&parseInt(hash(c.id).slice(0,8),16)%n===shard)
   .map(c=>({c,key:hash(c.id)})).sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0).map(x=>x.c);
- const profile=args['--service']?'local-wpt-service-v3':'bounded-source-v1';
+ const profile=args['--service']?'local-wpt-service-v4':'bounded-source-v1';
  const results=[];
  if(!args['--inventory-only']) for(const c of selected.slice(offset,offset+limit)){
   let cls;
-  try{cls=profile==='local-wpt-service-v3'?serviceClassification(c):c.type==='testharness'?classification(c,local(root,c.source,c.gitBlobSha)):classification(c,'');}
+  try{cls=profile==='local-wpt-service-v4'?serviceClassification(c):c.type==='testharness'?classification(c,local(root,c.source,c.gitBlobSha)):classification(c,'');}
   catch(error){results.push({id:c.id,status:'error',message:String(error)});continue;}
   if(!cls.mode){results.push({id:c.id,status:'unsupported',reason:cls.reason});continue;}
   const p=spawnSync(process.execPath,['--max-old-space-size=256',fileURLToPath(import.meta.url),'--child',root,JSON.stringify(c),cls.mode],{encoding:'utf8',timeout,killSignal:'SIGKILL',maxBuffer:16*1024*1024});

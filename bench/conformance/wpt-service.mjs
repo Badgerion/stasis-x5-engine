@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import {parse as parseScript} from 'acorn'; // pinned by existing development lock
 import { NetworkPolicy, createEngine, nativeLayout, frameResolverHostEntry } from '../../src/index.js';
 const PORTS={ 'http:':new Set(['8000','8001']), 'https:':new Set(['8443','8444']) };
 const domains=['web-platform.test','not-web-platform.test'];
@@ -56,26 +57,47 @@ export function requestService(input,{ca,method='GET',headers=[],body=null,maxBy
   req.on('error',reject);req.end(body??undefined);
  });
 }
-function checkSource(source){
+function checkSource(source,{windowWorker=false}={}){
  // These capabilities need explicit semantics, not silent omissions. This
  // is a conservative initial adapter, not complete dependency detection.
  if(/\b(?:window\.open|document\.write|import)\s*\(|\bcreateElement\s*\(\s*['"](?:iframe|script|img|link|audio|video)['"]/i.test(source))throw new Prerequisite('requires dynamic document/resource navigation');
- if(/\btest_driver\b|\b(?:WebSocket|EventSource|SharedWorker|Worker|ServiceWorker)\s*\(|\b(?:document\.cookie|cookieStore|localStorage|sessionStorage)\b|\bcredentials\s*:|\b(?:no-cors|navigate)\b|\bredirect\s*:/i.test(source))
+ if(/\btest_driver\b|\b(?:WebSocket|EventSource|SharedWorker|ServiceWorker)\s*\(|\b(?:document\.cookie|cookieStore|localStorage|sessionStorage)\b|\bcredentials\s*:|\b(?:no-cors|navigate)\b|\bredirect\s*:/i.test(source))
    throw new Prerequisite('requires unsupported browser-control, worker, credential, or request-mode semantics');
+ if(!windowWorker&&/\bWorker\s*\(/.test(source))throw new Prerequisite('requires worker launch outside supported window context');
 }
-// Only literal classic importScripts edges are captured. The immutable worker
-// entry URL is the base even for imports issued by a dependency. Never execute
-// a host-side script or use a broad resolver.
-export function workerImportReferences(code){
- const calls=/\bimportScripts\s*\(\s*((?:"[^"\\\r\n]*"|'[^'\\\r\n]*')(?:\s*,\s*(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'))*)\s*\)/g;
- const references=[];
- const remainder=code.replace(calls,(_match,args)=>{
-  for(const m of args.matchAll(/"([^"\\\r\n]*)"|'([^'\\\r\n]*)'/g))references.push(m[1]??m[2]);
-  return '';
- });
- if(/\bimportScripts\b/.test(remainder))throw new Prerequisite('requires dynamic worker import graph');
- return references;
+// Acorn is already pinned in this repository's development lock. Parse
+// authored classic scripts (never execute them on the host). This is a
+// bounded static admission profile, not a general JavaScript dataflow proof.
+// The guest's exact captured registry and existing origin rules are the
+// actual authority boundary, independently of static analysis.
+function references(code,name,kind){
+ if(Buffer.byteLength(code)>1024*1024)throw new Prerequisite('script exceeds static analysis byte bound');
+ let ast;
+ try{ast=parseScript(code,{ecmaVersion:'latest',sourceType:'script'});}catch(_){throw new Prerequisite('requires unsupported classic script syntax');}
+ const found=[],pending=[{node:ast,parent:null}];let count=0;
+ while(pending.length){
+  const {node,parent}=pending.pop();
+  if(++count>100000)throw new Prerequisite('script exceeds static analysis node bound');
+  if(node.type==='Identifier'&&node.name===name){
+   if(parent?.type!==kind||parent.callee!==node)throw new Prerequisite('requires dynamic '+name+' graph');
+   const args=parent.arguments;
+   if(kind==='NewExpression'&&args.length!==1||kind==='CallExpression'&&!args.length)throw new Prerequisite('requires unsupported '+name+' argument shape');
+   for(const arg of args){
+    if(arg.type!=='Literal'||typeof arg.value!=='string'||!arg.value||/[\\\r\n]/.test(arg.raw)||/[\x00-\x20\x7f]/.test(arg.value))
+     throw new Prerequisite('requires literal '+name+' URL');
+    found.push({position:node.start,url:arg.value});
+   }
+  }
+  if(node.type==='Literal'&&node.value===name)throw new Prerequisite('requires dynamic '+name+' graph');
+  for(const value of Object.values(node)){
+   if(Array.isArray(value)){for(const child of value)if(child&&typeof child.type==='string')pending.push({node:child,parent:node});}
+   else if(value&&typeof value.type==='string')pending.push({node:value,parent:node});
+  }
+ }
+ return found.sort((a,b)=>a.position-b.position).map(x=>x.url);
 }
+export function workerImportReferences(code){return references(code,'importScripts','CallExpression');}
+export function windowWorkerReferences(code){return references(code,'Worker','NewExpression');}
 const viewport={width:800,height:600};
 function elements(html){
  const tree=nativeLayout(html,viewport,{nativeTransferred:false,compactStyles:true});
@@ -106,7 +128,7 @@ export function staticFramePlan(html,base){
 }
 export async function windowServiceTests(c,root,source,mode='service-window'){
  const url=serviceDocumentURL(c),ca=fs.readFileSync(root+'/tools/certs/cacert.pem');
- const log=[];let bytes=0,e=null,frameInfo=null;
+ const log=[];let bytes=0,e=null,frameInfo=null,workerInfo=null;
  async function get(target,options={}){
   if(log.length>=64||bytes>8*1024*1024)throw new Prerequisite('service request budget exhausted');
   let r;try{r=await requestService(target,{ca,...options})}catch(error){log.push({url:String(target),method:options.method??'GET',error:String(error).slice(0,300)});throw error}bytes+=r.body.length;
@@ -124,7 +146,7 @@ export async function windowServiceTests(c,root,source,mode='service-window'){
   return r.body.toString('utf8');
  }
  try {
- checkSource(source);
+ checkSource(source,{windowWorker:mode==='service-window'});
  const html=text(await get(url),'html');
  const expected=fs.readFileSync(root+'/resources/testharness.js');
  const h=await get(new URL('/resources/testharness.js',url).href);
@@ -171,6 +193,7 @@ export async function windowServiceTests(c,root,source,mode='service-window'){
      if(target.pathname==='/resources/testharnessreport.js')continue;
     }
     checkSource(code);
+    if(windowWorkerReferences(code).length)throw new Prerequisite('frame worker launch needs separate capture policy');
     if(/\b(?:fetch|XMLHttpRequest|importScripts)\s*\(/.test(code))throw new Prerequisite('frame network/dependency requires separate capture policy');
    }
   }
@@ -194,41 +217,54 @@ export async function windowServiceTests(c,root,source,mode='service-window'){
  if(blockers.length)throw new Prerequisite('document subresource not supported: '+blockers.join(','));
  const scripts=e.eval("Array.from(document.querySelectorAll('script')).map(s=>({src:s.getAttribute('src'),text:s.textContent,attrs:Array.from(s.attributes).map(a=>[a.name,a.value])}))");
  if(!scripts.length||scripts.length>32)throw new Prerequisite('no supported ordered scripts or script budget exceeded');
- const workerMode=mode==='service-worker';
- if(workerMode){
-  // The exact upstream generated window must drive the actual Worker and
-  // collect its official remotely reported results. Only its single literal
-  // launch is supported; no synthetic done() or concatenated worker bodies.
-  const wrappers=scripts.filter(s=>s.src===null);
-  const match=wrappers.length===1&&wrappers[0].text.match(/^\s*fetch_tests_from_worker\(new Worker\("([^"\\\r\n]+)"\)\);\s*$/);
-  if(!match)throw new Prerequisite('unsupported generated worker launch');
-  const entry=serviceURL(match[1],url);
-  if(entry.origin!==new URL(url).origin||entry.pathname!=='/'+(/\.any\.js$/.test(c.source)?c.source.replace(/\.js$/,'.worker.js'):c.source))throw new Prerequisite('unexpected generated worker entry');
-  const captured=new Map();
+ const workerMode=mode==='service-worker',workerEntries=new Set(),captured=new Map(),graphs=new Map();
+ workerInfo=()=>({entries:[...workerEntries],graphs:[...graphs].map(([entry,urls])=>({entry,resources:[...urls]})),console:(e?.eval('__stasisReadConsoleLog().records')??[]).slice(-8).map(r=>({level:r.level,message:r.message.slice(0,500)}))});
+ // Keep per-entry traversal state: a shared dependency's relative classic
+ // imports resolve against that worker's immutable entry, not its own URL.
+ function workerURL(spec,base){
+  const target=serviceURL(spec,base);
+  if(target.origin!==new URL(url).origin||target.searchParams.has('pipe')||String(spec).includes('#'))
+   throw new Prerequisite('unsupported worker origin, pipeline or fragment');
+  return target;
+ }
+ async function captureGraph(entry){
+  if(workerEntries.size>=8&&!workerEntries.has(entry.href))throw new Prerequisite('worker entry budget exceeded');
+  if(workerEntries.has(entry.href))return;
+  workerEntries.add(entry.href);const seen=new Set();graphs.set(entry.href,seen);
   async function capture(target){
-   target=serviceURL(target,entry.href);
-   if(target.origin!==entry.origin)throw new Prerequisite('cross-origin worker script graph');
-   if(captured.has(target.href))return;
-   if(captured.size>=32)throw new Prerequisite('worker import graph exceeds script budget');
-   const response=await get(target.href);
-   const code=text(response,'script');
-   captured.set(target.href,code);
-   if(target.pathname==='/resources/testharness.js'){
-    if(!response.body.equals(expected))throw Error('worker harness does not match pinned source');
-    return;
+   target=workerURL(target,entry.href);
+   if(seen.has(target.href))return;
+   if(seen.size>=32)throw new Prerequisite('worker import graph exceeds script budget');
+   seen.add(target.href);
+   let code=captured.get(target.href);
+   if(code===undefined){
+    if(captured.size>=32)throw new Prerequisite('aggregate worker script budget exceeded');
+    const response=await get(target.href);
+    code=text(response,'script');
+    if(target.pathname==='/resources/testharness.js'&&!response.body.equals(expected))throw Error('worker harness does not match pinned source');
+    captured.set(target.href,code);
    }
+   if(target.pathname==='/resources/testharness.js')return;
    checkSource(code);
+   if(windowWorkerReferences(code).length)throw new Prerequisite('nested worker graph not admitted');
    for(const spec of workerImportReferences(code))await capture(spec);
   }
   await capture(entry.href);
+ }
+ if(workerMode){
+  // Preserve strict validation for the generated upstream wrapper/harness.
+  const wrappers=scripts.filter(s=>s.src===null);
+  const match=wrappers.length===1&&wrappers[0].text.match(/^\s*fetch_tests_from_worker\(new Worker\("([^"\\\r\n]+)"\)\);\s*$/);
+  if(!match)throw new Prerequisite('unsupported generated worker launch');
+  const entry=workerURL(match[1],url);
+  if(entry.pathname!=='/'+(/\.any\.js$/.test(c.source)?c.source.replace(/\.js$/,'.worker.js'):c.source))throw new Prerequisite('unexpected generated worker entry');
+  await captureGraph(entry);
   if(!captured.has(new URL('/resources/testharness.js',entry).href))throw new Prerequisite('worker harness missing');
   if(![...captured.keys()].some(u=>new URL(u).pathname==='/'+c.source))throw new Prerequisite('worker original test body not captured');
-  e.registerModules(Object.fromEntries(captured),url);
  }
- const policy=new NetworkPolicy(url,'wpt-local-case').allowMutations(true).allowWorkerNetwork(workerMode);
- for(const proto of ['http:','https:'])for(const port of PORTS[proto])for(const d of domains)for(const prefix of ['','www.','www1.','www2.'])policy.allowCorsOrigin(proto+'//'+prefix+d+':'+port);
- e.configureNetwork(policy);
- let attached=false;
+ // Fetch and validate every ordered parent script before executing any
+ // author code. Capture exact same-origin worker bytes ahead of launch.
+ const planned=[];
  for(const script of scripts){
   const attrs=new Map(script.attrs);
   if([...attrs.keys()].some(x=>!['src','type','id'].includes(x))||!['','text/javascript','application/javascript'].includes((attrs.get('type')??'').toLowerCase()))throw new Prerequisite('non-classic or scheduled script');
@@ -237,12 +273,23 @@ export async function windowServiceTests(c,root,source,mode='service-window'){
    const target=serviceURL(script.src,url);
    if(target.origin!==new URL(url).origin)throw new Prerequisite('cross-origin classic script load not yet supported');
    src=target.href;
-   if(target.pathname==='/resources/testharness.js'){if(attached)throw new Prerequisite('duplicate harness');code=h.body.toString('utf8')}
+   if(target.pathname==='/resources/testharness.js')code=h.body.toString('utf8');
    else code=text(await get(src),'script');
   }
-  // The official testharness and reporter are trusted runner resources. Do not
-  // apply application-prerequisite regexes to the harness's implementation.
-  if(!src.endsWith('/resources/testharness.js')&&!src.endsWith('/resources/testharnessreport.js')&&!(workerMode&&script.src===null))checkSource(code);
+  if(!src.endsWith('/resources/testharness.js')&&!src.endsWith('/resources/testharnessreport.js')&&!(workerMode&&script.src===null)){
+   checkSource(code,{windowWorker:!workerMode});
+   if(!workerMode)for(const ref of windowWorkerReferences(code))await captureGraph(workerURL(ref,url));
+  }
+  planned.push({src,code});
+ }
+ if(captured.size)e.registerModules(Object.fromEntries(captured),url);
+
+ const policy=new NetworkPolicy(url,'wpt-local-case').allowMutations(true).allowWorkerNetwork(workerEntries.size>0);
+ for(const proto of ['http:','https:'])for(const port of PORTS[proto])for(const d of domains)for(const prefix of ['','www.','www1.','www2.'])policy.allowCorsOrigin(proto+'//'+prefix+d+':'+port);
+ e.configureNetwork(policy);
+ let attached=false;
+ for(const {src,code} of planned){
+  if(src.endsWith('/resources/testharness.js')&&attached)throw new Prerequisite('duplicate harness');
   const result=e.runScripts([{kind:'classic',src,code}],url);
   if(result.length!==1||result[0].status!=='ok')throw Error('script execution failed: '+JSON.stringify(result));
   if(src.endsWith('/resources/testharness.js')){
@@ -272,9 +319,9 @@ export async function windowServiceTests(c,root,source,mode='service-window'){
    if(!e.completeNetwork(policy,r.sequence,response))throw Error('network completion rejected');
   }
   const result=e.eval('__wptServiceResult');
-  if(result&&loadDispatched)return {report:result,transport:log,...(frameInfo?{frameLifecycle:frameInfo()}:{})};
+  if(result&&loadDispatched)return {report:result,transport:log,...(workerEntries.size?{workerGraph:workerInfo()}:{}),...(frameInfo?{frameLifecycle:frameInfo()}:{})};
   if(!batch.requests.length)await new Promise(resolve=>setTimeout(resolve,2));
  }
  throw Error('WPT '+mode+' test did not complete within 256 ticks');
- }catch(error){error.transport=log;if(frameInfo)try{error.frameLifecycle=frameInfo()}catch{}throw error}finally{e?.dispose()}
+ }catch(error){error.transport=log;if(frameInfo)try{error.frameLifecycle=frameInfo()}catch{}if(workerInfo)try{error.workerGraph=workerInfo()}catch{}throw error}finally{e?.dispose()}
 }
