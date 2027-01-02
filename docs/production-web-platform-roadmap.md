@@ -238,3 +238,13 @@ Reference: [WHATWG Fetch standard](https://fetch.spec.whatwg.org/).
   loaded the actual child but timed out on a missing parent.window
   alias. This produces concrete runtime evidence, not an iframe
   conformance claim. Dynamic and same-origin browsing contexts remain open.
+
+- Seventh production increment: [measured cross-realm runtime corrections](production-cross-realm-runtime-v4.md).
+  Actual AbortSignal.any worker/window tests pass all 28 named subtests;
+  standalone worker onmessage passes all four. Restricted frame aliases
+  let the genuine Presentation sandbox test reach its assertion, which
+  still fails because PresentationRequest is missing. Same stable 86-case
+  matrix: 13 pass, 18 fail, 2 timeout, 51 unsupported, 2 error; 169 passing
+  and 94 failing observed named subtests, 164 reference-matched passes.
+  Full Node 340/340 and Rust 175/175 regressions passed. The broader
+  conformance checklist remains open.

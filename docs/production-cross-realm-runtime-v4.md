@@ -1,12 +1,11 @@
 # Cross-realm runtime corrections (section 1)
 
-Focused candidate verification against stable WPT revision
+Verified against stable WPT revision
 `378208ebc46feee452369329e2c06599f1d27ac8`.
 Runtime fingerprint `6bf01ce6d57e5d735e541d35367d902317ef92cc602667ccbd9671439c8a28e5`;
 runner fingerprint `c0b554a729a80ad81c50699671c1741fd354c579471ba8d9101a2915449530d9`.
 Native guest and layout Wasm bytes are unchanged. Both Node and Rust consume
-the modified JS bootstrap assets; full host regression verification is required
-before merge.
+the modified JS bootstrap assets.
 
 - Dedicated worker event-handler attributes retain non-callable objects exactly,
   clear on primitive assignment, and only call callable handlers. Event listener
@@ -41,10 +40,30 @@ fixtures are NOT official WPT cases.
 
 Separate focused Node run: 31 tests, all pass, including fresh-process worker
 handler/dependency and sandboxed iframe continuation. The earlier selected WPT
-regression suite: 27 files, all pass. The full repository-wide JS and Rust
-regressions are pending at this candidate checkpoint. Do not promote the old
-86-case ledger to this runtime fingerprint or claim platform coverage from the
-four targeted cases. No section 1 checkbox is completed by this increment.
+regression suite: 27 files, all pass. Full repository regression: `npm test` passed **340/340**; `cargo test
+--release --locked -- --test-threads=1` passed **175/175** (rustc 1.101.0,
+Node and Rust cross-process tests included). The previous live-site capture
+matrix was not rerun; this is generic runtime regression evidence.
+No section 1 checkbox is completed by this increment.
+
+## Same stable 86-case matrix
+
+Re-executed the same six shards as PR 42 on the new runtime: 13 pass,
+18 fail, 2 timeout, 51 unsupported, 2 error, 135,573 unrun. Observed
+named subtests: 169 pass, 94 fail (previous 163 pass, 100 fail).
+Reference intersection: 2,144,324 shared passing named assertions;
+164 matched pass, 84 fail, 2 timeout, 1,480 error, 191 unsupported,
+2,080,262 aligned unrun and 62,141 unmatched/ambiguous. This is a
+diagnostic lower bound, not a platform score. The targeted 4 cases
+above are separately reported, not added to the fixed matrix.
+
+- [Exact merged ledger](conformance-reference/runtime-v4-stable-ledger.json.gz)
+  SHA-256 uncompressed: `0332658367fe0da75da269e9d6b6944a1c58273d67f61aa032f2e86801234a1d`.
+- [Feature rollup](conformance-reference/runtime-v4-feature-rollup.json.gz)
+  SHA-256 uncompressed: `1673a83329c403963f61c66adbe2a82d03facdb8f94e3e51ce6ca7ff39437cfc`.
+- [Reference comparison](conformance-reference/runtime-v4-profile.json).
+- Individual raw shard reports: `conformance-reference/runtime-v4-sample-*.json.gz`.
+
 
 Raw reports (gzip, SHA-256 of original uncompressed JSON):
 - [AbortSignal.any](conformance-reference/runtime-v4-abort-signal-any.any.json.gz):
