@@ -1,0 +1,12 @@
+{
+  "2aa891eb3024f058cba64dd21b947b49320ecafd": {
+    "manifestSha256": "ac7e923d3c9699316d1ba7131cd13e6b84bf86b025e9a6b3fa3778f04ae9fc5f",
+    "inventorySha256": "0b15ddcbbfcb61cc21915f1949917e028c25a4551989345319480ee01dcbbcec",
+    "featureManifestSha256": "9e7ec5ba69c83ae21cb14b62e0b41f2e6bae30e3ff138bde0d3279914b0c5c25"
+  },
+  "378208ebc46feee452369329e2c06599f1d27ac8": {
+    "manifestSha256": "4bedcc446ad53617424bd0ddfb0a13128eb3343e15b21d2fac367172bd6344bc",
+    "inventorySha256": "f7acfbd4c7f0d2fb0a6e1ffa39dda097e71709476f905a57d20feea1bb67af5a",
+    "featureManifestSha256": "b22a8ff08a40fbb36b751f116fc321d6d02746a8958161c92313f7891b2b65d8"
+  }
+}
