@@ -35,7 +35,7 @@ These are evidence of progress, not an estimate of the entire web platform.
 - [x] Pin and inventory the complete upstream [Web Platform Tests](https://github.com/web-platform-tests/wpt)
   manifest and [Test262](https://github.com/tc39/test262) tree. Record suite
   revisions, case/variant identifiers, test types and raw corpus totals.
-- [ ] Map the full inventory to maintained web-feature/language-feature groups and
+- [x] Map the full inventory to maintained web-feature/language-feature groups and
   publish per-feature totals, beyond the existing test-type and directory counts.
 - [ ] Build scalable upstream-harness integration for window, worker, multi-realm,
   HTTPS/multi-origin/server-dependent, reftest/visual and testdriver/manual cases.
@@ -211,3 +211,10 @@ Reference: [WHATWG Fetch standard](https://fetch.spec.whatwg.org/).
   86-case matrix unlocks eight formerly unsupported cases to actual assertions;
   its source and service profiles remain separate. Worker/iframe resource
   execution, testdriver and whole-platform coverage remain open.
+
+- Fourth production increment: [maintained feature rollups](production-conformance-features.md)
+  account for both complete WPT inventories (880 official feature labels per
+  pin) and the independent Test262 inventory (199 labels), with exact
+  revision locks, real ledger outcomes and explicit unmapped/unrun totals.
+  The Temporal label identifies 13,562 independent variants; seven have
+  measured missing-feature failures. Full feature execution remains open.
