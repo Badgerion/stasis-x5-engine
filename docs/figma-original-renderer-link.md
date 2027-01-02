@@ -118,3 +118,44 @@ B, retain exact live scene and bitmap through a fresh OS process, and make a
 second actual prototype interaction. Record native graphics errors and
 measure the renderer's true shader/texture requirements. Merely creating a
 canvas, instantiating the renderer or preserving HTML is insufficient.
+
+## Final graphics-worker trusted-phase runtime verification
+
+Repeated the identical original offline static-input and transparent
+promise-observer diagnostic against frozen stage-four commit
+`7824463956501a8828fb7a05593fb77eea914f28`,
+guest SHA256
+`2e44a092d11825633f19f393604de1118fc256f85ce322e9c355e19d0aee1f25`.
+Exit 0; 49/49 original executable scripts; all four observed dynamic
+modules served from exact immutable captures and no denied module requests.
+Real original renderer response accepted in 13,378 ms, dictionary accepted
+in 19,023 ms (shared-host elapsed, not latency targets). Actual original
+compileStreaming and instantiate promises fulfilled, each exposing 2,921
+exports; the original instantiate call supplied 820 entries in one real
+import namespace. 656,474,112 allocated guest bytes under the same explicit
+1536 MiB cap, 468 DOM nodes, zero canvas; no classic/tick/fatal errors or
+unhandled rejections. Eight GET observations and four socket attempts
+denied; no live provider traffic. Full design rendering/cold interaction
+remains unverified pending the legitimate public fixture and provider
+authority described above.
+
+## Final external-frame capture-data runtime verification
+
+Identical offline original immutable-asset replay and transparent promise
+observer repeated on frozen commit
+`4f124c57c54177c3eabcf04ede012d69e4213293`.
+Guest SHA256 remains
+`2e44a092d11825633f19f393604de1118fc256f85ce322e9c355e19d0aee1f25`;
+workers.js SHA256
+`afefe5bc4c5b50789d48fc1f8212152b02fa012dfad87770d5b2fcacd6223afb`.
+Exit 0; 49/49 original scripts passed; four original dynamic modules
+served exactly with no denied module requests. Actual original renderer
+response accepted in 16,655 ms, dictionary in 14,763 ms (contended
+shared-host elapsed, not SLA). Actual compileStreaming and actual original
+instantiate both fulfilled, each exposing 2,921 exports, with 820 actual
+original import entries. Guest allocated 656,474,112 bytes under explicit
+1536 MiB cap, 468 DOM nodes, zero canvas; no classic/tick/fatal errors or
+unhandled rejections. Nine GET observations and six denied socket attempts,
+no live provider traffic. Full original design render and cold continued
+interaction remain unverified pending a legitimate public fixture and
+separately authorized provider authority.

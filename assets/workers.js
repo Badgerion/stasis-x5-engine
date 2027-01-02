@@ -769,7 +769,12 @@
       let u;try{u=new URLCtor(t);if(u.origin==='null')throw new Error();}catch(_){throw new DOMException('Invalid target origin','SyntaxError');}
       return u.origin===target&&target!=='null';
     }
-    function frameRealmBootstrap(makeCodec,html,scriptAllowed,parentOrigin,installChannels,capture,frameURL,frameOrigin,viewport,installWorkers,workerSource,installNetwork,installBlob,parentTrusted) {
+    function frameRealmBootstrap(makeCodec,scriptAllowed,parentOrigin,installChannels,frameURL,frameOrigin,viewport,installWorkers,workerSource,installNetwork,installBlob,parentTrusted) {
+      // Ordinary document source is captured data, not trusted executable
+      // enrollment. It shares the already-bounded native capture table.
+      const extraCapture=globalThis.__stasisFrameWorkerResources;
+      if(!extraCapture||typeof extraCapture.html!=='string')throw new TypeError('invalid frame document data');
+      const {html,capture}=extraCapture;
       // Frame inherits the top-level creation context, not a misleading
       // opaque frame-origin string; no new network or storage authority.
       __stasisCryptoRealm.setOwnerTrust(parentTrusted===true);
@@ -845,7 +850,7 @@
       // closure is local to this context; no user host callback is copied.
       let parserResults=null,immediateResults=[],finished=false,allowContentScript=scriptAllowed,startupTurns=0;
       Object.defineProperty(globalThis,'__stasisFrameScriptAllowed',{get:()=>allowContentScript});
-      const extraCapture=globalThis.__stasisFrameWorkerResources||{};
+      // extraCapture is the original data-only native enrollment.
       const assets=Object.freeze(Object.assign(Object.create(null),capture?.resources||{},inlineBase?extraCapture.modules||{}:{}));
       const workerAssets=Object.freeze(Object.assign(Object.create(null),extraCapture.workers||{}));
       const dataAssets=Object.freeze(Object.assign(Object.create(null),extraCapture.data||{}));
@@ -1041,7 +1046,7 @@
     }
     function start(el) {
       const inline=el.hasAttributeNS(null,'srcdoc'),tokens=sandbox(el);
-      let html=el.getAttributeNS(null,'srcdoc'),capture=null,workerResources='{"workers":{},"data":{}}' ,frameURL='about:srcdoc',frameOrigin='null',viewport=null;
+      let html=el.getAttributeNS(null,'srcdoc'),capture=null,workerResources={workers:{},data:{}} ,frameURL='about:srcdoc',frameOrigin='null',viewport=null;
       let hasScript=tokens===null||tokens.includes('allow-scripts');
       if(inline){
         if(html.length>512*1024)throw new DOMException('Inline frame exceeds source limit','QuotaExceededError');
@@ -1054,8 +1059,8 @@
             if(approved.parentUrl!==parentURL||sameOrigin&&approved.allowSameOriginAsIsolated!==true)
               throw new DOMException('Inline frame capture not approved','SecurityError');
             const modules=approved.resources||{},stylesheets=approved.stylesheets||{};
-            workerResources=JSON.stringify({workers:{},data:{},modules});
-            if(workerResources.length>8*1024*1024+1024||JSON.stringify(stylesheets).length>512*1024)
+            workerResources={workers:{},data:{},modules};
+            if(JSON.stringify(workerResources).length>8*1024*1024+1024||JSON.stringify(stylesheets).length>512*1024)
               throw new DOMException('Inline frame capture exceeds source capacity','QuotaExceededError');
             capture={inlineBase:parentURL,resources:{},stylesheets,parentRootClass:sameOrigin&&approved.allowParentRootClass===true};
             hasScript=hasScript&&approved.allowScripts===true;
@@ -1073,7 +1078,7 @@
         if(!capture||typeof capture.html!=='string'||typeof capture.url!=='string'||typeof capture.origin!=='string'||capture.url!==url.replace(/#.*$/,'')||capture.origin!==new URLCtor(capture.url).origin)throw new DOMException('Iframe document not approved','SecurityError');
         const {workerResources:approvedWorkers,responseResources:approvedData,...ordinaryCapture}=capture;
         if(JSON.stringify(ordinaryCapture).length>512*1024)throw new DOMException('External iframe capture exceeds limit','QuotaExceededError');
-        workerResources=JSON.stringify({workers:approvedWorkers||{},data:approvedData||{}});
+        workerResources={workers:approvedWorkers||{},data:approvedData||{}};
         // The host helper returns the canonical no-fragment document URL
         // and tuple origin after validating the exact authorized response.
         frameURL=capture.url+fragment;frameOrigin=tokens!==null&&!tokens.includes('allow-same-origin')?'null':capture.origin;
@@ -1083,8 +1088,8 @@
         // Do not duplicate HTML bytes in the bootstrap source.
         capture={resources:capture.resources||{},stylesheets:capture.stylesheets||{}};
       }
-      const boot=';('+frameRealmBootstrap.toString()+')('+makeCloneCodec.toString()+','+JSON.stringify(html)+','+JSON.stringify(hasScript)+','+JSON.stringify(origin())+','+installMessageChannels.toString()+','+JSON.stringify(capture)+','+JSON.stringify(frameURL)+','+JSON.stringify(frameOrigin)+','+JSON.stringify(viewport)+','+installDedicatedWorkers.toString()+','+JSON.stringify(bootstrapCode)+','+__stasisInstallNetworkRealm.toString()+','+__stasisInstallBlobRealm.toString()+','+JSON.stringify(__stasisCryptoRealm.isTrusted())+');';
-      const id=frameCreate(frameURL,'__stasisFrameStart()',frameDOMSource,false,workerResources,boot);
+      const boot=';('+frameRealmBootstrap.toString()+')('+makeCloneCodec.toString()+','+JSON.stringify(hasScript)+','+JSON.stringify(origin())+','+installMessageChannels.toString()+','+JSON.stringify(frameURL)+','+JSON.stringify(frameOrigin)+','+JSON.stringify(viewport)+','+installDedicatedWorkers.toString()+','+JSON.stringify(bootstrapCode)+','+__stasisInstallNetworkRealm.toString()+','+__stasisInstallBlobRealm.toString()+','+JSON.stringify(__stasisCryptoRealm.isTrusted())+');';
+      const id=frameCreate(frameURL,'__stasisFrameStart()',frameDOMSource,false,JSON.stringify({...workerResources,html,capture}),boot);
       const frame={id,sig:signature(el),loaded:false,external:!inline,captured:!!capture,origin:frameOrigin,url:frameURL};
       const proxy=Object.assign(Object.create(null),{
         postMessage(value,target='/',transfer=undefined) {
