@@ -450,31 +450,54 @@ function __stasisInstallNetworkRealm(workerRealm,isolatedRealm,capturedLookup) {
     }
   }
   class AbortSignal extends NetworkEventTarget {
-    constructor() { super(); this.aborted = false; this.reason = undefined; this.onabort = null; }
+    constructor() { super(); this.aborted = false; this.reason = undefined; this.onabort = null; abortGraph.set(this,{composite:false,sources:new Set(),dependents:new Set()}); }
     throwIfAborted() { if (this.aborted) throw this.reason; }
     static abort(reason) { const c = new AbortController(); c.abort(reason); return c.signal; }
     static timeout(ms) {
-      const c = new AbortController(); setTimeout(() => c.abort(error('TimeoutError', 'Request timed out')), ms); return c.signal;
+      const c = new AbortController(); setTimeout(() => c.abort(new DOMException('Request timed out','TimeoutError')), ms); return c.signal;
     }
     static any(signals) {
-      const c = new AbortController(), input=Array.from(signals), registered=[];
-      const cleanup=()=>{for(const [s,fn] of registered)s.removeEventListener('abort',fn);};
-      if(input.some(s=>!(s instanceof AbortSignal))) throw new TypeError('Signal must be an AbortSignal');
-      for(const s of input) {
-        if (!(s instanceof AbortSignal)) throw new TypeError('Signal must be an AbortSignal');
-        if (s.aborted) { cleanup(); c.abort(s.reason); break; }
-        const fn=()=>{cleanup();c.abort(s.reason);};registered.push([s,fn]);s.addEventListener('abort',fn,{once:true});
+      const input=Array.from(signals);
+      if(input.some(s=>!abortGraph.has(s)))throw new TypeError('Signal must be an AbortSignal');
+      const result=new AbortSignal();
+      const aborted=input.find(s=>s.aborted);
+      if(aborted){result.aborted=true;result.reason=aborted.reason;return result;}
+      const state=abortGraph.get(result);state.composite=true;
+      // Link directly to the original sources, not via event listeners on
+      // intermediate signals. Insertion order is the abort event order.
+      for(const s of input){
+        const sourceState=abortGraph.get(s);
+        for(const source of sourceState.composite?sourceState.sources:[s]){
+          if(state.sources.has(source))continue;
+          state.sources.add(source);abortGraph.get(source).dependents.add(result);
+        }
       }
-      return c.signal;
+      return result;
     }
+  }
+  // Private guest-owned dependency graph. Detach completed links, including
+  // links to other sources, before any author callback can reenter abort().
+  const abortGraph=new WeakMap();
+  function unlinkAbortSignal(signal){
+    const state=abortGraph.get(signal);
+    for(const source of state.sources)abortGraph.get(source).dependents.delete(signal);
+    state.sources.clear();state.dependents.clear();
   }
   class AbortController {
     constructor() { this.signal = new AbortSignal(); }
     abort(reason) {
       const s = this.signal;
       if (s.aborted) return;
-      s.aborted = true; s.reason = reason === undefined ? error('AbortError', 'Request aborted') : reason;
+      s.aborted=true;s.reason=reason===undefined?new DOMException('Request aborted','AbortError'):reason;
+      const dependents=[];
+      for(const dependent of abortGraph.get(s).dependents){
+        if(dependent.aborted)continue;
+        dependent.aborted=true;dependent.reason=s.reason;dependents.push(dependent);
+      }
+      unlinkAbortSignal(s);
+      for(const dependent of dependents)unlinkAbortSignal(dependent);
       s.dispatchEvent(new Event('abort'));
+      for(const dependent of dependents)dependent.dispatchEvent(new Event('abort'));
     }
   }
 

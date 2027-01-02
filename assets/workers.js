@@ -384,7 +384,7 @@
       addEventListener(type,fn,opts={}){const {listeners}=eventState(this);if(typeof fn!=='function'&&typeof fn?.handleEvent!=='function')return;const k=String(type),list=listeners.get(k)||[];const capture=typeof opts==='boolean'?opts:!!opts.capture;if(!list.some(e=>e.fn===fn&&e.capture===capture))list.push({fn,capture,once:!!opts?.once});listeners.set(k,list);}
       removeEventListener(type,fn,opts={}){const list=eventState(this).listeners.get(String(type));const capture=typeof opts==='boolean'?opts:!!opts.capture;if(list){const i=list.findIndex(x=>x.fn===fn&&x.capture===capture);if(i>=0)list.splice(i,1);}}
       dispatchEvent(event){return this._dispatch(event,this);}
-      _dispatch(event,receiver){const {listeners,handlers}=eventState(this);event.target=receiver;event.currentTarget=receiver;for(const x of (listeners.get(event.type)||[]).slice()){if(event._stopped)break;if(x.once)this.removeEventListener(event.type,x.fn,x.capture);if(typeof x.fn==='function')x.fn.call(receiver,event);else x.fn.handleEvent(event);}if(!event._stopped){const handler=handlers.get(event.type);if(handler&&handler.call(receiver,event)===false)event.preventDefault();}event.currentTarget=null;return !event.defaultPrevented;}
+      _dispatch(event,receiver){const {listeners,handlers}=eventState(this);event.target=receiver;event.currentTarget=receiver;for(const x of (listeners.get(event.type)||[]).slice()){if(event._stopped)break;if(x.once)this.removeEventListener(event.type,x.fn,x.capture);if(typeof x.fn==='function')x.fn.call(receiver,event);else x.fn.handleEvent(event);}if(!event._stopped){const handler=handlers.get(event.type);if(typeof handler==='function'&&handler.call(receiver,event)===false)event.preventDefault();}event.currentTarget=null;return !event.defaultPrevented;}
     }
     // The dedicated Worker global is a genuine realm-local EventTarget with
     // the appropriate global-scope prototypes. Constructors are illegal;
@@ -403,7 +403,7 @@
     globalThis.addEventListener=(...args)=>target.addEventListener(...args);
     globalThis.removeEventListener=(...args)=>target.removeEventListener(...args);
     globalThis.dispatchEvent=e=>target._dispatch(e,globalThis);
-    for(const type of ['message','messageerror','error','unhandledrejection'])Object.defineProperty(globalThis,'on'+type,{configurable:true,enumerable:true,get(){return targetState.handlers.get(type)||null;},set(fn){targetState.handlers.set(type,typeof fn==='function'?fn:null);}});
+    for(const type of ['message','messageerror','error','unhandledrejection'])Object.defineProperty(globalThis,'on'+type,{configurable:true,enumerable:true,get(){return targetState.handlers.get(type)||null;},set(fn){targetState.handlers.set(type,fn!==null&&(typeof fn==='function'||typeof fn==='object')?fn:null);}});
     globalThis.self=globalThis;
     globalThis.name='';
     const url=new URLCtor(entry);
@@ -790,11 +790,15 @@
         let u;try{u=new URL(t);if(u.origin==='null')throw new Error();}catch(_){throw new DOMException('Invalid target origin','SyntaxError');}
         return parentOrigin!=='null'&&u.origin===parentOrigin;
       }
-      const parentProxy=Object.freeze(Object.assign(Object.create(null),{
+      const parentProxy=Object.assign(Object.create(null),{
         postMessage(value,target='/',transfer=undefined) {
           if(accepts(target))codec.send(post,[],capture?{kind:'message',data:value}:value,typeof target==='object'?target:transfer);
         }
-      }));
+      });
+      // Self aliases preserve the restricted WindowProxy identity; they
+      // never expose the parent's realm, document or host capabilities.
+      for(const key of ['window','self','frames'])parentProxy[key]=parentProxy;
+      Object.freeze(parentProxy);
       Object.defineProperties(globalThis,{
         parent:{value:parentProxy},top:{value:parentProxy},frameElement:{value:null},origin:{value:frameOrigin}
       });
@@ -1126,6 +1130,7 @@
           }
         }));
       }
+      for(const key of ['window','self','frames'])proxy[key]=proxy;
       frame.proxy=Object.freeze(proxy);
       frames.set(el,frame);
       return frame;

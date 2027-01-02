@@ -443,3 +443,48 @@ test('bounded browser base64 codec works in page and isolated worker across cold
   try{tick(r,3);assert.deepEqual(diagnostics(r),[[true,expected],[true,expected]]);}finally{r.dispose();}
  }finally{e.dispose();}
 });
+
+test('worker event handler objects and abort dependencies survive fresh-process restore',async()=>{
+  const e=await tab({pool:false,clock:()=>0}),dir=mkdtempSync(join(tmpdir(),'stasis-worker-abort-'));
+  try{
+    register(e,{'abort.js':`
+      let calls=0;
+      const handler={handleEvent(){throw Error('handler attribute object is not a listener')}};
+      onmessage=handler;
+      dispatchEvent(new Event('message'));
+      const a=new AbortController(),b=new AbortController();
+      const first=AbortSignal.any([a.signal,b.signal]);
+      const second=AbortSignal.any([first]);
+      const order=[];
+      a.signal.addEventListener('abort',()=>{
+        order.push('source');
+        if(!first.aborted||!second.aborted)throw Error('dependent state not propagated');
+        b.abort('reentrant');
+      });
+      first.onabort=()=>order.push('first');
+      second.addEventListener('abort',()=>order.push('second'));
+      addEventListener('message',()=>{
+        const retained=onmessage===handler;
+        onmessage=1;
+        const primitive=onmessage===null;
+        a.abort();
+        postMessage({retained,primitive,order,brand:first.reason instanceof DOMException,
+          same:first.reason===second.reason&&first.reason===a.signal.reason,name:first.reason.name});
+        onmessage=()=>postMessage(++calls);
+      },{once:true});
+      postMessage('ready');
+    `});
+    e.eval("globalThis.events=[];globalThis.w=new Worker('abort.js');w.onmessage=e=>events.push(e.data)");
+    tick(e,3);assert.deepEqual(diagnostics(e),['ready']);
+    const file=join(dir,'worker.bin');writeFileSync(file,e.snapshotFull());e.dispose();
+    const script=`import {restoreEngine} from './src/index.js';
+      import {readFileSync} from 'node:fs';import assert from 'node:assert/strict';
+      const e=await restoreEngine(readFileSync(process.argv[1]),{clock:()=>0,pool:false});
+      e.eval("w.postMessage('abort')");for(let i=0;i<5;i++)e.tick();
+      assert.deepEqual(e.eval('events')[1],{retained:true,primitive:true,order:['source','first','second'],brand:true,same:true,name:'AbortError'});
+      e.eval("w.postMessage('next')");for(let i=0;i<5;i++)e.tick();
+      assert.equal(e.eval('events').at(-1),2);e.dispose();`;
+    const child=spawnSync(process.execPath,['--input-type=module','-e',script,file],{encoding:'utf8',timeout:30000});
+    assert.equal(child.status,0,child.stderr||String(child.error));
+  }finally{e.dispose();rmSync(dir,{recursive:true,force:true});}
+});

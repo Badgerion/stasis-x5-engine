@@ -11,9 +11,9 @@ const source=`<!doctype html><html><head><script>
   document.addEventListener('DOMContentLoaded',()=>document.querySelector('button').addEventListener('click',()=>{document.querySelector('output').textContent=String(++counter)}));
   parent.postMessage({ready:true,opaque:origin,host:typeof privateHost,bridge:typeof __stasisWorkerNetworkSubmit,resolver:typeof __stasisWorkerRead,parentDocument:typeof parent.document,storage:(()=>{try{localStorage;return true}catch(e){return e.name}})()}, '*');
   addEventListener('message',e=>{
-    if(e.source!==parent||e.origin!=='https://parent.example')throw Error('bad sender');
+    if(e.source!==parent||parent.window!==parent||parent.self!==parent||parent.frames!==parent||!Object.isFrozen(parent)||typeof parent.window.document!=='undefined'||e.origin!=='https://parent.example')throw Error('bad sender');
     document.querySelector('button').click();
-    parent.postMessage({counter,received:e.data},e.origin);
+    parent.window.postMessage({counter,received:e.data},e.origin);
     parent.postMessage('wrong origin','https://different.example');
   });
   </script></head><body><button>Increment</button><output>0</output></body></html>`;
@@ -40,7 +40,7 @@ test('sandboxed srcdoc has independent DOM and data-channel-only cross-realm mes
   const messages=e.eval('messages');assert.equal(messages.length,2);
   for(const m of messages){assert.equal(m.origin,'null');assert.deepEqual(m.data,{ready:true,opaque:'null',host:'undefined',bridge:'undefined',resolver:'undefined',parentDocument:'undefined',storage:'SecurityError'});}
   assert.deepEqual(messages.map(m=>m.source),[0,1]);
-  assert.equal(e.eval('framesForTest[0].contentDocument===null&&framesForTest[0].contentWindow.document===undefined'),true);
+  assert.equal(e.eval('framesForTest[0].contentDocument===null&&framesForTest[0].contentWindow.document===undefined&&framesForTest[0].contentWindow.window===framesForTest[0].contentWindow&&framesForTest[0].contentWindow.self===framesForTest[0].contentWindow&&framesForTest[0].contentWindow.frames===framesForTest[0].contentWindow'),true);
   e.eval("messageTo(0,{x:1},'https://parent.example');messageTo(0,{x:2});messageTo(1,{x:3});messageTo(1,{x:4})");tick(e,6);
   assert.deepEqual(e.eval("messages.slice(2).map(m=>[m.source,m.data.counter,m.data.received.x])"),[[0,1,2],[1,1,3],[1,2,4]]);
   assert.equal(e.evalFrame(frames[0].id,"document.querySelector('output').textContent"),'1');

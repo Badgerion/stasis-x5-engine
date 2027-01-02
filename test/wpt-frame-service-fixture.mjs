@@ -16,6 +16,8 @@ async_test(t=>{
   assert_equals(e.origin,'null');
   assert_equals(e.data.origin,'null');
   assert_equals(e.data.count,1);
+  assert_true(e.data.aliases);
+  assert_true(e.data.restricted);
   assert_equals(e.data.value,'actual child resource');
   t.done();
  }));
@@ -24,7 +26,7 @@ async_test(t=>{
 </script>`;
 const child=`<!doctype html><p>child</p><script src="/child.js"></script>`;
 const childScript=`let count=0;addEventListener('message',event=>{
- if(event.data==='go')parent.postMessage({origin:self.origin,count:++count,value:'actual child resource'},'*');
+ if(event.data==='go')parent.window.postMessage({origin:self.origin,count:++count,value:'actual child resource',aliases:parent.window===parent&&parent.self===parent&&parent.frames===parent,restricted:Object.isFrozen(parent)&&typeof parent.window.document==='undefined'},'*');
 });`;
 let requests=[];
 const server=https.createServer({cert:fs.readFileSync(root+'/tools/certs/web-platform.test.pem'),key:fs.readFileSync(root+'/tools/certs/web-platform.test.key')},(req,res)=>{
