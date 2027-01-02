@@ -218,3 +218,12 @@ Reference: [WHATWG Fetch standard](https://fetch.spec.whatwg.org/).
   revision locks, real ledger outcomes and explicit unmapped/unrun totals.
   The Temporal label identifies 13,562 independent variants; seven have
   measured missing-feature failures. Full feature execution remains open.
+
+- Fifth production increment: [genuine upstream dedicated-worker service](production-wpt-worker-service.md)
+  executes original generated worker wrappers, literal same-origin
+  importScripts graphs, remote harness messages and tagged worker-origin
+  network requests. The original CORS no-preflight worker and window
+  variants both pass 15/15 assertions; response URL variants both pass
+  4/4. The same 86-case matrix now runs the worker AbortSignal.any case;
+  actual failure evidence and a separate WebCryptoAPI cluster are tracked.
+  Standalone/module/shared/service workers and frame execution remain open.

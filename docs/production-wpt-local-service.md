@@ -1,6 +1,7 @@
 # Production WPT: bounded upstream local HTTP(S) service
 
-This adapter is the next Section 1 increment. It uses the **official pinned
+This document records the historical v1 Section 1 increment. See the
+[worker service v2](production-wpt-worker-service.md) for the next increment. It uses the **official pinned
 WPT server** instead of reading raw test bodies as if they had been served.
 It does not use Chromium, alter the guest engine, implement a general-purpose
 browser transport, or start the production network-identity milestone.

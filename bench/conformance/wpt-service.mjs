@@ -25,9 +25,10 @@ export function serviceClassification(c) {
  if(c.url.includes('pipe='))return {reason:'requires WPT response pipeline policy semantics'};
  if(/\.h2\./.test(c.source))return {reason:'requires HTTP/2 executor'};
  if(/\.(html|htm)$/.test(c.source)&&c.url.split(/[?#]/)[0]===c.source)return {mode:'service-window'};
+ if(/\.any\.js$/.test(c.source)&&c.url.split(/[?#]/)[0]===c.source.replace(/\.js$/,'.worker.html'))return {mode:'service-worker'};
  if(/\.any\.js$/.test(c.source)&&c.url.split(/[?#]/)[0]===c.source.replace(/\.js$/,'.html'))return {mode:'service-window'};
  if(/\.window\.js$/.test(c.source)&&c.url.split(/[?#]/)[0]===c.source.replace(/\.window\.js$/,'.window.html'))return {mode:'service-window'};
- return {reason:'service adapter currently supports window documents and generated window wrappers only'};
+ return {reason:'service adapter currently supports window documents and generated classic dedicated-worker wrappers only'};
 }
 export function requestService(input,{ca,method='GET',headers=[],body=null,maxBytes=4194304,timeout=3000}={}) {
  const u=serviceURL(input);
@@ -61,7 +62,20 @@ function checkSource(source){
  if(/\btest_driver\b|\b(?:WebSocket|EventSource|SharedWorker|Worker|ServiceWorker)\s*\(|\b(?:document\.cookie|cookieStore|localStorage|sessionStorage)\b|\bcredentials\s*:|\b(?:no-cors|navigate)\b|\bredirect\s*:/i.test(source))
    throw new Prerequisite('requires unsupported browser-control, worker, credential, or request-mode semantics');
 }
-export async function windowServiceTests(e,c,root,source){
+// Only literal classic importScripts edges are captured. The immutable worker
+// entry URL is the base even for imports issued by a dependency. Never execute
+// a host-side script or use a broad resolver.
+export function workerImportReferences(code){
+ const calls=/\bimportScripts\s*\(\s*((?:"[^"\\\r\n]*"|'[^'\\\r\n]*')(?:\s*,\s*(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'))*)\s*\)/g;
+ const references=[];
+ const remainder=code.replace(calls,(_match,args)=>{
+  for(const m of args.matchAll(/"([^"\\\r\n]*)"|'([^'\\\r\n]*)'/g))references.push(m[1]??m[2]);
+  return '';
+ });
+ if(/\bimportScripts\b/.test(remainder))throw new Prerequisite('requires dynamic worker import graph');
+ return references;
+}
+export async function windowServiceTests(e,c,root,source,mode='service-window'){
  const url=serviceDocumentURL(c),ca=fs.readFileSync(root+'/tools/certs/cacert.pem');
  const log=[];let bytes=0;
  async function get(target,options={}){
@@ -90,7 +104,38 @@ export async function windowServiceTests(e,c,root,source){
  if(blockers.length)throw new Prerequisite('document subresource not supported: '+blockers.join(','));
  const scripts=e.eval("Array.from(document.querySelectorAll('script')).map(s=>({src:s.getAttribute('src'),text:s.textContent,attrs:Array.from(s.attributes).map(a=>[a.name,a.value])}))");
  if(!scripts.length||scripts.length>32)throw new Prerequisite('no supported ordered scripts or script budget exceeded');
- const policy=new NetworkPolicy(url,'wpt-local-case').allowMutations(true);
+ const workerMode=mode==='service-worker';
+ if(workerMode){
+  // The exact upstream generated window must drive the actual Worker and
+  // collect its official remotely reported results. Only its single literal
+  // launch is supported; no synthetic done() or concatenated worker bodies.
+  const wrappers=scripts.filter(s=>s.src===null);
+  const match=wrappers.length===1&&wrappers[0].text.match(/^\s*fetch_tests_from_worker\(new Worker\("([^"\\\r\n]+)"\)\);\s*$/);
+  if(!match)throw new Prerequisite('unsupported generated worker launch');
+  const entry=serviceURL(match[1],url);
+  if(entry.origin!==new URL(url).origin||entry.pathname!=='/'+c.source.replace(/\.js$/,'.worker.js'))throw new Prerequisite('unexpected generated worker entry');
+  const captured=new Map();
+  async function capture(target){
+   target=serviceURL(target,entry.href);
+   if(target.origin!==entry.origin)throw new Prerequisite('cross-origin worker script graph');
+   if(captured.has(target.href))return;
+   if(captured.size>=32)throw new Prerequisite('worker import graph exceeds script budget');
+   const response=await get(target.href);
+   const code=text(response,'script');
+   captured.set(target.href,code);
+   if(target.pathname==='/resources/testharness.js'){
+    if(!response.body.equals(expected))throw Error('worker harness does not match pinned source');
+    return;
+   }
+   checkSource(code);
+   for(const spec of workerImportReferences(code))await capture(spec);
+  }
+  await capture(entry.href);
+  if(!captured.has(new URL('/resources/testharness.js',entry).href))throw new Prerequisite('worker harness missing');
+  if(![...captured.keys()].some(u=>new URL(u).pathname==='/'+c.source))throw new Prerequisite('worker original test body not captured');
+  e.registerModules(Object.fromEntries(captured),url);
+ }
+ const policy=new NetworkPolicy(url,'wpt-local-case').allowMutations(true).allowWorkerNetwork(workerMode);
  for(const proto of ['http:','https:'])for(const port of PORTS[proto])for(const d of domains)for(const prefix of ['','www.','www1.','www2.'])policy.allowCorsOrigin(proto+'//'+prefix+d+':'+port);
  e.configureNetwork(policy);
  let attached=false;
@@ -107,7 +152,7 @@ export async function windowServiceTests(e,c,root,source){
   }
   // The official testharness and reporter are trusted runner resources. Do not
   // apply application-prerequisite regexes to the harness's implementation.
-  if(!src.endsWith('/resources/testharness.js')&&!src.endsWith('/resources/testharnessreport.js'))checkSource(code);
+  if(!src.endsWith('/resources/testharness.js')&&!src.endsWith('/resources/testharnessreport.js')&&!(workerMode&&script.src===null))checkSource(code);
   const result=e.runScripts([{kind:'classic',src,code}],url);
   if(result.length!==1||result[0].status!=='ok')throw Error('script execution failed: '+JSON.stringify(result));
   if(src.endsWith('/resources/testharness.js')){
@@ -125,6 +170,7 @@ export async function windowServiceTests(e,c,root,source){
    if(r.credentials==='include')throw new Prerequisite('cookie-bearing request unsupported');
    const headers=[...r.headers];if(r.crossOrigin||!['GET','HEAD'].includes(r.method))headers.push(['origin',r.origin]);
    const response=await get(r.url,{method:r.method,headers,body:r.body});
+   if(r.worker)log.at(-1).worker={id:r.worker.id,url:r.worker.url};
    if(response.headers.some(([k,v])=>/^(set-cookie2?)$/i.test(k)||k==='content-encoding'&&v.toLowerCase()!=='identity'))throw new Prerequisite('response requires cookie or decoding semantics');
    if([301,302,303,307,308].includes(response.status))throw new Prerequisite('redirect handling not implemented by local adapter');
    if(!e.completeNetwork(policy,r.sequence,response))throw Error('network completion rejected');
@@ -133,6 +179,6 @@ export async function windowServiceTests(e,c,root,source){
   if(result)return {report:result,transport:log};
   if(!batch.requests.length)await new Promise(resolve=>setTimeout(resolve,2));
  }
- throw Error('WPT window service test did not complete within 256 ticks');
+ throw Error('WPT '+mode+' test did not complete within 256 ticks');
  }catch(error){error.transport=log;throw error}
 }
