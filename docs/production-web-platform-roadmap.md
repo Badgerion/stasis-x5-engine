@@ -258,3 +258,15 @@ Reference: [WHATWG Fetch standard](https://fetch.spec.whatwg.org/).
   passes). MessageEvent branding, null transfer-list element handling and
   ImageData clone timeouts are measured generic runtime gaps. Runtime
   fingerprint unchanged; no full-platform coverage claim.
+
+- Ninth production increment: [worker messaging and real ImageData cloning](production-worker-image-data.md).
+  Genuine MessageEvent class identity, transfer-list WebIDL conversion and
+  typed pixel data/alias preservation close four of the five remaining
+  measured worker cases (13/14 pass, zero subtest failures at the 20-second
+  profile). The final unmodified array pixel test exceeds the time budget;
+  extended test errors. A separate original-harness diagnostic reaches
+  128 MiB cap, then at 512 MiB allocation limit interrupts after reaching
+  469 MiB. Controlled complete pixel-pattern check passes but is not an
+  official WPT pass. Full Node 342/342 and Rust 175/175 regressions passed;
+  same fixed 86-case matrix unchanged. This identifies resource-profile
+  and harness-scaling work, without raising default engine limits.
