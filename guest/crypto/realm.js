@@ -196,5 +196,5 @@ function __stasisInstallCryptoRealm(ownerTrusted = null) {
 const __stasisCryptoRealm=__stasisInstallCryptoRealm();
 {
   const run=globalThis.__stasisRunTimers;
-  globalThis.__stasisRunTimers=()=>run()+__stasisCryptoRealm.pump();
+  globalThis.__stasisRunTimers=turn=>run(turn)+__stasisCryptoRealm.pump();
 }

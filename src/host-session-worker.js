@@ -23,7 +23,7 @@ function policy(desc){
 async function init(config){
   if(engine)throw new Error('host session already initialized');
   const options=config.engineOptions;
-  if(!options||typeof options!=='object'||Object.keys(options).some(k=>!['base','maxGuestMemoryBytes','nestedWasmMemoryBytes','experimentalLargeNestedWasm','wasmBytes','wasmPath'].includes(k)))
+  if(!options||typeof options!=='object'||Object.keys(options).some(k=>!['base','maxGuestMemoryBytes','nestedWasmMemoryBytes','experimentalLargeNestedWasm','experimentalLegacyNestedWasm','experimentalLegacyNestedWasmExecution','wasmBytes','wasmPath'].includes(k)))
     throw new TypeError('invalid isolated engine options');
   let callbacks={};
   if(config.hostModule){

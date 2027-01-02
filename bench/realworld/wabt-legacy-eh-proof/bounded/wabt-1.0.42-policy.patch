@@ -1,0 +1,216 @@
+diff --git a/include/wabt/interp/interp-inl.h b/include/wabt/interp/interp-inl.h
+index 9ebeb3b..6603df8 100644
+--- a/include/wabt/interp/interp-inl.h
++++ b/include/wabt/interp/interp-inl.h
+@@ -685,6 +685,7 @@ inline bool Table::classof(const Object* obj) {
+ 
+ // static
+ inline Table::Ptr Table::New(Store& store, TableType type, Ref init_ref) {
++  if (type.limits.initial > store.table_limit()) return {};
+   return store.Alloc<Table>(store, type, init_ref);
+ }
+ 
+@@ -712,6 +713,8 @@ inline bool Memory::classof(const Object* obj) {
+ 
+ // static
+ inline Memory::Ptr Memory::New(interp::Store& store, MemoryType type) {
++  if (!type.page_size || type.limits.initial > store.memory_limit() / type.page_size ||
++      type.limits.initial > SIZE_MAX / type.page_size) return {};
+   return store.Alloc<Memory>(store, type);
+ }
+ 
+diff --git a/include/wabt/interp/interp.h b/include/wabt/interp/interp.h
+index c785680..2b2734d 100644
+--- a/include/wabt/interp/interp.h
++++ b/include/wabt/interp/interp.h
+@@ -491,6 +491,18 @@ class Store {
+ 
+   std::set<Thread*>& threads();
+ 
++  // Embedder policy. Set/reset only at admitted outer host boundaries.
++  void SetFuel(u64 amount) { fuel_ = amount; }
++  bool ConsumeFuel(u64 amount) { if (amount > fuel_) return false; fuel_ -= amount; return true; }
++  void SetResourceLimits(u64 memory_bytes, u64 table_elements, u64 value_count, u64 thread_count) {
++    memory_limit_=memory_bytes; table_limit_=table_elements; value_limit_=value_count; thread_limit_=thread_count;
++  }
++  u64 memory_limit() const { return memory_limit_; }
++  u64 table_limit() const { return table_limit_; }
++  u64 value_limit() const { return value_limit_; }
++  u64 thread_limit() const { return thread_limit_; }
++  u64 fuel_remaining() const { return fuel_; }
++
+  private:
+   template <typename T>
+   friend class RefPtr;
+@@ -503,6 +515,11 @@ class Store {
+ 
+   static const int max_call_depth = 10;
+ 
++  u64 fuel_ = UINT64_MAX;
++  u64 memory_limit_ = UINT64_MAX;
++  u64 table_limit_ = UINT32_MAX;
++  u64 value_limit_ = UINT32_MAX;
++  u64 thread_limit_ = UINT32_MAX;
+   Features features_;
+   GCContext gc_context_;
+   // This set contains the currently active Thread objects.
+@@ -916,6 +933,8 @@ class Memory : public Extern {
+   void Mark(class Store&) override;
+ 
+   MemoryType type_;
++  u64 physical_limit_;
++  class Store* store_;
+   Buffer data_;
+   u64 pages_;
+ };
+@@ -1112,6 +1131,10 @@ class Thread {
+   void Mark();
+ 
+   Instance* GetCallerInstance();
++  // Callback can return Result::Error with a catchable tagged exception.
++  // Ordinary Trap return remains non-catchable. The embedder owns any opaque
++  // JS exception token via the exception tag/value and finalizers.
++  void SetHostException(Exception::Ptr exn) { host_exception_ = std::move(exn); }
+ 
+  private:
+   friend Store;
+@@ -1258,6 +1281,7 @@ class Thread {
+   // Exception handling requires tracking a separate stack of caught
+   // exceptions for catch blocks.
+   RefVec exceptions_;
++  Exception::Ptr host_exception_;
+ 
+   // Cached for convenience.
+   Store& store_;
+diff --git a/src/interp/interp.cc b/src/interp/interp.cc
+index ff869e0..cac667a 100644
+--- a/src/interp/interp.cc
++++ b/src/interp/interp.cc
+@@ -508,6 +508,9 @@ Result Func::Call(Store& store,
+                   Values& results,
+                   Trap::Ptr* out_trap,
+                   Stream* trace_stream) {
++  if (store.threads().size() >= store.thread_limit()) {
++    *out_trap = Trap::New(store, "nested reentry quota");return Result::Error;
++  }
+   Thread thread(store, trace_stream);
+   return DoCall(thread, params, results, out_trap);
+ }
+@@ -572,6 +575,9 @@ Result HostFunc::DoCall(Thread& thread,
+                         const Values& params,
+                         Values& results,
+                         Trap::Ptr* out_trap) {
++  if (!thread.store().ConsumeFuel(1)) {
++    *out_trap = Trap::New(thread.store(), "nested fuel exhausted");return Result::Error;
++  }
+   return callback_(thread, params, results, out_trap);
+ }
+ 
+@@ -634,7 +640,8 @@ Result Table::Grow(Store& store, u64 count, Ref ref) {
+     return Result::Error;
+   }
+   if (CanGrow<u32>(type_.limits, old_size, static_cast<u32>(count),
+-                   &new_size)) {
++                   &new_size) && new_size <= store.table_limit() &&
++      store.ConsumeFuel(count / 16 + 1)) {
+     // Grow the limits of the table too, so that if it is used as an
+     // import to another module its new size is honored.
+     type_.limits.initial += count;
+@@ -694,8 +701,8 @@ Result Table::Copy(Store& store,
+ }
+ 
+ //// Memory ////
+-Memory::Memory(class Store&, MemoryType type)
+-    : Extern(skind), type_(type), pages_(type.limits.initial) {
++Memory::Memory(class Store& store, MemoryType type)
++    : Extern(skind), type_(type), physical_limit_(store.memory_limit()), store_(&store), pages_(type.limits.initial) {
+   data_.resize(pages_ * type_.page_size);
+ }
+ 
+@@ -709,7 +716,10 @@ Result Memory::Match(class Store& store,
+ 
+ Result Memory::Grow(u64 count) {
+   u64 new_pages;
+-  if (CanGrow<u64>(type_.limits, pages_, count, &new_pages)) {
++  if (CanGrow<u64>(type_.limits, pages_, count, &new_pages) &&
++      new_pages <= physical_limit_ / type_.page_size &&
++      new_pages <= SIZE_MAX / type_.page_size &&
++      store_->ConsumeFuel(count * (type_.page_size / 64) + 1)) {
+     // Grow the limits of the memory too, so that if it is used as an
+     // import to another module its new size is honored.
+     type_.limits.initial += count;
+@@ -728,7 +738,7 @@ Result Memory::Grow(u64 count) {
+ }
+ 
+ Result Memory::Fill(u64 offset, u8 value, u64 size) {
+-  if (IsValidAccess(offset, 0, size)) {
++  if (IsValidAccess(offset, 0, size) && store_->ConsumeFuel(size/64+1)) {
+ #if WABT_BIG_ENDIAN
+     std::fill(data_.end() - offset - size, data_.end() - offset, value);
+ #else
+@@ -744,7 +754,7 @@ Result Memory::Init(u64 dst_offset,
+                     u64 src_offset,
+                     u64 size) {
+   if (IsValidAccess(dst_offset, 0, size) &&
+-      src.IsValidRange(src_offset, size)) {
++      src.IsValidRange(src_offset, size) && store_->ConsumeFuel(size/64+1)) {
+     std::copy(src.desc().data.begin() + src_offset,
+               src.desc().data.begin() + src_offset + size,
+ #if WABT_BIG_ENDIAN
+@@ -764,7 +774,7 @@ Result Memory::Copy(Memory& dst,
+                     u64 src_offset,
+                     u64 size) {
+   if (dst.IsValidAccess(dst_offset, 0, size) &&
+-      src.IsValidAccess(src_offset, 0, size)) {
++      src.IsValidAccess(src_offset, 0, size) && dst.store_->ConsumeFuel(size/64+1)) {
+ #if WABT_BIG_ENDIAN
+     auto src_begin = src.data_.end() - src_offset - size;
+     auto dst_begin = dst.data_.end() - dst_offset - size;
+@@ -962,12 +972,16 @@ Instance::Ptr Instance::Instantiate(Store& store,
+       }
+       ref = value.Get<Ref>();
+     }
+-    inst->tables_.push_back(Table::New(store, desc.type, ref).ref());
++    auto table = Table::New(store, desc.type, ref);
++    if (!table) {*out_trap=Trap::New(store,"nested table quota");return {};}
++    inst->tables_.push_back(table.ref());
+   }
+ 
+   // Memories.
+   for (auto&& desc : mod->desc().memories) {
+-    inst->memories_.push_back(Memory::New(store, desc.type).ref());
++    auto memory = Memory::New(store, desc.type);
++    if (!memory) {*out_trap=Trap::New(store,"nested memory quota");return {};}
++    inst->memories_.push_back(memory.ref());
+   }
+ 
+   // Globals.
+@@ -1323,6 +1337,8 @@ void Thread::Push(Ref ref) {
+ 
+ RunResult Thread::StepInternal(Trap::Ptr* out_trap) {
+   using O = Opcode;
++  TRAP_IF(!store_.ConsumeFuel(1), "nested fuel exhausted");
++  TRAP_IF(values_.size() > store_.value_limit(), "nested value stack quota");
+ 
+   u32& pc = frames_.back().offset;
+   auto& istream = mod_->desc().istream;
+@@ -1662,6 +1678,7 @@ RunResult Thread::StepInternal(Trap::Ptr* out_trap) {
+     case O::I64Extend32S:  return DoUnop(IntExtend<u64, 31>);
+ 
+     case O::InterpAlloca:
++      TRAP_IF(instr.imm_u32 > store_.value_limit() || values_.size() > store_.value_limit() - instr.imm_u32, "nested value stack quota");
+       values_.resize(values_.size() + instr.imm_u32);
+       // refs_ will be marked in InterpMarkRef.
+       break;
+@@ -2207,6 +2224,11 @@ RunResult Thread::DoCall(const Func::Ptr& func, Trap::Ptr* out_trap) {
+ 
+     Values results(func_type.results.size());
+     if (Failed(host_func->Call(*this, params, results, out_trap))) {
++      if (host_exception_) {
++        auto exn=std::move(host_exception_);
++        PopCall(); // restore actual Wasm caller before unwinding its handlers
++        return DoThrow(exn);
++      }
+       return RunResult::Trap;
+     }
+ 

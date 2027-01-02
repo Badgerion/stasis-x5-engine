@@ -48,11 +48,23 @@ function largeNestedWasmPolicy(options={}) {
   if(typeof flag!=='boolean'||(flag&&guestMemoryLimit(options)<512*1024*1024))throw new RangeError('experimentalLargeNestedWasm requires a boolean and at least 512 MiB admitted outer memory');
   return flag;
 }
+function legacyNestedWasmPolicy(options={}) {
+  const flag=options.experimentalLegacyNestedWasm??false;
+  if(typeof flag!=='boolean'||(flag&&!largeNestedWasmPolicy(options)))throw new RangeError('experimentalLegacyNestedWasm requires experimentalLargeNestedWasm and 512 MiB admitted outer memory');
+  return flag;
+}
+function legacyNestedWasmExecutionPolicy(options={}) {
+  const flag=options.experimentalLegacyNestedWasmExecution??false;
+  if(typeof flag!=='boolean'||(flag&&(!legacyNestedWasmPolicy(options)||guestMemoryLimit(options)<768*1024*1024)))throw new RangeError('experimentalLegacyNestedWasmExecution requires experimentalLegacyNestedWasm authorization and at least 768 MiB admitted outer memory');
+  return flag;
+}
 function authorizeNestedWasmRestore(inst, options) {
   const limit=nestedWasmMemoryLimit(options);
   if(inst.ex.stasis_nested_wasm_memory_limit()!==limit)
     throw new StasisSnapshotError('nested-wasm-memory-policy-mismatch','snapshot nested Wasm memory policy does not match supplied host authorization');
   if(inst.ex.stasis_large_nested_wasm()!==Number(largeNestedWasmPolicy(options)))throw new StasisSnapshotError('nested-wasm-large-policy-mismatch','snapshot large nested Wasm profile does not match host authorization');
+  if(inst.ex.stasis_legacy_nested_wasm()!==Number(legacyNestedWasmPolicy(options)))throw new StasisSnapshotError('nested-wasm-legacy-policy-mismatch','snapshot legacy nested Wasm profile does not match host authorization');
+  if(inst.ex.stasis_legacy_nested_wasm_execution()!==Number(legacyNestedWasmExecutionPolicy(options)))throw new StasisSnapshotError('nested-wasm-legacy-execution-policy-mismatch','snapshot legacy nested Wasm execution does not match host authorization');
 }
 const INTERNAL_HOST = ['__stasisNow', '__stasisNativeLayout', '__stasisRandomBytes'];
 const MAX_HOST_BRIDGE_BYTES = 64 * 1024 * 1024;
@@ -78,7 +90,7 @@ function bootstrapPhases(options={}) {
     const joined=names=>names.flatMap(name=>
       readFileSync(join(here, '..', 'assets', name), 'utf8').replace(/\r?\n$/, '').split(/\r?\n/))
       .filter(l => !l.trimStart().startsWith('//')).map(l => l.trimStart()).join('\n');
-    const before=joined(['guest.js','network.js','fonts.js','crypto.js','timing.js','image.js','blob.js','websocket.js','regexp-legacy.js','canvas.js','svg-raster.js','input.js','nested-wasm.js']);
+    const before=joined(['guest.js','network.js','fonts.js','crypto.js','timing.js','image.js','blob.js','websocket.js','eventsource.js','regexp-legacy.js','canvas.js','svg-raster.js','input.js','nested-wasm.js']);
     const after=joined(['workers.js','indexeddb.js','intl-data.js','intl.js']);
     const trace=options.experimentalSoftwareWebGL2Trace===true;
     const graphics=options.experimentalSoftwareWebGL2?(trace?'globalThis.__stasisGraphicsTraceEnabled=true;\n':'')+joined(['software-shader-stage.js','software-webgl2.js'])+'\n;__stasisInstallSoftwareWebGL2();':null;
@@ -254,6 +266,8 @@ async function makeInstance(slot, options = {}) {
   if(ex.stasis_set_nested_wasm_memory_limit(nestedWasmMemoryLimit(options))!==0)
     throw new StasisSnapshotError('guest-init','could not configure nested Wasm memory policy');
   if(ex.stasis_set_large_nested_wasm(Number(largeNestedWasmPolicy(options)))!==0)throw new StasisSnapshotError('guest-init','could not configure large nested Wasm profile');
+  if(ex.stasis_set_legacy_nested_wasm(Number(legacyNestedWasmPolicy(options)))!==0)throw new StasisSnapshotError('guest-init','could not configure legacy nested Wasm profile');
+  if(ex.stasis_set_legacy_nested_wasm_execution(Number(legacyNestedWasmExecutionPolicy(options)))!==0)throw new StasisSnapshotError('guest-init','could not configure legacy nested Wasm execution profile');
   // Register host functions in deterministic sorted order; guest heap
   // stores ids, so order is part of the snapshot format.
   function register(name, id) {
@@ -359,6 +373,36 @@ class Engine {
     if (status !== 0 || envelope.e) throw new Error(`guest error: ${envelope.e || 'guest error'}`);
     return envelope.u ? undefined : envelope.v;
   }
+  // Trusted host-only raw byte transport. The C export adopts the body
+  // allocation as a guest ArrayBuffer and owns it even on validation failure.
+  _completeLargeBinaryRaw(metadata,body) {
+    this._assertUsable();
+    const {ex,memory}=this._inst;
+    const meta=Buffer.from(JSON.stringify(metadata),'utf8');
+    if(meta.length>262144||!(body instanceof Uint8Array)||body.byteLength<=4*1024*1024||body.byteLength>32*1024*1024)throw new RangeError('raw network input exceeds limit');
+    let mp=0,bp=0,status,envelope;
+    this._evaluating=true;
+    try{
+      mp=ex.stasis_alloc(meta.length+1);
+      if(!mp)throw new StasisSnapshotError('guest-out-of-memory','cannot allocate raw network metadata');
+      bp=ex.stasis_alloc(body.byteLength);
+      if(!bp){ex.stasis_free(mp);mp=0;throw new StasisSnapshotError('guest-out-of-memory','cannot allocate raw network bytes');}
+      const heap=new Uint8Array(memory.buffer);
+      if(mp<0||mp+meta.length+1>heap.length||bp<0||bp+body.byteLength>heap.length)throw new Error('invalid raw network allocation');
+      heap.set(meta,mp);heap[mp+meta.length]=0;heap.set(body,bp);
+      status=ex.stasis_network_raw_complete(mp,meta.length,bp,body.byteLength);
+      bp=0; // C owns the body on every normal return.
+      ex.stasis_free(mp);mp=0;
+      const rptr=ex.stasis_result_ptr(),rlen=ex.stasis_result_len();
+      if(rptr<=0||rlen<0||rptr+rlen>memory.buffer.byteLength)throw new Error('invalid raw network result');
+      envelope=JSON.parse(Buffer.from(memory.buffer,rptr,rlen).toString('utf8'));
+    }catch(error){
+      if(error?.code==='guest-out-of-memory')throw error;
+      this._discardTrapped();throw new StasisSnapshotError('guest-trap','guest trapped; instance discarded: '+String(error?.message||error));
+    }finally{this._evaluating=false;}
+    if(status!==0||envelope.e)throw new Error('guest error: '+(envelope.e||'raw network completion failed'));
+    return envelope.v===true;
+  }
   tick() {
     this._assertUsable();
     // Preserve a real microtask checkpoint between worker tasks. Running
@@ -381,8 +425,30 @@ class Engine {
     // can enqueue more work. Return a bounded pressure-only turn rather
     // than raising quotas or invoking worker callbacks reentrantly.
     if(extra>0&&pressure()>=64)return extra;
-    const normal=this.eval('__stasisRunTimers()');drain();
+    const normal=this._tickTimerTasks();drain();
     return extra?extra+(Number(normal)||0):normal;
+  }
+  _tickTimerTasks() {
+    const batch=this.eval("typeof __stasisTakeTimerTasks==='function'?__stasisTakeTimerTasks():null");
+    if(batch===null)return this.eval('__stasisRunTimers()');
+    if(!batch||!Number.isFinite(batch.cutoff)||typeof batch.other!=='boolean'||
+       !Array.isArray(batch.ids)||batch.ids.length>16||
+       batch.ids.some(id=>!Number.isSafeInteger(id)||id<=0)){
+      throw new StasisSnapshotError('guest-error','invalid timer task batch');
+    }
+    let fired=0;
+    for(const id of batch.ids){
+      // A fresh bounded JS evaluation drains this task's Promise jobs.
+      // Errors propagate immediately: no remaining task or pump is hidden
+      // behind an interrupted/failed timer.
+      const work=this.eval('__stasisRunTimerTask('+id+','+JSON.stringify(batch.cutoff)+')');
+      if(work!==0&&work!==1)throw new StasisSnapshotError('guest-error','invalid timer task result');
+      fired+=work;
+    }
+    const turn={skipTimers:true,forceOther:batch.other,priorTimerCount:fired};
+    const rest=this.eval('__stasisRunTimers('+JSON.stringify(turn)+')');
+    if(!Number.isSafeInteger(rest)||rest<0)throw new StasisSnapshotError('guest-error','invalid task pump result');
+    return fired+rest;
   }
   loadNativeDocument(html, { viewport, stylesheets = {} } = {}) {
     this._assertUsable();
@@ -467,7 +533,7 @@ class Engine {
   }
   async restore(bytesOrChain, options = {}) {
     this._assertUsable();
-    return restoreEngine(bytesOrChain, { host: this._host, clock: this._slot.clock, layoutProvider: this._slot.layoutProvider, wasmBytes: this._inst.wasmBytes, maxGuestMemoryBytes:this._inst.maxGuestMemoryBytes, nestedWasmMemoryBytes:this._inst.ex.stasis_nested_wasm_memory_limit(), experimentalLargeNestedWasm:!!this._inst.ex.stasis_large_nested_wasm(), ...options });
+    return restoreEngine(bytesOrChain, { host: this._host, clock: this._slot.clock, layoutProvider: this._slot.layoutProvider, wasmBytes: this._inst.wasmBytes, maxGuestMemoryBytes:this._inst.maxGuestMemoryBytes, nestedWasmMemoryBytes:this._inst.ex.stasis_nested_wasm_memory_limit(), experimentalLargeNestedWasm:!!this._inst.ex.stasis_large_nested_wasm(), experimentalLegacyNestedWasm:!!this._inst.ex.stasis_legacy_nested_wasm(), experimentalLegacyNestedWasmExecution:!!this._inst.ex.stasis_legacy_nested_wasm_execution(), ...options });
   }
   dispose() {
     if (this._disposed) return;
@@ -621,7 +687,7 @@ function checkHeaders(chain, host, fingerprint = guestFingerprint(), memoryLimit
 
 export async function restoreEngine(bytesOrChain, { host = {}, clock = () => Date.now(), base = null, pool, ...options } = {}) {
   host=captureHostTable(host);
-  nestedWasmMemoryLimit(options);largeNestedWasmPolicy(options);
+  nestedWasmMemoryLimit(options);largeNestedWasmPolicy(options);legacyNestedWasmPolicy(options);legacyNestedWasmExecutionPolicy(options);
   const memoryLimit=guestMemoryLimit(options);
   let chain = Array.isArray(bytesOrChain) ? [...bytesOrChain] : [bytesOrChain];
   if (base && chain.length === 1 && decodeHeader(chain[0]).kind === 'pagediff') {
@@ -699,7 +765,7 @@ export class StasisPool {
       created: 0, evicted: 0, disposedInstances: 0, restores: 0, pooledRestores: 0,
       checkoutSamplesMs: [], restoreSamplesMs: [] };
   }
-  _key(host, options, size = MEMORY_BYTES) { return hostTableHash(host) + ":" + guestFingerprint(options) + ":" + size + ":" + guestMemoryLimit(options) + ":" + nestedWasmMemoryLimit(options) + ":" + Number(largeNestedWasmPolicy(options)); }
+  _key(host, options, size = MEMORY_BYTES) { return hostTableHash(host) + ":" + guestFingerprint(options) + ":" + size + ":" + guestMemoryLimit(options) + ":" + nestedWasmMemoryLimit(options) + ":" + Number(largeNestedWasmPolicy(options)) + ":" + Number(legacyNestedWasmPolicy(options)) + ":" + Number(legacyNestedWasmExecutionPolicy(options)); }
   _idleCount() { return [...this._buckets.values()].reduce((a, b) => a + b.length, 0); }
   _assertOpen() { if (this._disposed) throw new Error('pool disposed'); }
   _reserve(size) {

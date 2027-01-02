@@ -151,3 +151,15 @@ test('2.44 MB bounded public captured module body survives a frame restore witho
   assert.equal(r.evalFrame(id,'values.at(-1)'),'SecurityError');
  }finally{if(r)r.dispose();e.dispose();}
 });
+
+test('native split frame bootstrap retains aggregate UTF-8 source limit',async()=>{
+ const e=await createEngine();
+ try{
+  const errors=e.eval(`[ [' '.repeat(600*1024),' '.repeat(600*1024)], ['é'.repeat(300*1024),'é'.repeat(300*1024)] ].map(([first,second])=>{
+   try{__stasisNativeFrameCreate('https://frame.example/','',first,false,'{}',second);return 'unexpected';}
+   catch(e){return [e.name,e.message];}
+  })`);
+  assert.deepEqual(errors,[['RangeError','frame bootstrap exceeds capacity'],['RangeError','frame bootstrap exceeds capacity']]);
+  assert.deepEqual(e.eval('__stasisFrameIds()'),[]);
+ }finally{e.dispose();}
+});

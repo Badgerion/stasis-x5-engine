@@ -4,10 +4,10 @@
 //! stays leased across snapshots and is never implicitly dispatched
 //! again on restore.
 use crate::{Engine, StasisSnapshotError};
-use crate::format::Result;
+use crate::format::{Result, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashSet,BTreeMap};
 use url::Url;
 
 const MAX_URL: usize = 8192;
@@ -27,6 +27,7 @@ pub struct NetworkPolicy {
     additional_origins: HashSet<String>,
     allow_mutations: bool,
     allow_worker_network: bool,
+    large_resources: BTreeMap<String,(usize,String)>,
 }
 impl NetworkPolicy {
     /// Same-origin GET/HEAD/OPTIONS by default. The embedder must separately
@@ -37,7 +38,7 @@ impl NetworkPolicy {
             !durable_tab_scope.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
             return Err(denied("invalid durable network scope"));
         }
-        Ok(Self { document, scope: durable_tab_scope.to_owned(), additional_origins: HashSet::new(), allow_mutations: false, allow_worker_network: false })
+        Ok(Self { document, scope: durable_tab_scope.to_owned(), additional_origins: HashSet::new(), allow_mutations: false, allow_worker_network: false, large_resources:BTreeMap::new() })
     }
     /// Opt in to POST/PUT/PATCH/DELETE on authorized destinations.
     /// The durable ledger still owns external side-effect reconciliation.
@@ -61,6 +62,29 @@ impl NetworkPolicy {
         self.additional_origins.insert(origin_of(&url));
         Ok(self)
     }
+    /// Admit one immutable, credential-free, exact HTTPS static binary
+    /// resource to the explicit raw transfer API. The normal response
+    /// limit remains 4 MiB. At most two URLs, 32 MiB each, 64 MiB total.
+    pub fn allow_large_binary_resource(mut self,url:&str,length:usize,digest:&str)->Result<Self>{
+        let u=checked_url(url,None)?;
+        if u.scheme()!="https"||u.as_str()!=url||u.query().is_some()||url.contains('#')||
+            length<=MAX_RESPONSE||length>32*1024*1024||digest.len()!=64||
+            !digest.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||
+            self.large_resources.len()>=2||self.large_resources.contains_key(url)||
+            self.large_resources.values().map(|v|v.0).sum::<usize>()+length>64*1024*1024 {
+            return Err(denied("invalid large binary resource or aggregate"));
+        }
+        self.large_resources.insert(url.to_owned(),(length,digest.to_owned()));Ok(self)
+    }
+    fn large_manifest(&self)->Value {
+        json!(self.large_resources.iter().map(|(u,(n,h))|(u,n,h)).collect::<Vec<_>>())
+    }
+    fn large_fingerprint(&self)->Option<String>{
+        if self.large_resources.is_empty(){None}else{
+            let canonical=json!([self.document_url(),self.scope,self.large_manifest()]);
+            Some(sha256_hex(canonical.to_string().as_bytes()))
+        }
+    }
     pub fn document_url(&self) -> &str { self.document.as_str() }
     /// A stable ID for a durable operation ledger. Store request descriptor
     /// digest with the ID, reject mismatched payloads, and consult the ledger
@@ -74,14 +98,14 @@ impl NetworkPolicy {
     pub fn authorize_redirect(&self, current_url: &str, location: &str) -> Result<String> {
         let current = checked_url(current_url, None)?;
         let destination = checked_url(location, Some(&current))?;
-        if origin_of(&current) != origin_of(&destination) || !self.permits_origin(&current) {
+        if origin_of(&current) != origin_of(&destination) || !self.permits_origin(&current) || self.large_resources.contains_key(current.as_str()) {
             return Err(denied("redirect origin is not authorized"));
         }
         Ok(destination.into())
     }
     fn permits_origin(&self, url: &Url) -> bool {
         let origin = origin_of(url);
-        origin == origin_of(&self.document) || self.additional_origins.contains(&origin)
+        origin == origin_of(&self.document) || self.additional_origins.contains(&origin) || self.large_resources.contains_key(url.as_str())
     }
     fn authorize(&self, raw: RawRequest) -> Result<NetworkRequest> {
         if raw.scope != self.scope || raw.sequence == 0 || raw.sequence > 9_007_199_254_740_991 {
@@ -117,11 +141,16 @@ impl NetworkPolicy {
             return Err(denied("unsupported request policy"));
         }
         let cross_origin = origin_of(&target) != origin_of(&self.document);
+        let large=self.large_resources.contains_key(target.as_str());
+        if large&&(worker.is_some()||method!="GET"||raw.body.is_some()||raw.credentials=="include"||!simple_cors_headers(&raw.headers)) {
+            return Err(denied("large binary resource requires a main-realm credential-free GET"));
+        }
+
         if cross_origin && (raw.mode != "cors" || raw.credentials == "include" ||
             !matches!(method, "GET" | "HEAD" | "POST") || !simple_cors_headers(&raw.headers)) {
             return Err(denied("cross-origin request requires unsupported credentials or CORS preflight"));
         }
-        let credentials = if cross_origin || raw.credentials == "omit" { "omit".to_owned() }
+        let credentials = if cross_origin || large || raw.credentials == "omit" { "omit".to_owned() }
             else { raw.credentials.clone() };
         Ok(NetworkRequest {
             sequence: raw.sequence, operation_id: self.operation_id(raw.sequence),
@@ -303,7 +332,7 @@ impl Engine {
     /// Set the document URL before running page scripts. The trusted
     /// NetworkPolicy (not this guest-visible location) controls egress.
     pub fn configure_network(&mut self, policy: &NetworkPolicy) -> Result<()> {
-        self.eval(&format!("globalThis.__stasisNetworkConfigure({},{},{})", json!(policy.document_url()), json!(policy.scope), json!(policy.allow_worker_network)))?;
+        self.eval(&format!("globalThis.__stasisNetworkConfigure({},{},{},{},{})", json!(policy.document_url()), json!(policy.scope), json!(policy.allow_worker_network), json!(policy.large_fingerprint()), policy.large_manifest()))?;
         Ok(())
     }
     /// Claim queued requests. A claimed request is not emitted again
@@ -351,16 +380,39 @@ impl Engine {
         let request=serde_json::from_value::<RawRequest>(value).map_err(|_|denied("malformed leased request"))
             .and_then(|raw|policy.authorize(raw));
         let value=match (request, completion) {
-            (Ok(req), Ok(response)) => response.validate(policy,&req).unwrap_or_else(|_|json!({"error":"invalid-response"})),
+            (Ok(req), Ok(response)) => if policy.large_resources.contains_key(&req.url){json!({"error":"invalid-response"})}else{response.validate(policy,&req).unwrap_or_else(|_|json!({"error":"invalid-response"}))},
             (Ok(_), Err(failure)) => json!({"error":failure.code()}),
             (Err(_), _) => json!({"error":"denied"}),
         };
         self.finish_network(sequence,value)
     }
+    /// Dedicated raw byte transfer for an explicitly admitted immutable
+    /// static resource. Scope-bound single completion, no ambient egress.
+    pub fn complete_large_binary_network(&mut self,policy:&NetworkPolicy,sequence:u64,mut response:NetworkResponse)->Result<bool>{
+        self.check_network_context(policy)?;
+        if sequence==0||sequence>9_007_199_254_740_991{return Err(denied("invalid completion identifier"));}
+        let raw=self.eval(&format!("globalThis.__stasisNetworkLeased({sequence})"))?;
+        if raw.is_null(){return Ok(false);}
+        let request=serde_json::from_value::<RawRequest>(raw).map_err(|_|denied("malformed leased request")).and_then(|r|policy.authorize(r));
+        let req=match request{Ok(r)=>r,Err(_)=>return self.finish_network(sequence,json!({"error":"denied"}))};
+        let Some((length,digest))=policy.large_resources.get(&req.url) else{return self.finish_network(sequence,json!({"error":"invalid-response"}));};
+        if req.worker.is_some()||req.method!="GET"||req.credentials!="omit"||response.status!=200||response.redirected||
+            response.url!=req.url||response.body.len()!=*length||sha256_hex(&response.body)!=*digest||
+            self.eval(&format!("globalThis.__stasisNetworkLargeAvailable({sequence},{})",json!(req.url)))?.as_bool()!=Some(true){
+            return self.finish_network(sequence,json!({"error":"invalid-response"}));
+        }
+        let body=std::mem::take(&mut response.body);
+        let mut metadata=match response.validate(policy,&req){Ok(v)=>v,Err(_)=>return self.finish_network(sequence,json!({"error":"invalid-response"}))};
+        let map=metadata.as_object_mut().ok_or_else(||denied("invalid raw response metadata"))?;
+        map.remove("body");map.insert("sequence".into(),json!(sequence));
+        map.insert("digest".into(),json!(digest));map.insert("fingerprint".into(),json!(policy.large_fingerprint()));
+        self.complete_raw_network_body(&metadata,&body)
+    }
     fn check_network_context(&mut self, policy: &NetworkPolicy) -> Result<()> {
         let context=self.eval("globalThis.__stasisNetworkContext()")?;
         if context.get("document").and_then(Value::as_str)!=Some(policy.document_url()) ||
-            context.get("scope").and_then(Value::as_str)!=Some(policy.scope.as_str()) {
+            context.get("scope").and_then(Value::as_str)!=Some(policy.scope.as_str()) ||
+            context.get("largeFingerprint")!=Some(&json!(policy.large_fingerprint())) {
             return Err(denied("network policy scope/document does not match restored tab"));
         }
         Ok(())

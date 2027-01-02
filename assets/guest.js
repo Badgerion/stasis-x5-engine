@@ -3,6 +3,10 @@
 // ---- Timers: guest queue, host clock ----
 globalThis.__stasisTimers = [];
 globalThis.__stasisTimerSeq = 1;
+// All RAF callbacks delivered in one cooperative frame share the same
+// relative high-resolution rendering timestamp. Reset at each tick even
+// after an interrupted prior callback.
+let __stasisFrameTimestamp=null;
 function __stasisSchedule(fn, ms, interval, args) {
   const id = globalThis.__stasisTimerSeq++;
   const delay = Math.max(0, Number(ms) || 0);
@@ -13,25 +17,47 @@ globalThis.setTimeout = function (fn, ms) { return __stasisSchedule(fn, ms, fals
 globalThis.setInterval = function (fn, ms) { return __stasisSchedule(fn, ms, true, Array.prototype.slice.call(arguments, 2)); };
 globalThis.clearTimeout = function (id) { globalThis.__stasisTimers = globalThis.__stasisTimers.filter(t => t.id !== id); };
 globalThis.clearInterval = globalThis.clearTimeout;
-globalThis.__stasisRunTimers = function () {
-  // A host tick is a cooperative task checkpoint, not an unbounded
-  // event loop. Select the due work once at entry: if a callback takes
-  // a long time, its newly queued timer/RAF must not keep the same tick
-  // running indefinitely. New timers and not-yet-due timers remain in
-  // the snapshotable queue for the following checkpoint.
-  const cutoff = __stasisNow();
-  const ready = globalThis.__stasisTimers.filter(t => t.due <= cutoff)
-    .sort((a, b) => a.due - b.due || a.id - b.id);
-  let fired = 0;
-  for (const due of ready) {
-    if (fired >= 10000) break;
-    // An earlier callback may have cancelled this timer.
-    if (!globalThis.__stasisTimers.includes(due)) continue;
-    if (due.interval) due.due = Math.max(cutoff, __stasisNow()) + due.interval;
-    else globalThis.__stasisTimers = globalThis.__stasisTimers.filter(t => t.id !== due.id);
-    due.fn.apply(null, due.args);
-    fired++;
-  }
+// One host tick captures a bounded, ordered set of due task IDs at a
+// single clock cutoff. The main host executes these through separate
+// bounded guest evaluations, creating a Promise-job checkpoint between
+// real timer tasks. Newly scheduled tasks and the excess remain queued;
+// cancellation is checked at execution time, not only when sampled.
+const __stasisMainTimerTaskLimit=16;
+function __stasisTimerBatch(checkAdmission) {
+  __stasisFrameTimestamp=null;
+  globalThis.__stasisBeforeTimerTasks?.();
+  const cutoff=__stasisNow();
+  const other=!checkAdmission||globalThis.__stasisMainTimerAdmission?.()!==false;
+  const ids=other?globalThis.__stasisTimers.filter(t=>t.due<=cutoff)
+    .sort((a,b)=>a.due-b.due||a.id-b.id).slice(0,__stasisMainTimerTaskLimit).map(t=>t.id):[];
+  return {cutoff,other,ids};
+}
+function __stasisTimerTask(id,cutoff) {
+  const due=globalThis.__stasisTimers.find(t=>t.id===id&&t.due<=cutoff);
+  if(!due)return 0;
+  if(due.interval)due.due=Math.max(cutoff,__stasisNow())+due.interval;
+  else globalThis.__stasisTimers=globalThis.__stasisTimers.filter(t=>t.id!==id);
+  due.fn.apply(null,due.args);
+  return 1;
+}
+// The host serializes this bounded record after guest jobs have drained.
+// Use own data fields without a prototype, including the array, so page
+// Object/Array.prototype.toJSON cannot forge or spoil timer admission.
+const __stasisTimerSetPrototypeOf=Object.setPrototypeOf;
+Object.defineProperty(globalThis,'__stasisTakeTimerTasks',{value:()=>{
+  const {cutoff,other,ids}=__stasisTimerBatch(true);
+  __stasisTimerSetPrototypeOf(ids,null);
+  return {__proto__:null,cutoff,other,ids};
+}});
+Object.defineProperty(globalThis,'__stasisRunTimerTask',{value:__stasisTimerTask});
+globalThis.__stasisRunTimers=function(turn){
+  // Main hosts have already delivered their admitted tasks individually;
+  // the normal wrapper chain still pumps workers, frames and channels.
+  if(turn?.skipTimers===true)return 0;
+  // Native frame/legacy fallback retains a bounded due-task batch.
+  const {cutoff,ids}=__stasisTimerBatch(false);
+  let fired=0;
+  for(const id of ids)fired+=__stasisTimerTask(id,cutoff);
   return fired;
 };
 if (typeof globalThis.queueMicrotask !== 'function') {
@@ -48,7 +74,16 @@ if (typeof globalThis.queueMicrotask !== 'function') {
   };
 }
 globalThis.requestAnimationFrame = function (fn) {
-  return __stasisSchedule(function () { fn(__stasisNow()); }, 16, false, []);
+  if(typeof fn!=='function')throw new TypeError('Animation frame callback must be a function');
+  // The time origin/monotonic clock belongs to this realm, not the host
+  // epoch. Pin the internal timing primitive rather than a replaceable
+  // public Performance.prototype.now method.
+  const relativeNow=globalThis.__stasisAnimationTimestamp;
+  if(typeof relativeNow!=='function')throw new Error('Animation frame timing unavailable');
+  return __stasisSchedule(function () {
+    if(__stasisFrameTimestamp===null)__stasisFrameTimestamp=relativeNow();
+    fn(__stasisFrameTimestamp);
+  },16,false,[]);
 };
 globalThis.cancelAnimationFrame = globalThis.clearTimeout;
 // Realm-owned developer diagnostics. Console presentation is host-defined;

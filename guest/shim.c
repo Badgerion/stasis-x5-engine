@@ -581,7 +581,7 @@ static void set_exception_result(JSContext *c) {
   char buf[4096];
   snprintf(buf, sizeof(buf), "%.128s: %.3900s",
            n ? n : "Error", m ? m : interrupt_polls == 0 ? "interrupted" : "guest exception");
-  JSValue envelope = JS_NewObject(c);
+  JSValue envelope = JS_NewObjectProto(c, JS_NULL);
   JS_SetPropertyStr(c, envelope, "e", JS_NewString(c, buf));
   JSValue json = JS_JSONStringify(c, envelope, JS_UNDEFINED, JS_UNDEFINED);
   JS_FreeValue(c, envelope);
@@ -718,7 +718,7 @@ static int eval_context(JSContext *c, const char *code, int len) {
     return 1;
   }
   if (JS_IsUndefined(v)) { set_result("{\"u\":1}", 7); JS_FreeValue(c, v); return result_buf ? 0 : 1; }
-  JSValue wrap = JS_NewObject(c);
+  JSValue wrap = JS_NewObjectProto(c, JS_NULL);
   JS_SetPropertyStr(c, wrap, "v", JS_DupValue(c, v));
   JSValue json = JS_JSONStringify(c, wrap, JS_UNDEFINED, JS_UNDEFINED);
   JS_FreeValue(c, wrap);
@@ -742,6 +742,45 @@ static int eval_context(JSContext *c, const char *code, int len) {
 
 __attribute__((export_name("stasis_eval")))
 int stasis_eval(const char *code, int len) { return eval_context(ctx,code,len); }
+
+/* Trusted embedder-only raw response completion. The host has verified the
+   leased operation, exact resource digest/size, and response policy before
+   copying bytes into a guest malloc allocation. Adopt its allocation as an
+   ordinary guest ArrayBuffer. Ownership is transferred on every return. */
+static void raw_response_free(JSRuntime *runtime, void *opaque, void *ptr) {
+    (void)runtime;(void)opaque;free(ptr);
+}
+__attribute__((export_name("stasis_network_raw_complete")))
+int stasis_network_raw_complete(const char *meta,int meta_len,uint8_t *body,int len) {
+    if(!ctx||!meta||meta_len<=0||meta_len>262144||!body||len<=4*1024*1024||len>32*1024*1024){
+        free(body);const char e[]="{\"e\":\"invalid raw network input\"}";set_result(e,sizeof(e)-1);return 1;
+    }
+    JS_UpdateStackTop(rt);
+    interrupt_polls=STASIS_INTERRUPT_POLLS;
+    job_allowance=STASIS_JOB_LIMIT;
+    outer_checkpoint++;
+    nested_reset_budget();
+    JSValue m=JS_ParseJSON(ctx,meta,meta_len,"<stasis-raw-network>");
+    if(JS_IsException(m)){free(body);set_exception_result(ctx);return 1;}
+    JSValue b=JS_NewArrayBuffer(ctx,body,len,raw_response_free,NULL,0);
+    if(JS_IsException(b)){free(body);JS_FreeValue(ctx,m);set_exception_result(ctx);return 1;}
+    JSValue g=JS_GetGlobalObject(ctx),f=JS_GetPropertyStr(ctx,g,"__stasisNetworkCompleteRaw");
+    JSValue argv[2]={m,b};
+    JSValue v=JS_Call(ctx,f,g,2,argv);
+    JS_FreeValue(ctx,f);JS_FreeValue(ctx,g);JS_FreeValue(ctx,m);JS_FreeValue(ctx,b);
+    if(JS_IsException(v)){set_exception_result(ctx);return 1;}
+    int success=JS_ToBool(ctx,v);JS_FreeValue(ctx,v);
+    if(success<0){set_exception_result(ctx);return 1;}
+    top_level_pressure_allowance=STASIS_PRESSURE_JOB_STEPS;
+    top_level_pressure_scan_budget=STASIS_PRESSURE_JOB_SCAN;
+    top_level_pressure_cursor=0;
+    int status=run_jobs();
+    top_level_pressure_allowance=0;top_level_pressure_scan_budget=0;top_level_pressure_cursor=0;
+    if(status<0)return 1;
+    if(success)set_result("{\"v\":true}",10);else set_result("{\"v\":false}",11);
+    return result_buf?0:1;
+}
+
 
 /* Trusted embedder-only queue pressure. It reports no messages, realm IDs
    or data, and never runs JS. The host may schedule additional bounded

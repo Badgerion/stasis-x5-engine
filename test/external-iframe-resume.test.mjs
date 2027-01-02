@@ -190,3 +190,28 @@ test('external parent WindowProxy supports write-only replace and inert about:bl
    assert.equal(e.eval("events.at(-1)[0]"),'error');
  }finally{e.dispose();}
 });
+
+test('bounded large captured document data stays outside trusted frame bootstrap and private enrollment stays hidden',async()=>{
+ const src='https://child.example/app/large.js';
+ const source='/*'+'x'.repeat(430*1024)+'*/globalThis.enrollmentHidden=typeof __stasisFrameWorkerResources;globalThis.counter=1;addEventListener("message",()=>{counter++;parent.postMessage(counter,"*")});';
+ const approved=frameHost(u=>capture(u,'<script src="large.js"></script>',{resources:{[src]:source}}));
+ const e=await createEngine({pool:false,host:approved});
+ try{
+  setup(e);e.eval('globalThis.large=makeFrame('+JSON.stringify(child)+')');pump(e,12);
+  const id=e.eval('__stasisFrameIds()[0].id');
+  assert.equal(e.evalFrame(id,'enrollmentHidden'),'undefined');
+  assert.equal(e.evalFrame(id,'counter'),1);
+  e.eval('globalThis.savedProxy=large.contentWindow;large.contentWindow.postMessage("advance","*")');
+  const bytes=e.snapshotFull(),r=await restoreEngine(bytes,{pool:false,host:approved});
+  try{
+   assert.equal(r.eval('savedProxy===large.contentWindow'),true);
+   assert.equal(r.evalFrame(id,'typeof __stasisFrameWorkerResources'),'undefined');
+   pump(r,12);assert.equal(r.evalFrame(id,'counter'),2);
+   assert.ok(r.eval('events.some(x=>x[0]==="message"&&x[3]===2)'));
+  }finally{r.dispose();}
+ }finally{e.dispose();}
+ // Preserve original host capture aggregate limit, independently of trusted
+ // code capacity or the native table's aggregate worker-data budget.
+ const oversized=frameHost(u=>capture(u,'<script src="large.js"></script>',{resources:{[src]:'x'.repeat(513*1024)}}));
+ assert.throws(()=>oversized.__stasisResolveFrameDocument(child));
+});

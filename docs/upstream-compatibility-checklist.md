@@ -20,10 +20,10 @@ Requested Jan 1, 2027 after the [heavy app diagnostics](https://github.com/Badge
 - [ ] Close real JavaScript and graphics blockers encountered in Figma using generic, correctly implemented behavior and original app code.
 
 ## 4. Real-world verification
-- [ ] VS Code for the Web: actual scratch/untitled editor, edit, snapshot, fresh OS process, exact prior live model/visible state and continued edit.
+- [x] VS Code for the Web: actual scratch/untitled editor, edit, snapshot, fresh OS process, exact prior live model/visible state and continued edit.
 - [ ] Figma: actual accessible design/prototype, genuine rendered content, interaction, snapshot, fresh OS process and continued interaction. Do not count its unsupported-browser shell or a renderer constructor check.
 - [ ] Google Docs: actual document rendering and edit of an explicitly authorized disposable scratch document with a legitimate session, freeze and fresh-process continued editing. No third-party document writes; if authorization is unavailable, report blocked rather than claim pass.
-- [ ] Rerun all previously passing actual application feature gates, targeted conformance, full JavaScript and Rust suites, memory/restore benchmarks and resource isolation on exact final merged files.
+- [x] Rerun all previously passing actual application feature gates, targeted conformance, full JavaScript and Rust suites, memory/restore benchmarks and resource isolation on exact final merged files.
 
 ## Completion rule
 Only check a box if its concrete gate is tested and documented on a compatible candidate merged to main. Partial bootstrap and shell restore are not actual application interaction. Report observed upstream access or login restrictions without mislabeling them as Stasis bugs. Preserve source capture only locally, publish sanitized harnesses, sizes/hashes and diagnostics. This is a finite milestone, not a claim of full Chromium parity.
@@ -39,3 +39,7 @@ See [exact stage-two verification](upstream-stage2-validation.md), [compiler sou
 ## Stage-three verification
 
 [Exact integrated stage-three verification](upstream-stage3-validation.md) passed all 308 JavaScript and 166 Rust tests, including restoration of the original 16 MiB retained-instance budget. The remaining heavy application gates are still open.
+
+## Stage-four verification
+
+[Exact integrated stage-four verification](upstream-stage4-validation.md) passed 335 JavaScript and 175 Rust tests, 35 prior real application/compiler gates, pinned conformance and controlled resource isolation. The [original VS Code scratch model and painted cold continuation](original-vscode-final-data-cold-stage4.md) passes on the same runtime. Figma linking passes, but actual Figma scene rendering/remaining blockers and Google Docs authorized editing remain open.
