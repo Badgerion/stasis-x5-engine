@@ -48,3 +48,17 @@ fn raf_relative_timer_scheduler_survives_epoch_clock_and_cold_resume() {
     time.store(epoch+33,Ordering::SeqCst);r.tick().unwrap();
     assert_eq!(r.eval("frames").unwrap(),json!([[16,16],[33,33]]));
 }
+
+#[test]
+fn timer_batch_ignores_inherited_to_json_across_cold_restore() {
+    let clock:Clock=Arc::new(||1000.0);
+    let mut e=create_engine(host(),clock.clone()).unwrap();
+    e.eval("globalThis.turns=[];for(let i=0;i<18;i++)setTimeout(()=>{turns.push(i);if(i===0)Promise.resolve().then(()=>turns.push('micro'))},0);Array.prototype.toJSON=()=>['forged'];Object.prototype.toJSON=()=>({forged:true})").unwrap();
+    assert_eq!(e.tick().unwrap(),json!(16));
+    assert_eq!(e.eval("turns.join(',')").unwrap(),json!("0,micro,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"));
+    let snapshot=e.snapshot_full();drop(e);
+    let mut r=restore_engine(&[&snapshot],None,host(),clock).unwrap();
+    assert_eq!(r.tick().unwrap(),json!(2));
+    assert_eq!(r.eval("turns.join(',')").unwrap(),json!("0,micro,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17"));
+    assert_eq!(r.tick().unwrap(),json!(0));
+}

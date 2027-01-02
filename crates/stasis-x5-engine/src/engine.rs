@@ -1240,7 +1240,7 @@ impl Pool {
     }
 
     fn bucket_key(&self, host: &HostTable, base_id: Option<&str>) -> String {
-        format!("{}|{}|{}|{}|{}|{}|{}", host_table_hash(host), base_id.unwrap_or("none"), DEFAULT_MEMORY_BYTES, self.limits.nested_wasm_memory_bytes, self.limits.max_guest_memory_bytes,self.limits.experimental_large_nested_wasm,self.limits.experimental_legacy_nested_wasm,self.limits.experimental_legacy_nested_wasm_execution)
+        format!("{}|{}|{}|{}|{}|{}|{}|{}", host_table_hash(host), base_id.unwrap_or("none"), DEFAULT_MEMORY_BYTES, self.limits.nested_wasm_memory_bytes, self.limits.max_guest_memory_bytes,self.limits.experimental_large_nested_wasm,self.limits.experimental_legacy_nested_wasm,self.limits.experimental_legacy_nested_wasm_execution)
     }
 
     pub fn warmup(&self, count: usize) -> Result<()> {

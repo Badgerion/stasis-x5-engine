@@ -40,7 +40,15 @@ function __stasisTimerTask(id,cutoff) {
   due.fn.apply(null,due.args);
   return 1;
 }
-Object.defineProperty(globalThis,'__stasisTakeTimerTasks',{value:()=>__stasisTimerBatch(true)});
+// The host serializes this bounded record after guest jobs have drained.
+// Use own data fields without a prototype, including the array, so page
+// Object/Array.prototype.toJSON cannot forge or spoil timer admission.
+const __stasisTimerSetPrototypeOf=Object.setPrototypeOf;
+Object.defineProperty(globalThis,'__stasisTakeTimerTasks',{value:()=>{
+  const {cutoff,other,ids}=__stasisTimerBatch(true);
+  __stasisTimerSetPrototypeOf(ids,null);
+  return {__proto__:null,cutoff,other,ids};
+}});
 Object.defineProperty(globalThis,'__stasisRunTimerTask',{value:__stasisTimerTask});
 globalThis.__stasisRunTimers=function(turn){
   // Main hosts have already delivered their admitted tasks individually;

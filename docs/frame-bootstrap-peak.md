@@ -40,3 +40,12 @@ guest bytes; six pool hits, zero fallbacks, one retained 16 MiB instance.
 The original strict 16 MiB production bootstrap test also passed. This
 is an exact resource regression correction, not general frame or
 browser parity.
+
+The affected native-guest JS suite ran 52 tests (Collator, Crypto, frame
+capture/data/worker/iframe, Intl mixed/date, and worker behavior), 51 passed.
+The one failure also reproduces on the separately integrated candidate:
+new timer task batch serialization rejects a deliberately poisoned
+Array.prototype.toJSON in the existing classic-worker authority test.
+It is an independent timer scheduling regression, not a frame-memory or
+realm-capture failure, and is tracked separately. The new test-only
+aggregate ASCII/UTF-8 cap check also passed (1/1).

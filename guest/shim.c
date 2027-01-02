@@ -581,7 +581,7 @@ static void set_exception_result(JSContext *c) {
   char buf[4096];
   snprintf(buf, sizeof(buf), "%.128s: %.3900s",
            n ? n : "Error", m ? m : interrupt_polls == 0 ? "interrupted" : "guest exception");
-  JSValue envelope = JS_NewObject(c);
+  JSValue envelope = JS_NewObjectProto(c, JS_NULL);
   JS_SetPropertyStr(c, envelope, "e", JS_NewString(c, buf));
   JSValue json = JS_JSONStringify(c, envelope, JS_UNDEFINED, JS_UNDEFINED);
   JS_FreeValue(c, envelope);
@@ -718,7 +718,7 @@ static int eval_context(JSContext *c, const char *code, int len) {
     return 1;
   }
   if (JS_IsUndefined(v)) { set_result("{\"u\":1}", 7); JS_FreeValue(c, v); return result_buf ? 0 : 1; }
-  JSValue wrap = JS_NewObject(c);
+  JSValue wrap = JS_NewObjectProto(c, JS_NULL);
   JS_SetPropertyStr(c, wrap, "v", JS_DupValue(c, v));
   JSValue json = JS_JSONStringify(c, wrap, JS_UNDEFINED, JS_UNDEFINED);
   JS_FreeValue(c, wrap);

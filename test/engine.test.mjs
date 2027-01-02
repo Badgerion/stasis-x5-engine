@@ -282,3 +282,16 @@ test('timer task checkpoints preserve MessagePort fairness and microtask order',
    assert.equal(e.tick(),1);assert.deepEqual(e.eval('turns'),['portA','timer','micro','portB']);
  }finally{e.dispose()}
 });
+
+test('timer batch and host envelope ignore inherited toJSON across microtasks and cold restore',async()=>{
+ const e=await createEngine({clock:()=>1000,pool:false});let r;
+ try{
+   e.eval(`globalThis.turns=[];for(let i=0;i<18;i++)setTimeout(()=>{turns.push(i);if(i===0)Promise.resolve().then(()=>turns.push('micro'))},0);
+     Array.prototype.toJSON=()=>['forged'];Object.prototype.toJSON=()=>({forged:true});`);
+   assert.equal(e.tick(),16);
+   assert.equal(e.eval("turns.join(',')"),'0,micro,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15');
+   const bytes=e.snapshotFull();e.dispose();r=await restoreEngine(bytes,{clock:()=>1000,pool:false});
+   assert.equal(r.tick(),2);assert.equal(r.eval("turns.join(',')"),'0,micro,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17');
+   assert.equal(r.tick(),0);
+ }finally{r?.dispose();e.dispose()}
+});
