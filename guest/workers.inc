@@ -1001,8 +1001,8 @@ static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSV
     (void)t;
     uint32_t owner;
     if(worker_caller(c,&owner)||(frame&&owner))return JS_ThrowTypeError(c,"reentrant worker creation");
-    if(argc!=(frame?5:4) || !JS_IsString(argv[0]) || !JS_IsString(argv[1]) || !JS_IsString(argv[2]) ||
-       (frame&&!JS_IsString(argv[4])))
+    if(argc!=(frame?6:4) || !JS_IsString(argv[0]) || !JS_IsString(argv[1]) || !JS_IsString(argv[2]) ||
+       (frame&&(!JS_IsString(argv[4])||!JS_IsString(argv[5]))))
         return JS_ThrowTypeError(c,"invalid worker source");
     worker_reap_closed();
     WorkerState *w=NULL;
@@ -1017,6 +1017,16 @@ static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSV
         if(url)JS_FreeCString(c,url); if(code)JS_FreeCString(c,code); if(boot)JS_FreeCString(c,boot);
         worker_clear_exception(c);
         return JS_ThrowRangeError(c,"worker source exceeds limits or URL is invalid");
+    }
+    size_t suffix_len=0;
+    if(frame){
+        const char *suffix=JS_ToCStringLen(c,&suffix_len,argv[5]);
+        if(!suffix||suffix_len>1024u*1024u-boot_len){
+            if(suffix)JS_FreeCString(c,suffix);
+            JS_FreeCString(c,url);JS_FreeCString(c,code);JS_FreeCString(c,boot);
+            worker_clear_exception(c);return JS_ThrowRangeError(c,"frame bootstrap exceeds capacity");
+        }
+        JS_FreeCString(c,suffix);
     }
     size_t capture_len=0;
     const char *capture=NULL;
@@ -1129,6 +1139,16 @@ static JSValue worker_main_create_impl(JSContext *c, JSValueConst t,int argc,JSV
         return JS_ThrowTypeError(c,"worker realm bootstrap failed");
     }
     JS_FreeValue(child,init);
+    if(frame){
+        const char *suffix=JS_ToCStringLen(c,&suffix_len,argv[5]);
+        if(!suffix){worker_clear_exception(c);w->closed=1;worker_reap_closed();return JS_ThrowOutOfMemory(c);}
+        worker_enter_child(owner);
+        JSValue tail=JS_Eval(child,suffix,suffix_len,"<stasis-frame-bootstrap>",JS_EVAL_TYPE_GLOBAL);
+        worker_leave_child(owner);
+        JS_FreeCString(c,suffix);
+        if(JS_IsException(tail)){worker_clear_exception(child);w->closed=1;worker_reap_closed();return JS_ThrowTypeError(c,"frame realm bootstrap failed");}
+        JS_FreeValue(child,tail);
+    }
     if(!frame){
         if(!worker_intl_source){w->closed=1;worker_reap_closed();return JS_ThrowTypeError(c,"worker Intl source unavailable");}
         worker_enter_child(owner);
@@ -1265,7 +1285,7 @@ static void install_worker_main_api(JSContext *c, JSValue global)
     JS_DefinePropertyValueStr(c,global,"__stasisNativeInstallIntlSource",
         JS_NewCFunction(c,worker_install_intl_source,"__stasisNativeInstallIntlSource",1),JS_PROP_CONFIGURABLE);
     worker_def(c,global,"__stasisNativeWorkerCreate",worker_main_create,4);
-    worker_def(c,global,"__stasisNativeFrameCreate",frame_main_create,5);
+    worker_def(c,global,"__stasisNativeFrameCreate",frame_main_create,6);
     worker_def(c,global,"__stasisNativeWorkerSend",worker_main_send,4);
     worker_def(c,global,"__stasisNativeWorkerStep",worker_main_step,2);
     worker_def(c,global,"__stasisNativeWorkerTake",worker_main_take,1);

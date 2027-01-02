@@ -310,3 +310,279 @@ legacy try/catch translator implementation; bypassing validation cannot
 add that execution semantics. See [upstream Wasmi feature matrix](https://github.com/wasmi-labs/wasmi/blob/main/README.md).
 The Figma admission profile is therefore necessary but insufficient. Keep
 this actual failure distinct from the ordinary passing Wasmi regression gate.
+
+### Independent replacement-engine feasibility (legacy EH)
+
+[WABT 1.0.42](https://github.com/WebAssembly/wabt/tree/ff0ef7e0009402740c805a9744c09b05be063e48)
+implements legacy try/catch/catch_all alongside modern try_table. Its actual
+C++ interpreter was built unmodified with official WASI SDK 35 into an
+independent 2.1 MiB reactor, SHA-256
+`e8bf61f131d0eac4d6a2d69a1c1737970e0fc23e23e4c8faf78709ccc864b368`.
+The source-verified standalone diagnostic does not change the Stasis guest:
+
+```sh
+# WABT upstream pinned release, separately checked out
+sh bench/realworld/wabt-legacy-eh-proof/build.sh /path/to/wabt /path/to/proof-output
+# Optional already authorized exact decoded local Figma capture
+node /path/to/proof-output/proof.mjs validate /path/to/prototype-wasm.decoded
+```
+
+A 100-byte authored legacy exception fixture had first passed a native
+browser-style V8 WebAssembly oracle. WABT guest execution of exactly that
+fixture imported real memory and a host callback, threw and caught a tagged
+numeric exception, preserved imported memory identity, writes and growth,
+and captured a raw outer 16 MiB linear-memory image. A distinct process
+restored the image into the same reactor without reconstructing or starting
+the inner module; the original function then caught a new tag and returned
+30 (29 + 1), invoked the callback exactly once, retained prior memory bytes
+and grew memory again. The exact original public Figma capture also fully
+validated in the standalone WASI interpreter: 820 imports, zero callbacks,
+6,940 ms, 312,082,432 bytes allocated outer linear memory (within 512 MiB).
+No imports were invented or bound, no actual Figma execution/restore or
+rendering was claimed. The third-party capture, generated snapshot and
+interpreter binary are not committed.
+
+WABT is a reference/fidelity-first interpreter rather than an already
+production-hardened replacement for the Wasmi embedder. Its ordinary
+`Thread::Run()` executes unbounded loops; `Run(int)` exists but is not wired
+through public calls/start. Its memory growth uses the declared descriptor
+and vector allocation, without the Wasmi StoreLimits physical clamp. A
+catchable JS host throw is also distinct from WABT's ordinary HostFunc trap
+return; Emscripten catch_all cannot be replaced with a trap or fake value.
+A production integration must implement bounded allocation and shared
+fuel across start/reentry, separate actual/declared memory limits, correct
+trap versus imported JS exception semantics, JS handle lifetime and realm
+binding, table references, and cold cross-host regression. This diagnostic
+only proves the upstream interpreter can run inside portable linear memory
+and validate original bytes, not that those integration requirements are met.
+
+Another plausible upstream is WAMR 2.4.6
+(`0fa421193212b3fb45c7f59ec53662cc2851fcc7`), whose
+[feature matrix](https://github.com/wasm-micro-runtime/wasm-micro-runtime/blob/main/doc/stability_wasm_proposals.md)
+explicitly enables the legacy exception proposal in the interpreter. But its
+published runtime-host architecture list does not include wasm32-wasi, and
+its native callback ABI and instruction meter require a port audit. In
+particular the upstream metering issue
+[#5139](https://github.com/wasm-micro-runtime/wasm-micro-runtime/issues/5139)
+identifies per-entry rather than aggregate fuel accounting. WABT's tested
+WASI build is a more concrete portable next step. Neither a native host JIT
+nor rewriting the original application module satisfies portable resumption.
+
+A second independent **fixed-fixture-only** WABT experiment exercised
+initial bounded embedding semantics. A small version-specific patch adds
+Store-owned shared fuel, value/reentry limits, per-memory physical growth
+cap separate from the declared maximum (checked before native vector
+resize), table cap, weighted memory bulk/growth cost, and catchable
+host-tag propagation into the real interpreter's `DoThrow` path rather
+than treating a JS exception as a successful return or a core Wasm trap.
+It is intentionally not an arbitrary module loader. Reproduce it with:
+
+```sh
+sh bench/realworld/wabt-legacy-eh-proof/build-bounded.sh \
+  /path/to/clean-wabt-1.0.42 /path/to/new-bounded-proof-output
+```
+
+The independent patched reactor SHA-256 was
+`0ed81e8f498710209e4020c8f137458ad16dcfc77fd0f6ab18784821628430e7`.
+The 177-byte authored fixture matched the native V8 oracle for its numeric
+tag, an actual throwing JS callback caught via legacy catch_all, and an
+ordinary unreachable trap that catch_all does not catch. The portable
+interpreter then proved:
+
+* a start function stuck in a real infinite loop stopped with fuel error;
+* an ordinary export stuck in a real infinite loop stopped with fuel error;
+* a genuine callback reentered the same Store and could not reset fuel,
+  and the nested spin consumed the shared fuel to zero;
+* a failed JavaScript callback was signaled as an opaque tagged exception
+  and reached the actual legacy catch_all, returning 99. Unreachable still
+  trapped rather than returning 99;
+* the actual imported memory retained 65,536 pages as its declared maximum
+  while physical growth was rejected beyond three pages; successful growth
+  through the Wasm opcode kept the genuine previous-page return;
+* distinct OS-process restore of 16 MiB raw outer memory retained prior
+  bytes and memory size. The restored module caught another real callback
+  error, resumed the original tagged function, preserved bytes and grew
+  again, with no new inner instantiation or replay.
+
+The proof callback bridge deliberately uses a fixed scalar exception token
+in its authored fixture. It does **not** yet preserve arbitrary JS exception
+object identity, JS tag identity, uncaught JS rethrows, or the QuickJS GC
+marking and finalization contract. The patch bounds the demonstrated Store
+resources, but does not replace production resource admission for arbitrary
+untrusted modules: total memory/table reservations over multiple objects,
+parser/translation allocation quotas and OOM recovery, weighted cost of
+all expensive opcodes and exception unwinding, imported typed references,
+all call/return/reentry variants and native cross-host integration need
+additional tests and review. The fixed fixture harness is isolated and not
+linked into the normal Stasis guest; no unchecked backend fallback exists.
+
+### Staged legacy-EH Module validation in the actual guest
+
+The standalone WABT proof is now followed by a **validation-only** guest
+increment. It vendors only the pinned Apache-2.0 interpreter/validator
+source subset and links the actual WABT code into the same QuickJS guest.
+There is no new host/WASI import. The existing Wasmi path remains the
+normal execution backend. A host must explicitly select both
+`experimentalLargeNestedWasm: true` and `experimentalLegacyNestedWasm: true`
+(Rust fields `experimental_large_nested_wasm` and
+`experimental_legacy_nested_wasm`) with the previously admitted 512 MiB
+outer memory. Both authorization bits are verified on cold restore and
+included in pooling identity. A regular module never selects the new path
+just because Wasmi rejects it. Selection requires actual decoded deprecated
+legacy EH operators; bounded wasmparser structural and full feature validation
+runs before WABT compiles it. One retained/attempted legacy module shares the
+existing large-module quota, including for a small legacy fixture. Modern
+try_table/exnref, imported or exported tags, nonnumeric signatures and
+unsupported features are not admitted by this narrow diagnostic profile.
+
+The actual Module retains genuine WABT translated code and metadata in the
+guest and can be snapshotted; attempting to instantiate it returns an
+explicit LinkError indicating the execution adapter is not admitted. It
+never routes to a host VM, fabricates imported functions, or returns a fake
+Instance. This is a staged validation boundary, not a completed renderer or
+production alternate interpreter. In particular, C++ allocation failure
+must still be treated as an outer guest failure; it is not a recoverable
+inner module allocation error. A separate production execution admission
+must enforce per-store and aggregate budgets and address full JS exception
+object retention and rethrow, callback identity and table get references.
+
+### Experimental alternate execution candidate
+
+A third authorization bit `experimentalLegacyNestedWasmExecution: true`
+(Rust `experimental_legacy_nested_wasm_execution`) additionally requires
+768 MiB of outer memory. Validation-only legacy mode is still a distinct,
+reauthorized profile; ordinary Wasmi remains the default. The execution
+candidate binds an actual WABT Store to the imported memory object and uses
+its real interpreter for numeric, typed table references and indirect
+calls. The C bridge retains actual QuickJS `JSValue` roots as bounded opaque
+host-exception tokens (maximum 64 simultaneously retained), so a legacy
+catch_all consumes real callback failures, numeric Infinity and object
+identity survive uncaught rethrow, and core Wasm traps stay noncatchable.
+The token is released on interpreter exception collection, not replaced with
+an error message. Same-store reentry invokes another interpreter thread
+with the same Store's current fuel; it does not restart the budget.
+
+The candidate retains a single alternate Store and the existing 64 MiB
+aggregate memory reservations across backends, 16–64 MiB physical memory
+per Store, 32,768 table elements per table (at most two admitted tables),
+32,768 stable reference handles, 32,768 numeric/value slots, 512 interpreter
+call frames, 16 reentrant interpreter threads, 65,536 Store objects and one
+50-million-unit fuel cap per top-level alternate invocation. The outer
+checkpoint's existing aggregate nested budget remains. Bulk memory/table
+work and legacy unwind handlers are additionally metered. Declared memory
+max remains independent of physical allocation and is never blindly
+allocated. No replay, host VM or untrusted native function pointer is used.
+The complete production readiness bar still includes arbitrary allocation
+failure handling (outer OOM is fatal rather than a recoverable inner trap),
+all reference types/tag exports/imports, shared memory, broader all-opcode
+metering/conformance and cross-host native regression. The original Figma
+renderer must still link its actual imports and produce genuine pixels; the
+new interpreter tests do not substitute for that application gate.
+
+Actual packaged-guest execution proof (`guest.wasm` SHA-256
+`b99e170a55c799ef55668efd405996d7dfb3208e91d476a88d17d8634fc3a331`):
+three new runtime tests plus the prior validation-only profile regression
+passed (4/4, no skips). The separately verified native oracle used a
+304-byte authored module. The original WABT execution in Stasis—not a
+host VM or replay—passed numeric tagged throw/catch, real JS callback
+catch_all, exact Infinity/undefined/object uncaught and rethrow identity,
+actual imported memory identity/start writes/growth/detachment, same-store
+funcref get/indirect calls and typed adapter identity, mutable global,
+callback reentry and its shared fuel stop, and a cold separate-process
+restore. A separate start-spin module exhausted fuel and released its
+owned memory binding; an actual i64 BigInt callback roundtrip preserved
+`-9007199254740993n`/`-9007199254740994n`. The explicit execution bit was
+reauthorized on restore. The Node→Rust→Node regression is also specified
+in `nested_wasm_resume.rs`; the native Rust combined gate is separate.
+The original application's genuine imported callback map, public static
+transport and authorized scene/session remain separate uncompleted gates.
+
+On the initial execution-enabled candidate, the actual unchanged original
+Figma module also passed native WABT validation with all three trusted
+profile bits set. The measured run transferred 30,411,604 bytes in
+97,332 ms under concurrent load, completed validation in 14,151 ms,
+returned the exact 820 imports/2,921 exports, and reached 777,715,712 bytes
+of outer linear memory under the explicit 768 MiB admission. No import was
+invented, bound or executed. The original native serialized WABT instruction
+stream was separately measured at 108,498,072 bytes in the isolated WASI
+proof. The WABT source/bytecode is not rewritten. The high-water mark is a
+reason to select at least 1 GiB explicitly for genuine app linking until
+memory allocation and integration performance are measured, not permission
+for an unbounded allocation. For this diagnostic:
+
+```sh
+node bench/realworld/figma-nested-wasm-compile.mjs \
+  /path/to/authorized-decoded-capture --legacy-execution-admission
+```
+
+The follow-up efficiency/safety increment reserves WABT serialized instruction
+storage from validated decoded operator/branch/body counts (10 bytes/operator,
+32 per branch target, 64 per code body, capped 160 MiB) rather than letting the
+large vector repeatedly double. It does not use an app-specific magic size,
+trust a JS-provided size, change bytecode or skip validation. Native Store
+collection is batched for ordinary exceptions but promptly releases retained
+JS exception roots and charges bounded object/table/reference scans against
+the outer checkpoint. Actual mirrored memory bytes also consume fuel per KiB
+(shared Store fuel during callbacks, outer checkpoint allowance otherwise).
+Mandatory state publication after a Wasm call/trap preserves actual writes and
+drains the allowance; an unadmitted subsequent inbound copy is rejected.
+The four execution and validation-only regressions passed with the rebuilt
+`5fe80f9b718887c372a1e276bc7d0d8bb41ca09ce095e3359299744b40741925`
+guest, including exact callback exception identity, reentry, source module
+state continuity, native table references and real `compileStreaming` of
+an authored `application/wasm` Response promise (`bodyUsed === true`). A
+malformed legacy module is rejected before native WABT translation.
+
+The optimized exact original direct benchmark passed again at 132,676 ms
+transfer (under concurrent load) and 14,019 ms validation, with exact
+820/2,921 metadata. Observed outer high-water remained **777,715,712 bytes**
+under 768 MiB, so the bytecode pre-reserve did not demonstrably reduce that
+metric and does not justify a smaller actual-app admission. It bounds and
+avoids repeated vector allocation work but higher-level guest allocator
+high-water must be measured separately.
+
+Native memory growth generation closes an additional measured legacy-Store
+compatibility gap. V8 genuinely detaches the previous JS ArrayBuffer even
+when the inner Wasm instruction `memory.grow(0)` succeeds. WABT now counts
+every successful real Memory::Grow (including zero pages) and the C mirror
+uses that native generation, not a guessed byte-length change, to detach
+and recreate the view. Failed growth leaves the generation and view intact.
+Failed start copies back native bytes **and** generation before releasing
+the memory binding. The generation and mirror epoch survive the same outer
+snapshot and cold OS-process restore. New tests matched V8 for successful
+zero-page opcode growth and failed start after zero-page growth; the actual
+Stasis tests also assert view detachment after fresh-process restore and
+unchanged view on failed growth. The existing ordinary Wasmi opcode
+zero-page detach remains a separate upstream-hook compatibility gap; this
+patch does not fabricate a Wasmi generation or rewrite that engine.
+
+Five focused actual WABT runtime/validation tests passed after the rebuild
+(`a8e3b4ae2d27d6dbf8e91b9c624187e05dadabcf3bf5a5ec9b973d797ad8848c`),
+zero failures or skips. The previous twelve ordinary Wasmi regression tests
+passed on the initial execution-enabled guest; the combined native host
+regression remains separately gated.
+
+**Exact original via real buffered stream Response:** the same hash-bound
+30,411,604-byte original capture was also passed through the actual guest's
+bounded `ReadableStream` and `Response` with `application/wasm`, then
+`WebAssembly.compileStreaming(Promise.resolve(response))`; `bodyUsed` was
+explicitly asserted true. The proof uses the already authorized local byte
+capture, not a fake successful network result or a rewritten application.
+The exact efficiency guest (`5fe80f9b...`) returned native WABT Module
+metadata with 820 imports/2,921 exports; measured transfer 134,777 ms under
+concurrent load, Response consume/validation 3,703 ms, outer high-water
+1,025,376,256 bytes under explicit 1 GiB. It is genuine streamed-Response
+consumption followed by bounded full compilation, not incremental engine
+translation or an actual live fetch. No imports were bound and no renderer
+execution or pixels are inferred. Reproduction:
+
+```sh
+node bench/realworld/figma-nested-wasm-compile.mjs \
+  /path/to/authorized-decoded-capture --legacy-execution-admission \
+  --stream-response --outer-memory-mib=1024
+```
+
+The optional `--guest-wasm-path` pins the independently verified guest
+artifact during parallel rebuilds. The real original application's larger
+public fetch and much larger pre-existing JS heap still require the
+separately admitted host transport and actual combined app gate.

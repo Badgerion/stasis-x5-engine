@@ -8,6 +8,8 @@ function __stasisInstallNetworkRealm(workerRealm,isolatedRealm,capturedLookup) {
   const pending = new Map(), cancellations = [];
   let nextId = 1, documentBase = workerRealm ? String(globalThis.__stasisWorkerEntryURL) : isolatedRealm ? String(globalThis.location.href) : 'about:blank', documentScope = null;
   let workersEnabled = false;
+  const MAX_LARGE_RESPONSE=32*1024*1024,MAX_LARGE_TOTAL=64*1024*1024;
+  let largeFingerprint=null,largeResources=new Map(),largeUsed=new Set(),largeBytes=0;
   const workerSubmit=workerRealm?globalThis.__stasisWorkerNetworkSubmit:null;
   const workerCancel=workerRealm?globalThis.__stasisWorkerNetworkCancel:null;
   const workerAlive=workerRealm?null:globalThis.__stasisNativeWorkerNetworkAlive;
@@ -574,6 +576,29 @@ function __stasisInstallNetworkRealm(workerRealm,isolatedRealm,capturedLookup) {
     forget(entry);
     return true;
   }
+  function completeRaw(value,buffer) {
+    if(workerRealm||isolatedRealm||!value||!(buffer instanceof ArrayBuffer))return false;
+    pruneClosedWorkers();
+    const e=pending.get(value.sequence),r=largeResources.get(value.url);
+    if(!e||e.state!=='leased'||e.request.worker)return false;
+    if(e.request.url!==value.url||e.request.method!=='GET'||!r||largeUsed.has(value.url)||
+       value.fingerprint!==largeFingerprint||r[0]!==buffer.byteLength||r[1]!==value.digest||
+       buffer.byteLength<=MAX_RESPONSE||buffer.byteLength>MAX_LARGE_RESPONSE||
+       largeBytes+buffer.byteLength>MAX_LARGE_TOTAL||value.status!==200||value.redirected){
+      forget(e);e.reject(error('TypeError','Network request failed: invalid-response'));return true;
+    }
+    // Count inbound bytes once per immutable resource per durable tab, even
+    // after consumption or restore. Host performs independent digest check.
+    largeUsed.add(value.url);largeBytes+=buffer.byteLength;
+    forget(e);
+    try{
+      const response=Object.create(Response.prototype);
+      Object.assign(response,{status:200,statusText:value.statusText||'',headers:new Headers(value.headers||[]),
+        _bytes:new Uint8Array(buffer),url:value.url,redirected:false,type:value.type==='cors'?'cors':'basic',bodyUsed:false});
+      response.headers.delete('set-cookie');response.headers.delete('set-cookie2');e.resolve(response);
+    }catch(ex){e.reject(ex);}
+    return true;
+  }
   function complete(sequence,value) {
     if(!workerRealm)pruneClosedWorkers();
     const entry=pending.get(sequence);
@@ -694,10 +719,20 @@ function __stasisInstallNetworkRealm(workerRealm,isolatedRealm,capturedLookup) {
   Object.defineProperties(globalThis,{
     __stasisWorkerNetworkSubmitBridge:{value:submitWorker},
     __stasisWorkerNetworkCancelBridge:{value:cancelWorker},
-    __stasisNetworkContext:{value:()=>({document:documentBase,scope:documentScope})},
-    __stasisNetworkConfigure:{value:(value,scope,enableWorkers=false)=>{
+    __stasisNetworkContext:{value:()=>({document:documentBase,scope:documentScope,largeFingerprint})},
+    __stasisNetworkLargeAvailable:{value:(sequence,url)=>{const e=pending.get(sequence);return !!e&&e.state==='leased'&&!e.request.worker&&e.request.url===url&&largeResources.has(url)&&!largeUsed.has(url);}},
+    __stasisNetworkCompleteRaw:{value:completeRaw},
+    __stasisNetworkConfigure:{value:(value,scope,enableWorkers=false,fingerprint=null,resources=[])=>{
       pruneClosedWorkers();
       if(pending.size||cancellations.length)throw new TypeError('Cannot change document URL with pending requests or cancellations');
+      if(!Array.isArray(resources)||resources.length>2||!(fingerprint===null&&resources.length===0||typeof fingerprint==='string'&&/^[0-9a-f]{64}$/.test(fingerprint)&&resources.length))throw new TypeError('Invalid large body policy');
+      let total=0;const picked=new Map();
+      for(const r of resources){if(!Array.isArray(r)||r.length!==3||typeof r[0]!=='string'||!Number.isInteger(r[1])||r[1]<=MAX_RESPONSE||r[1]>MAX_LARGE_RESPONSE||typeof r[2]!=='string'||!(/^[0-9a-f]{64}$/).test(r[2])||picked.has(r[0]))throw new TypeError('Invalid large body resource');total+=r[1];picked.set(r[0],[r[1],r[2]]);}
+      if(total>MAX_LARGE_TOTAL)throw new TypeError('Large binary aggregate exceeds limit');
+      const sameScope=documentBase===String(value)&&documentScope===String(scope);
+      if((sameScope&&largeFingerprint!==fingerprint)||(largeFingerprint!==null&&(!sameScope||largeFingerprint!==fingerprint)))throw new TypeError('Cannot change large binary policy or durable document scope in an admitted guest');
+      if(!sameScope){largeUsed=new Set();largeBytes=0;}
+      largeFingerprint=fingerprint;largeResources=picked;
       documentBase=String(value);documentScope=String(scope);workersEnabled=enableWorkers===true;
       const u=new URL(documentBase);
       Object.assign(location,{href:documentBase,origin:u.origin,protocol:u.protocol,host:u.host,hostname:u.hostname,pathname:u.pathname,search:u.search});

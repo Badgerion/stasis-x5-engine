@@ -1,0 +1,12 @@
+import fs from 'node:fs';import assert from 'node:assert/strict';import {createHash} from 'node:crypto';import {WASI} from 'node:wasi';
+const snapshot=new URL('legacy-eh-image.bin',import.meta.url),code=fs.readFileSync(new URL('proof.wasm',import.meta.url));
+const module=new WebAssembly.Module(code),initial=256,max=8192,restore=process.argv[2]==='restore',validate=process.argv[2]==='validate';
+const prior=restore?fs.readFileSync(snapshot):null;
+const memory=new WebAssembly.Memory({initial:prior?prior.length/65536:initial,maximum:max});let calls=0;
+const wasi=new WASI({version:'preview1',args:[],env:{},preopens:{},returnOnExit:true});
+const instance=new WebAssembly.Instance(module,{env:{memory},bridge:{multiply(n){calls++;return n*2}},wasi_snapshot_preview1:wasi.wasiImport});
+wasi.initialize(instance);const e=instance.exports;
+const err=()=>{const b=new Uint8Array(memory.buffer),i=e.proof_error(),j=b.indexOf(0,i);return Buffer.from(b.subarray(i,j)).toString()};
+if(validate){const f=fs.readFileSync(process.argv[3]);assert.equal(f.length,30411604);assert.equal(createHash('sha256').update(f).digest('hex'),'825d70ac2362a4942c6cb2dea7c4eda1bc0df2b46f2f01702f51b5fccfcc9e7d');const p=e.proof_alloc(f.length);assert.ok(p);new Uint8Array(memory.buffer,p,f.length).set(f);const t=performance.now(),result=e.proof_validate(p,f.length);console.log(JSON.stringify({outcome:result===820?'WABT_VALIDATED_ORIGINAL_FIGMA_NOT_INSTANTIATED':'WABT_VALIDATION_FAILED',result,message:err(),elapsedMs:Math.round(performance.now()-t),outerBytes:memory.buffer.byteLength,callbacks:calls}));e.proof_free(p);process.exitCode=result===820?0:1;}
+else if(restore){new Uint8Array(memory.buffer).set(prior);assert.equal(e.proof_get(0),34);assert.equal(e.proof_get(8),123);assert.equal(e.proof_call(29),30,err());assert.equal(calls,1);assert.equal(e.proof_get(0),58);assert.equal(e.proof_get(8),123);assert.equal(e.proof_grow(1),196608);console.log(JSON.stringify({outcome:'RESTORE_PASS',pid:process.pid,calls,priorBytes:prior.length,wasmHash:createHash('sha256').update(code).digest('hex')}));}
+else{assert.equal(e.proof_init(),0,err());assert.equal(e.proof_call(17),18,err());assert.equal(calls,1);assert.equal(e.proof_get(0),34);assert.equal(e.proof_put(8,123),0);assert.equal(e.proof_grow(1),131072);fs.writeFileSync(snapshot,new Uint8Array(memory.buffer));console.log(JSON.stringify({outcome:'FREEZE_PASS',pid:process.pid,calls,bytes:memory.buffer.byteLength,wasmHash:createHash('sha256').update(code).digest('hex')}));}

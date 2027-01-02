@@ -1,4 +1,4 @@
-import { StasisSnapshotError } from './format.js';
+import { StasisSnapshotError, sha256Hex } from './format.js';
 const denied = msg => new StasisSnapshotError('network-policy', msg);
 const fail = msg => { throw denied(msg); };
 const bytes = s => Buffer.byteLength(s);
@@ -35,7 +35,7 @@ const simple = headers => headers.every(([k,v]) => {
   }
 });
 export class NetworkPolicy {
-  #document; #scope; #mutations=false; #workerNetwork=false; #cors=new Set();
+  #document; #scope; #mutations=false; #workerNetwork=false; #cors=new Set(); #large=new Map();
   constructor(documentUrl, scope) {
     this.#document = checkedUrl(documentUrl);
     if (typeof scope !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(scope)) fail('invalid durable network scope');
@@ -51,11 +51,21 @@ export class NetworkPolicy {
     if (u.pathname!=='/' || u.search || origin.includes('#')) fail('CORS allowlist entries must be origins');
     this.#cors.add(u.origin); return this;
   }
+  allowLargeBinaryResource(url,length,sha256) {
+    const u=checkedUrl(url);
+    if(u.protocol!=='https:'||u.href!==url||u.search||url.includes('#')||!Number.isSafeInteger(length)||length<=4194304||length>32*1024*1024||
+       typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256)||this.#large.has(url)||this.#large.size>=2)fail('invalid large binary resource');
+    if([...this.#large.values()].reduce((n,v)=>n+v.length,0)+length>64*1024*1024)fail('large binary aggregate exceeds limit');
+    this.#large.set(url,Object.freeze({length,sha256}));return this;
+  }
+  largeResource(url) {return this.#large.get(url);}
+  get largeResources() {return [...this.#large].map(([url,v])=>[url,v.length,v.sha256]).sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0);}
+  get largeFingerprint() {return this.#large.size?sha256Hex(Buffer.from(JSON.stringify([this.documentUrl,this.scope,this.largeResources]))):null;}
   operationId(sequence) { if (!validId(sequence)) fail('invalid request sequence'); return this.#scope+':'+sequence; }
-  #allows(u) { return u.origin===this.#document.origin || this.#cors.has(u.origin); }
+  #allows(u) { return u.origin===this.#document.origin || this.#cors.has(u.origin) || this.#large.has(u.href); }
   authorizeRedirect(current, location) {
     const a=checkedUrl(current), b=checkedUrl(location,a);
-    if (!this.#allows(a) || a.origin!==b.origin) fail('redirect origin is not authorized');
+    if (!this.#allows(a) || a.origin!==b.origin || this.#large.has(a.href)) fail('redirect origin is not authorized');
     return b.href;
   }
   authorize(raw) {
@@ -79,8 +89,11 @@ export class NetworkPolicy {
     headersValid(headers,true);
     if (!['omit','same-origin','include'].includes(credentials) || !['same-origin','cors'].includes(mode) || !['follow','error','manual'].includes(redirect)) fail('unsupported request policy');
     const crossOrigin=target.origin!==this.#document.origin;
+    const large=this.#large.has(target.href);
+    if(large&&(worker||method!=='GET'||body!==null||credentials==='include'||!simple(headers)))fail('large binary resource requires a main-realm credential-free GET');
+
     if (crossOrigin && (mode!=='cors' || credentials==='include' || !['GET','HEAD','POST'].includes(method) || !simple(headers))) fail('cross-origin request requires unsupported credentials or preflight');
-    return {sequence:raw.sequence,operationId:this.operationId(raw.sequence),url:target.href,method,headers,body:body===null?null:Uint8Array.from(body),credentials:crossOrigin?'omit':credentials,mode,redirect,origin:this.#document.origin,crossOrigin,...(worker?{worker}: {})};
+    return {sequence:raw.sequence,operationId:this.operationId(raw.sequence),url:target.href,method,headers,body:body===null?null:Uint8Array.from(body),credentials:crossOrigin||large?'omit':credentials,mode,redirect,origin:this.#document.origin,crossOrigin,...(worker?{worker}: {})};
   }
   response(request,response) {
     if (!response || !Number.isInteger(response.status) || response.status<200 || response.status>599 ||
@@ -109,12 +122,12 @@ export class NetworkPolicy {
 function policyCheck(engine,policy) {
   if (!(policy instanceof NetworkPolicy)) fail('trusted NetworkPolicy required');
   const c=engine.eval('globalThis.__stasisNetworkContext()');
-  if(c?.document!==policy.documentUrl||c?.scope!==policy.scope) fail('network policy scope/document does not match restored tab');
+  if(c?.document!==policy.documentUrl||c?.scope!==policy.scope||c?.largeFingerprint!==policy.largeFingerprint) fail('network policy scope/document does not match restored tab');
 }
 export const networkMethods={
   configureNetwork(policy) {
     if (!(policy instanceof NetworkPolicy)) fail('trusted NetworkPolicy required');
-    this.eval('globalThis.__stasisNetworkConfigure('+JSON.stringify(policy.documentUrl)+','+JSON.stringify(policy.scope)+','+JSON.stringify(policy.workerNetworkEnabled)+')');
+    this.eval('globalThis.__stasisNetworkConfigure('+JSON.stringify(policy.documentUrl)+','+JSON.stringify(policy.scope)+','+JSON.stringify(policy.workerNetworkEnabled)+','+JSON.stringify(policy.largeFingerprint)+','+JSON.stringify(policy.largeResources)+')');
   },
   drainNetwork(policy) {
     policyCheck(this,policy);
@@ -142,8 +155,26 @@ export const networkMethods={
       if(typeof completion==='string') {
         if(!['denied','transport-error','interrupted','timeout','invalid-response'].includes(completion)) fail('invalid failure');
         value={error:completion};
-      } else { try { value=policy.response(req,completion); } catch { value={error:'invalid-response'}; } }
+      } else { try { if(policy.largeResource(req.url))fail('large binary resource requires dedicated completion'); value=policy.response(req,completion); } catch { value={error:'invalid-response'}; } }
     } catch { value={error:'denied'}; }
     return this.eval('globalThis.__stasisNetworkComplete('+sequence+','+JSON.stringify(value)+')')===true;
+  },
+  completeLargeBinaryNetwork(policy,sequence,response) {
+    policyCheck(this,policy);
+    if(!validId(sequence))fail('invalid completion identifier');
+    const raw=this.eval('globalThis.__stasisNetworkLeased('+sequence+')');
+    if(raw===null)return false;
+    let req,metadata,body;
+    try {
+      req=policy.authorize(raw);const r=policy.largeResource(req.url);
+      if(!r||req.worker||req.method!=='GET'||req.credentials!=='omit'||!response||response.status!==200||response.redirected!==false||
+         response.url!==req.url||!(response.body instanceof Uint8Array)||response.body.buffer instanceof SharedArrayBuffer||response.body.byteLength!==r.length||
+         !this.eval('globalThis.__stasisNetworkLargeAvailable('+sequence+','+JSON.stringify(req.url)+')'))fail('large binary completion is not authorized');
+      body=response.body;
+      if(sha256Hex(body)!==r.sha256)fail('large binary digest mismatch');
+      metadata=policy.response(req,{...response,body:[]});delete metadata.body;
+      Object.assign(metadata,{sequence,digest:r.sha256,fingerprint:policy.largeFingerprint});
+    }catch{return this.completeNetwork(policy,sequence,'invalid-response');}
+    return this._completeLargeBinaryRaw(metadata,body)===true;
   }
 };

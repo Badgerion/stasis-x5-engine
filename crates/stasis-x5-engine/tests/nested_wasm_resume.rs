@@ -134,3 +134,32 @@ fn imported_memory_and_large_profile_cross_node_rust_node() {
     "#,&[b.to_str().unwrap()]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+
+#[test]
+fn legacy_wabt_execution_cross_node_rust_node() {
+    let dir=std::env::temp_dir().join(format!("stasis-legacy-wabt-interop-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap(); let a=dir.join("node.bin");let b=dir.join("rust.bin");
+    node(r#"
+      import {createEngine} from './src/index.js';import fs from 'node:fs';import assert from 'node:assert/strict';
+      const raw=[0,97,115,109,1,0,0,0,1,10,2,96,1,127,1,127,96,1,127,0,2,24,2,3,101,110,118,1,102,0,0,3,101,110,118,6,109,101,109,111,114,121,2,1,1,4,3,2,1,0,13,3,1,0,1,7,16,2,3,114,117,110,0,1,6,109,101,109,111,114,121,2,0,10,25,1,23,0,65,0,32,0,16,0,54,2,0,6,127,32,0,8,0,7,0,65,1,106,11,11];
+      const e=await createEngine({pool:false,maxGuestMemoryBytes:768*1024*1024,experimentalLargeNestedWasm:true,experimentalLegacyNestedWasm:true,experimentalLegacyNestedWasmExecution:true});
+      e.eval('globalThis.log=[];globalThis.mem=new WebAssembly.Memory({initial:1,maximum:4});globalThis.m=new WebAssembly.Module(Uint8Array.from('+JSON.stringify(raw)+'));globalThis.i=new WebAssembly.Instance(m,{env:{memory:mem,f(n){log.push(n);if(n<0)throw Infinity;return n*2}}})');
+      assert.deepEqual(e.eval('[i.exports.run(17),new Int32Array(mem.buffer)[0],i.exports.memory===mem,log]'),[18,34,true,[17]]);
+      fs.writeFileSync(process.argv[1],e.snapshotFull());e.dispose();
+    "#,&[a.to_str().unwrap()]);
+    let bytes=std::fs::read(&a).unwrap();
+    let mut limits=GuestResourceLimits{max_guest_memory_bytes:768*1024*1024,experimental_large_nested_wasm:true,experimental_legacy_nested_wasm:true,..Default::default()};
+    assert_eq!(restore_engine_with_limits(&[&bytes],None,host_table(vec![]),system_clock(),limits).err().unwrap().code,"nested-wasm-legacy-execution-policy-mismatch");
+    limits.experimental_legacy_nested_wasm_execution=true;
+    let mut e=restore_engine_with_limits(&[&bytes],None,host_table(vec![]),system_clock(),limits).unwrap();
+    assert_eq!(e.eval("[i.exports.memory===mem,i.exports.run(19),new Int32Array(mem.buffer)[0],log]").unwrap(),json!([true,20,38,[17,19]]));
+    assert_eq!(e.eval("(()=>{try{i.exports.run(-1)}catch(x){return x===Infinity}})()").unwrap(),json!(true));
+    e.eval("new Int32Array(mem.buffer)[1]=71").unwrap();std::fs::write(&b,e.snapshot_full()).unwrap();e.dispose();
+    node(r#"
+      import {restoreEngine} from './src/index.js';import fs from 'node:fs';import assert from 'node:assert/strict';
+      const e=await restoreEngine(fs.readFileSync(process.argv[1]),{pool:false,maxGuestMemoryBytes:768*1024*1024,experimentalLargeNestedWasm:true,experimentalLegacyNestedWasm:true,experimentalLegacyNestedWasmExecution:true});
+      assert.deepEqual(e.eval('[i.exports.memory===mem,new Int32Array(mem.buffer)[0],new Int32Array(mem.buffer)[1],i.exports.run(21),log]'),[true,38,71,22,[17,19,-1,21]]);e.dispose();
+    "#,&[b.to_str().unwrap()]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

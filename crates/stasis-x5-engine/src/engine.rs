@@ -65,13 +65,19 @@ pub struct GuestResourceLimits {
     pub nested_wasm_memory_bytes: usize,
     /// Explicit bounded large nested-module profile (restore reauthorization required).
     pub experimental_large_nested_wasm: bool,
+    /// Separately admitted legacy-EH validation profile.
+    pub experimental_legacy_nested_wasm: bool,
+    /// Separately admitted legacy-EH execution.
+    pub experimental_legacy_nested_wasm_execution: bool,
 }
 impl Default for GuestResourceLimits {
-    fn default() -> Self { Self { max_guest_memory_bytes: MAX_SNAPSHOT_MEMORY_BYTES, nested_wasm_memory_bytes: DEFAULT_NESTED_WASM_MEMORY_BYTES, experimental_large_nested_wasm:false } }
+    fn default() -> Self { Self { max_guest_memory_bytes: MAX_SNAPSHOT_MEMORY_BYTES, nested_wasm_memory_bytes: DEFAULT_NESTED_WASM_MEMORY_BYTES, experimental_large_nested_wasm:false,experimental_legacy_nested_wasm:false,experimental_legacy_nested_wasm_execution:false } }
 }
 impl GuestResourceLimits {
     fn validate(self) -> Result<()> {
         validate_nested_wasm_memory(self.nested_wasm_memory_bytes)?;
+        if self.experimental_legacy_nested_wasm_execution&&(!self.experimental_legacy_nested_wasm||self.max_guest_memory_bytes<768*1024*1024){return Err(StasisSnapshotError::new("nested-wasm-legacy-execution-policy","legacy nested Wasm execution requires legacy authorization and 768 MiB admitted outer memory"));}
+        if self.experimental_legacy_nested_wasm&&!self.experimental_large_nested_wasm{return Err(StasisSnapshotError::new("nested-wasm-legacy-policy","legacy nested Wasm profile requires large nested Wasm authorization"));}
         if self.experimental_large_nested_wasm && self.max_guest_memory_bytes<512*1024*1024 {return Err(StasisSnapshotError::new("nested-wasm-large-policy", "large nested Wasm profile requires at least 512 MiB admitted outer memory"));}
         if !(DEFAULT_MEMORY_BYTES..=MAX_SNAPSHOT_MEMORY_BYTES).contains(&self.max_guest_memory_bytes) || self.max_guest_memory_bytes % 65536 != 0 {
             return Err(StasisSnapshotError::new("guest-memory-policy", "outer Wasm memory must be page-aligned between 16 MiB and 2 GiB"));
@@ -213,6 +219,7 @@ struct Instance {
     memory: Memory,
     eval_fn: TypedFunc<(i32, i32), i32>,
     eval_frame_fn: TypedFunc<(i32, i32, i32), i32>,
+    raw_network_fn: TypedFunc<(i32,i32,i32,i32),i32>,
     alloc_fn: TypedFunc<i32, i32>,
     free_fn: TypedFunc<i32, ()>,
     result_ptr_fn: TypedFunc<(), i32>,
@@ -222,6 +229,10 @@ struct Instance {
     nested_wasm_memory_fn: TypedFunc<(), i32>,
     set_large_nested_wasm_fn: TypedFunc<i32, i32>,
     large_nested_wasm_fn: TypedFunc<(), i32>,
+    set_legacy_nested_wasm_fn: TypedFunc<i32,i32>,
+    legacy_nested_wasm_fn: TypedFunc<(),i32>,
+    set_legacy_nested_wasm_execution_fn: TypedFunc<i32,i32>,
+    legacy_nested_wasm_execution_fn: TypedFunc<(),i32>,
     worker_pressure_fn: TypedFunc<(), i32>,
 }
 
@@ -379,6 +390,7 @@ fn make_instance(host: HostTable, clock: Clock, memory_limit: usize, policy: Gue
     let init_fn: TypedFunc<(), i32> = instance.get_typed_func(&mut store, "stasis_init").map_err(wrap_err)?;
     let eval_fn: TypedFunc<(i32, i32), i32> = instance.get_typed_func(&mut store, "stasis_eval").map_err(wrap_err)?;
     let eval_frame_fn: TypedFunc<(i32, i32, i32), i32> = instance.get_typed_func(&mut store, "stasis_eval_frame").map_err(wrap_err)?;
+    let raw_network_fn: TypedFunc<(i32,i32,i32,i32),i32> = instance.get_typed_func(&mut store,"stasis_network_raw_complete").map_err(wrap_err)?;
     let alloc_fn: TypedFunc<i32, i32> = instance.get_typed_func(&mut store, "stasis_alloc").map_err(wrap_err)?;
     let free_fn: TypedFunc<i32, ()> = instance.get_typed_func(&mut store, "stasis_free").map_err(wrap_err)?;
     let result_ptr_fn: TypedFunc<(), i32> = instance.get_typed_func(&mut store, "stasis_result_ptr").map_err(wrap_err)?;
@@ -391,27 +403,35 @@ fn make_instance(host: HostTable, clock: Clock, memory_limit: usize, policy: Gue
     let nested_wasm_memory_fn = instance.get_typed_func(&mut store, "stasis_nested_wasm_memory_limit").map_err(wrap_err)?;
     let set_large_nested_wasm_fn=instance.get_typed_func(&mut store,"stasis_set_large_nested_wasm").map_err(wrap_err)?;
     let large_nested_wasm_fn=instance.get_typed_func(&mut store,"stasis_large_nested_wasm").map_err(wrap_err)?;
+    let set_legacy_nested_wasm_fn=instance.get_typed_func(&mut store,"stasis_set_legacy_nested_wasm").map_err(wrap_err)?;
+    let legacy_nested_wasm_fn=instance.get_typed_func(&mut store,"stasis_legacy_nested_wasm").map_err(wrap_err)?;
+    let set_legacy_nested_wasm_execution_fn=instance.get_typed_func(&mut store,"stasis_set_legacy_nested_wasm_execution").map_err(wrap_err)?;
+    let legacy_nested_wasm_execution_fn=instance.get_typed_func(&mut store,"stasis_legacy_nested_wasm_execution").map_err(wrap_err)?;
     let worker_pressure_fn = instance.get_typed_func(&mut store, "stasis_worker_pressure").map_err(wrap_err)?;
-    let mut inst = Instance { store, memory, eval_fn, eval_frame_fn, alloc_fn, free_fn, result_ptr_fn, result_len_fn, register_fn, set_nested_wasm_memory_fn, nested_wasm_memory_fn, set_large_nested_wasm_fn, large_nested_wasm_fn, worker_pressure_fn };
+    let mut inst = Instance { store, memory, eval_fn, eval_frame_fn, raw_network_fn, alloc_fn, free_fn, result_ptr_fn, result_len_fn, register_fn, set_nested_wasm_memory_fn, nested_wasm_memory_fn, set_large_nested_wasm_fn, large_nested_wasm_fn, set_legacy_nested_wasm_fn,legacy_nested_wasm_fn,set_legacy_nested_wasm_execution_fn,legacy_nested_wasm_execution_fn,worker_pressure_fn };
     register_host(&mut inst)?;
     Ok(inst)
 }
 
-fn configure_nested_wasm_memory(inst: &mut Instance, bytes: usize, large:bool) -> Result<()> {
+fn configure_nested_wasm_memory(inst: &mut Instance, bytes: usize, large:bool, legacy:bool,exec:bool) -> Result<()> {
     validate_nested_wasm_memory(bytes)?;
     if inst.set_nested_wasm_memory_fn.call(&mut inst.store, bytes as i32).map_err(wrap_err)? != 0 {
         return Err(StasisSnapshotError::new("nested-wasm-memory-policy", "could not configure nested Wasm memory policy"));
     }
     if inst.set_large_nested_wasm_fn.call(&mut inst.store,large as i32).map_err(wrap_err)? !=0 {return Err(StasisSnapshotError::new("nested-wasm-large-policy", "could not configure large nested Wasm profile"));}
+    if inst.set_legacy_nested_wasm_fn.call(&mut inst.store,legacy as i32).map_err(wrap_err)?!=0{return Err(StasisSnapshotError::new("nested-wasm-legacy-policy","could not configure legacy nested Wasm profile"));}
+    if inst.set_legacy_nested_wasm_execution_fn.call(&mut inst.store,exec as i32).map_err(wrap_err)?!=0{return Err(StasisSnapshotError::new("nested-wasm-legacy-execution-policy","could not configure legacy nested Wasm execution"));}
     Ok(())
 }
-fn authorize_nested_wasm_restore(inst: &mut Instance, bytes: usize,large:bool) -> Result<()> {
+fn authorize_nested_wasm_restore(inst: &mut Instance, bytes: usize,large:bool,legacy:bool,exec:bool) -> Result<()> {
     validate_nested_wasm_memory(bytes)?;
     let actual = inst.nested_wasm_memory_fn.call(&mut inst.store, ()).map_err(wrap_err)? as usize;
     if actual != bytes {
         return Err(StasisSnapshotError::new("nested-wasm-memory-policy-mismatch", "snapshot nested Wasm memory policy does not match supplied host authorization"));
     }
     if inst.large_nested_wasm_fn.call(&mut inst.store,()).map_err(wrap_err)?!=large as i32{return Err(StasisSnapshotError::new("nested-wasm-large-policy-mismatch","snapshot large nested Wasm profile does not match host authorization"));}
+    if inst.legacy_nested_wasm_fn.call(&mut inst.store,()).map_err(wrap_err)?!=legacy as i32{return Err(StasisSnapshotError::new("nested-wasm-legacy-policy-mismatch","snapshot legacy nested Wasm profile does not match host authorization"));}
+    if inst.legacy_nested_wasm_execution_fn.call(&mut inst.store,()).map_err(wrap_err)?!=exec as i32{return Err(StasisSnapshotError::new("nested-wasm-legacy-execution-policy-mismatch","snapshot legacy nested Wasm execution does not match host authorization"));}
     Ok(())
 }
 
@@ -465,6 +485,7 @@ fn bootstrap_phases() -> [String;3] {
         .chain(include_str!("../../../assets/image.js").lines())
         .chain(include_str!("../../../assets/blob.js").lines())
         .chain(include_str!("../../../assets/websocket.js").lines())
+        .chain(include_str!("../../../assets/eventsource.js").lines())
         .chain(include_str!("../../../assets/regexp-legacy.js").lines())
         .chain(include_str!("../../../assets/canvas.js").lines())
         .chain(include_str!("../../../assets/svg-raster.js").lines())
@@ -632,6 +653,34 @@ impl Engine {
         result
     }
 
+    pub(crate) fn complete_raw_network_body(&mut self,metadata:&Value,body:&[u8])->Result<bool>{
+        let meta=metadata.to_string();
+        if meta.len()>262144||body.len()<=4*1024*1024||body.len()>32*1024*1024{
+            return Err(StasisSnapshotError::new("guest-input-limit","raw network input exceeds limit"));
+        }
+        self.execution_scope(|engine|{
+            fn trap(e:impl std::fmt::Display)->StasisSnapshotError{StasisSnapshotError::new("guest-trap",format!("guest trapped; instance discarded: {e}"))}
+            let inst=engine.inst.as_mut().ok_or_else(||trap("guest unavailable"))?;
+            let mp=inst.alloc_fn.call(&mut inst.store,(meta.len()+1) as i32).map_err(trap)?;
+            if mp==0{return Err(StasisSnapshotError::new("guest-out-of-memory","cannot allocate raw network metadata"));}
+            let bp=inst.alloc_fn.call(&mut inst.store,body.len() as i32).map_err(trap)?;
+            if bp==0{inst.free_fn.call(&mut inst.store,mp).map_err(trap)?;return Err(StasisSnapshotError::new("guest-out-of-memory","cannot allocate raw network bytes"));}
+            inst.memory.write(&mut inst.store,mp as usize,meta.as_bytes()).map_err(trap)?;
+            inst.memory.write(&mut inst.store,mp as usize+meta.len(),&[0]).map_err(trap)?;
+            inst.memory.write(&mut inst.store,bp as usize,body).map_err(trap)?;
+            // C owns and frees/adopts the body allocation on every normal return.
+            let status=inst.raw_network_fn.call(&mut inst.store,(mp,meta.len() as i32,bp,body.len() as i32)).map_err(trap)?;
+            inst.free_fn.call(&mut inst.store,mp).map_err(trap)?;
+            let ptr=inst.result_ptr_fn.call(&mut inst.store,()).map_err(trap)?;
+            let len=inst.result_len_fn.call(&mut inst.store,()).map_err(trap)?;
+            if ptr<=0||len<0||(ptr as usize).checked_add(len as usize).is_none_or(|end|end>inst.memory.data_size(&inst.store)){return Err(trap("invalid guest result"));}
+            let mut bytes=vec![0u8;len as usize];inst.memory.read(&inst.store,ptr as usize,&mut bytes).map_err(trap)?;
+            let envelope:Value=serde_json::from_slice(&bytes).map_err(trap)?;
+            if status!=0||envelope.get("e").is_some(){return Err(StasisSnapshotError::new("guest-error",envelope.get("e").and_then(Value::as_str).unwrap_or("raw network completion failed")));}
+            Ok(envelope.get("v").and_then(Value::as_bool)==Some(true))
+        })
+    }
+
     fn eval_inner(&mut self, code: &str, frame: Option<u32>) -> Result<Value> {
         fn trap(error: impl std::fmt::Display) -> StasisSnapshotError {
             StasisSnapshotError::new("guest-trap", format!("guest trapped; instance discarded: {error}"))
@@ -693,9 +742,30 @@ impl Engine {
         let mut extra=0;
         self.drain_worker_pressure(&mut budget,&mut extra)?;
         if extra>0&&self.worker_pressure()?>=64{return Ok(json!(extra));}
-        let normal=self.eval("__stasisRunTimers()")?;
+        let normal=self.tick_timer_tasks()?;
         self.drain_worker_pressure(&mut budget,&mut extra)?;
         Ok(if extra==0 {normal}else{json!(extra+normal.as_i64().unwrap_or(0))})
+    }
+    fn tick_timer_tasks(&mut self)->Result<Value>{
+        let batch=self.eval("typeof __stasisTakeTimerTasks==='function'?__stasisTakeTimerTasks():null")?;
+        if batch.is_null(){return self.eval("__stasisRunTimers()");}
+        let invalid=||StasisSnapshotError::new("guest-error","invalid timer task batch");
+        let cutoff=batch.get("cutoff").and_then(Value::as_f64).filter(|n|n.is_finite()).ok_or_else(invalid)?;
+        let other=batch.get("other").and_then(Value::as_bool).ok_or_else(invalid)?;
+        let ids=batch.get("ids").and_then(Value::as_array).filter(|ids|ids.len()<=16).ok_or_else(invalid)?;
+        let mut fired=0i64;
+        for id in ids {
+            let id=id.as_u64().filter(|id|*id>0&&*id<=9007199254740991).ok_or_else(invalid)?;
+            // Each real timer task receives its own guest job checkpoint;
+            // the outer execution_scope still bounds the entire host tick.
+            let work=self.eval(&format!("__stasisRunTimerTask({id},{cutoff})"))?.as_i64()
+                .filter(|work|*work==0||*work==1).ok_or_else(||StasisSnapshotError::new("guest-error","invalid timer task result"))?;
+            fired+=work;
+        }
+        let turn=json!({"skipTimers":true,"forceOther":other,"priorTimerCount":fired});
+        let rest=self.eval(&format!("__stasisRunTimers({turn})"))?.as_i64()
+            .filter(|work|*work>=0).ok_or_else(||StasisSnapshotError::new("guest-error","invalid task pump result"))?;
+        Ok(json!(fired+rest))
     }
 
     fn memory_view(&self) -> &[u8] {
@@ -885,7 +955,7 @@ pub fn create_engine_with_execution_policy(host: HostTable, clock: Clock, limits
     limits.validate()?;
     policy.validate()?;
     let mut inst = make_instance(host.clone(), clock, limits.max_guest_memory_bytes, policy)?;
-    configure_nested_wasm_memory(&mut inst, limits.nested_wasm_memory_bytes,limits.experimental_large_nested_wasm)?;
+    configure_nested_wasm_memory(&mut inst, limits.nested_wasm_memory_bytes,limits.experimental_large_nested_wasm,limits.experimental_legacy_nested_wasm,limits.experimental_legacy_nested_wasm_execution)?;
     let mut engine = Engine { inst: Some(inst), host, base: None, pool_record: None, execution_policy: policy, last_freeze_stats: None };
     for phase in bootstrap_phases() { engine.eval(&phase)?; }
     Ok(engine)
@@ -975,7 +1045,7 @@ pub fn restore_engine_with_execution_policy(chain_in: &[&[u8]], base: Option<&[u
     let memory = materialize_for_restore(&chain, engine_base.as_deref())?;
     let mut inst = make_instance(host.clone(), clock,limits.max_guest_memory_bytes, policy)?;
     overwrite_memory(&mut inst, &memory)?;
-    authorize_nested_wasm_restore(&mut inst, limits.nested_wasm_memory_bytes,limits.experimental_large_nested_wasm)?;
+    authorize_nested_wasm_restore(&mut inst, limits.nested_wasm_memory_bytes,limits.experimental_large_nested_wasm,limits.experimental_legacy_nested_wasm,limits.experimental_legacy_nested_wasm_execution)?;
     Ok(Engine { inst: Some(inst), host, base: engine_base, pool_record: None, execution_policy: policy, last_freeze_stats: None })
 }
 
@@ -1170,7 +1240,7 @@ impl Pool {
     }
 
     fn bucket_key(&self, host: &HostTable, base_id: Option<&str>) -> String {
-        format!("{}|{}|{}|{}|{}|{}", host_table_hash(host), base_id.unwrap_or("none"), DEFAULT_MEMORY_BYTES, self.limits.nested_wasm_memory_bytes, self.limits.max_guest_memory_bytes,self.limits.experimental_large_nested_wasm)
+        format!("{}|{}|{}|{}|{}|{}|{}", host_table_hash(host), base_id.unwrap_or("none"), DEFAULT_MEMORY_BYTES, self.limits.nested_wasm_memory_bytes, self.limits.max_guest_memory_bytes,self.limits.experimental_large_nested_wasm,self.limits.experimental_legacy_nested_wasm,self.limits.experimental_legacy_nested_wasm_execution)
     }
 
     pub fn warmup(&self, count: usize) -> Result<()> {
@@ -1185,7 +1255,7 @@ impl Pool {
             let created = (|| -> Result<Instance> {
                 let mut inst=make_instance(self.host.clone(),self.clock.clone(),self.limits.max_guest_memory_bytes,self.execution_policy)?;
                 overwrite_memory(&mut inst,&info.memory)?;
-                authorize_nested_wasm_restore(&mut inst,self.limits.nested_wasm_memory_bytes,self.limits.experimental_large_nested_wasm)?;
+                authorize_nested_wasm_restore(&mut inst,self.limits.nested_wasm_memory_bytes,self.limits.experimental_large_nested_wasm,self.limits.experimental_legacy_nested_wasm,self.limits.experimental_legacy_nested_wasm_execution)?;
                 Ok(inst)
             })();
             let mut inst=match created {
@@ -1247,7 +1317,7 @@ impl Pool {
             Some((mut inst, pristine, key)) => {
                 let prepared=(|| -> Result<()> {
                     if pristine.as_deref()!=Some(&info.id) {overwrite_memory(&mut inst,&info.memory)?;}
-                    authorize_nested_wasm_restore(&mut inst,self.limits.nested_wasm_memory_bytes,self.limits.experimental_large_nested_wasm)
+                    authorize_nested_wasm_restore(&mut inst,self.limits.nested_wasm_memory_bytes,self.limits.experimental_large_nested_wasm,self.limits.experimental_legacy_nested_wasm,self.limits.experimental_legacy_nested_wasm_execution)
                 })();
                 if let Err(error)=prepared {self.inner.release();return Err(error);}
                 Ok(Engine {
@@ -1295,7 +1365,7 @@ impl Pool {
                         let memory=materialize_for_restore(&chain,engine_base.as_deref())?;
                         overwrite_memory(&mut inst,&memory)?;
                     }
-                    authorize_nested_wasm_restore(&mut inst,self.limits.nested_wasm_memory_bytes,self.limits.experimental_large_nested_wasm)
+                    authorize_nested_wasm_restore(&mut inst,self.limits.nested_wasm_memory_bytes,self.limits.experimental_large_nested_wasm,self.limits.experimental_legacy_nested_wasm,self.limits.experimental_legacy_nested_wasm_execution)
                 })();
                 if let Err(error)=prepared {self.inner.release();return Err(error);}
                 Ok(Engine {

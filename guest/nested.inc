@@ -7,6 +7,28 @@
 typedef struct {uint32_t tag,pad;uint64_t bits;} SnValue;
 typedef struct {uint32_t argc,results;uint8_t args[64],result[16];} SnSig;
 typedef struct {uint8_t *ptr;size_t len;} SnMem;
+extern int sn_legacy_probe(const uint8_t*,size_t);
+extern int sn_legacy_preflight(const uint8_t*,size_t);
+extern void *sw_validate(const uint8_t*,size_t,size_t);
+extern const char *sw_meta(void*);
+extern const char *sw_error(void);
+extern void sw_free(void*);
+extern int sw_has_memory_import(void*);
+extern void *sw_instantiate(void*,uintptr_t,uint64_t*,size_t,const uint8_t*,size_t,int32_t);
+extern void sw_instance_free(void*);
+extern int sw_func_ref(void*,size_t,void*);
+extern int sw_func_arity(void*,size_t,void*);
+extern int sw_table_len(void*,size_t,void*);
+extern int sw_table_get(void*,size_t,void*,uint32_t);
+extern int sw_table_write(void*,size_t,void*,uint32_t,int32_t,int32_t,uint64_t*);
+extern int sw_signature(void*,size_t,void*,SnSig*);
+extern int sw_call(void*,size_t,void*,const SnValue*,size_t,SnValue*,size_t,uint64_t*);
+extern int sw_memory(void*,void*,SnMem*);
+extern uint64_t sw_memory_epoch(void*,void*);
+extern int sw_grow(void*,void*,uint32_t,uint64_t*);
+extern int sw_global(void*,size_t,void*,int,SnValue*);
+extern int sw_adapter_ref(void*,void*,const SnSig*,size_t);
+extern int sw_charge_mirror(void*,size_t,int);
 extern int sn_adapter_candidate(const uint8_t*,size_t);
 extern void *sn_compile(const uint8_t*,size_t,int);
 extern int sn_has_memory_import(void*);
@@ -30,7 +52,7 @@ extern int sn_global(void*,size_t,void*,int,SnValue*);
 extern const char *sn_error(void);
 static JSClassID nested_module_class,nested_live_class,nested_adapter_class,nested_memory_class;
 static unsigned nested_modules,nested_instances,nested_compile_turn,nested_standalone,nested_large_modules,nested_large_turn;
-static unsigned nested_large_profile;
+static unsigned nested_large_profile,nested_legacy_profile,nested_legacy_execution_profile,nested_legacy_instances;
 static unsigned nested_adapter_modules,nested_adapter_compile_turn,nested_adapters,nested_adapter_depth;
 #define NESTED_ADAPTER_MODULES_MAX 256u
 #define NESTED_ADAPTER_COMPILE_MAX 128u
@@ -59,6 +81,20 @@ int stasis_set_large_nested_wasm(uint32_t flag){
 }
 __attribute__((export_name("stasis_large_nested_wasm")))
 uint32_t stasis_large_nested_wasm(void){return nested_large_profile;}
+__attribute__((export_name("stasis_set_legacy_nested_wasm")))
+int stasis_set_legacy_nested_wasm(uint32_t flag){
+    if(flag>1||(flag&&!nested_large_profile)||nested_modules||nested_instances||nested_standalone||nested_adapter_modules)return -1;
+    nested_legacy_profile=flag;return 0;
+}
+__attribute__((export_name("stasis_legacy_nested_wasm")))
+uint32_t stasis_legacy_nested_wasm(void){return nested_legacy_profile;}
+__attribute__((export_name("stasis_set_legacy_nested_wasm_execution")))
+int stasis_set_legacy_nested_wasm_execution(uint32_t flag){
+    if(flag>1||(flag&&!nested_legacy_profile)||nested_modules||nested_instances||nested_standalone||nested_adapter_modules)return -1;
+    nested_legacy_execution_profile=flag;return 0;
+}
+__attribute__((export_name("stasis_legacy_nested_wasm_execution")))
+uint32_t stasis_legacy_nested_wasm_execution(void){return nested_legacy_execution_profile;}
 /* One large module retained and a single attempt per outer turn; even failed
    validation work counts. Keep the existing eight small-module quota. */
 #define NESTED_LARGE_MODULE_BYTES (32u*1024u*1024u)
@@ -81,24 +117,26 @@ typedef struct {
 
 typedef struct {
     void *live,*caller;
-    JSContext *context;
+    JSContext *context; JSRuntime *runtime;
     JSValue imports,buffer,error,imported_memory;
-    unsigned in_callback,binding_count,binding_capacity;
+    unsigned in_callback,binding_count,binding_capacity,legacy,has_error;
+    JSValue *legacy_errors; uint64_t exception_mask,legacy_epoch;unsigned legacy_epoch_seen;
     NestedBinding *bindings;
 } Nested;
 static Nested *nested_active;
 static void nested_reset_budget(void){nested_fuel=1000000000;nested_compile_turn=0;nested_adapter_compile_turn=0;nested_large_turn=0;}
 
-typedef struct {void *module; unsigned large;} NestedModule;
-static void *nested_get_module(JSContext *c,JSValueConst value){NestedModule *m=JS_GetOpaque2(c,value,nested_module_class);return m?m->module:NULL;}
+typedef struct {void *module; unsigned large,legacy;} NestedModule;
+static NestedModule *nested_get_module(JSContext *c,JSValueConst value){return JS_GetOpaque2(c,value,nested_module_class);}
 /* GC traces all JS references held in native interpreter owners. */
-static void nested_module_finalizer(JSRuntime *r,JSValue val){(void)r;NestedModule *m=JS_GetOpaque(val,nested_module_class);if(m){if(sn_is_adapter(m->module))nested_adapter_modules--;else{nested_modules--;if(m->large)nested_large_modules--;}sn_module_free(m->module);free(m);}}
+static void nested_module_finalizer(JSRuntime *r,JSValue val){(void)r;NestedModule *m=JS_GetOpaque(val,nested_module_class);if(m){if(m->legacy){nested_modules--;nested_large_modules--;sw_free(m->module);}else{if(sn_is_adapter(m->module))nested_adapter_modules--;else{nested_modules--;if(m->large)nested_large_modules--;}sn_module_free(m->module);}free(m);}}
 static void nested_live_finalizer(JSRuntime *r,JSValue val){Nested *n=JS_GetOpaque(val,nested_live_class);if(!n)return;
-    if(n->live)sn_instance_free(n->live);
+    if(n->live){if(n->legacy)sw_instance_free(n->live);else sn_instance_free(n->live);}
+    if(n->legacy){nested_legacy_instances--;for(unsigned i=0;i<64;i++)if(n->exception_mask&(UINT64_C(1)<<i))JS_FreeValueRT(r,n->legacy_errors[i]);free(n->legacy_errors);}
     JS_FreeValueRT(r,n->imports);JS_FreeValueRT(r,n->buffer);JS_FreeValueRT(r,n->error);JS_FreeValueRT(r,n->imported_memory);
     for(unsigned i=0;i<n->binding_count;i++)JS_FreeValueRT(r,n->bindings[i].adapter);
     free(n->bindings);free(n);nested_instances--;}
-static void nested_live_mark(JSRuntime *r,JSValueConst val,JS_MarkFunc *mark){Nested *n=JS_GetOpaque(val,nested_live_class);if(n){JS_MarkValue(r,n->imports,mark);JS_MarkValue(r,n->buffer,mark);JS_MarkValue(r,n->error,mark);JS_MarkValue(r,n->imported_memory,mark);for(unsigned i=0;i<n->binding_count;i++)JS_MarkValue(r,n->bindings[i].adapter,mark);}}
+static void nested_live_mark(JSRuntime *r,JSValueConst val,JS_MarkFunc *mark){Nested *n=JS_GetOpaque(val,nested_live_class);if(n){JS_MarkValue(r,n->imports,mark);JS_MarkValue(r,n->buffer,mark);JS_MarkValue(r,n->error,mark);JS_MarkValue(r,n->imported_memory,mark);for(unsigned i=0;i<64;i++)if(n->exception_mask&(UINT64_C(1)<<i))JS_MarkValue(r,n->legacy_errors[i],mark);for(unsigned i=0;i<n->binding_count;i++)JS_MarkValue(r,n->bindings[i].adapter,mark);}}
 static void nested_adapter_finalizer(JSRuntime *r,JSValue val){
     NestedAdapter *a=JS_GetOpaque(val,nested_adapter_class);
     if(a){JS_FreeValueRT(r,a->callback);free(a);nested_adapters--;}
@@ -131,8 +169,8 @@ static JSValue nested_throw(JSContext *c,const char *name,const char *message){
     return JS_Throw(c,e);
 }
 static JSValue nested_failure(JSContext *c,Nested *n,const char *name){
-    if(n&&!JS_IsUndefined(n->error)){JSValue e=n->error;n->error=JS_UNDEFINED;return JS_Throw(c,e);}
-    return nested_throw(c,name,sn_error());
+    if(n&&n->has_error){JSValue e=n->error;n->error=JS_UNDEFINED;n->has_error=0;return JS_Throw(c,e);}
+    return nested_throw(c,name,n&&n->legacy?sw_error():sn_error());
 }
 static int nested_to_value(JSContext *c,JSValueConst v,uint32_t tag,SnValue *out){
     out->tag=tag;out->pad=0;out->bits=0;
@@ -150,7 +188,17 @@ static JSValue nested_from_value(JSContext *c,const SnValue *v){
     if(v->tag==4){double x;memcpy(&x,&v->bits,8);return JS_NewFloat64(c,x);}
     return JS_ThrowTypeError(c,"Unsupported Wasm numeric value");
 }
-static int nested_mirror(JSContext *c,Nested *n,SnMem m){
+static int nested_charge_mirror(JSContext *c,Nested*n,size_t len,int mandatory){
+    if(!n->legacy)return 0;
+    if(n->caller){if(sw_charge_mirror(n->caller,len,mandatory)==0)return 0;}else{
+        uint64_t cost=len/1024u+(len%1024u!=0)+1;
+        if(cost<=nested_fuel){nested_fuel-=cost;return 0;}
+        if(mandatory){nested_fuel=0;return 0;}
+    }
+    JS_ThrowRangeError(c,"Nested legacy Wasm mirror fuel exhausted");return -1;
+}
+static int nested_mirror(JSContext *c,Nested *n,SnMem m,int mandatory){
+    if(nested_charge_mirror(c,n,m.len,mandatory)<0)return -1;
     size_t len=0;uint8_t *p=NULL;
     if(!JS_IsUndefined(n->buffer)){p=JS_GetArrayBuffer(c,&len,n->buffer);if(!p){JSValue ex=JS_GetException(c);JS_FreeValue(c,ex);}}
     if(p&&len==m.len){if(len)memcpy(p,m.ptr,len);return 0;}
@@ -159,19 +207,44 @@ static int nested_mirror(JSContext *c,Nested *n,SnMem m){
     if(!JS_IsUndefined(n->buffer)){JS_DetachArrayBuffer(c,n->buffer);JS_FreeValue(c,n->buffer);}
     n->buffer=b;return 0;
 }
-static int nested_sync_out(JSContext *c,Nested *n){SnMem m={0};if(sn_memory(n->live,n->caller,&m)<=0)return 0;return nested_mirror(c,n,m);}
-int stasis_nested_failed_memory(uintptr_t owner,const uint8_t *ptr,size_t len){
-    Nested *n=(Nested*)owner;SnMem m={(uint8_t*)ptr,len};return nested_mirror(n->context,n,m);
+static void nested_legacy_epoch(JSContext*c,Nested*n,uint64_t epoch){
+    if(n->legacy_epoch_seen&&n->legacy_epoch!=epoch&&!JS_IsUndefined(n->buffer)){JS_DetachArrayBuffer(c,n->buffer);JS_FreeValue(c,n->buffer);n->buffer=JS_UNDEFINED;}
+    n->legacy_epoch=epoch;n->legacy_epoch_seen=1;
 }
-static int nested_sync_in(JSContext *c,Nested *n){
+static int nested_sync_out_mode(JSContext *c,Nested *n,int mandatory){SnMem m={0};if((n->legacy?sw_memory(n->live,n->caller,&m):sn_memory(n->live,n->caller,&m))<=0)return 0;if(n->legacy)nested_legacy_epoch(c,n,sw_memory_epoch(n->live,n->caller));return nested_mirror(c,n,m,mandatory);}
+static int nested_sync_out(JSContext *c,Nested *n){return nested_sync_out_mode(c,n,1);}
+int stasis_nested_failed_memory(uintptr_t owner,const uint8_t *ptr,size_t len){
+    Nested *n=(Nested*)owner;SnMem m={(uint8_t*)ptr,len};return nested_mirror(n->context,n,m,1);
+}
+int stasis_nested_failed_memory_epoch(uintptr_t owner,const uint8_t *ptr,size_t len,uint64_t epoch){
+    Nested *n=(Nested*)owner;SnMem m={(uint8_t*)ptr,len};nested_legacy_epoch(n->context,n,epoch);return nested_mirror(n->context,n,m,1);
+}
+static int nested_sync_in_mode(JSContext *c,Nested *n,int mandatory){
     if(JS_IsUndefined(n->buffer))return 0;
-    SnMem m={0};if(sn_memory(n->live,n->caller,&m)<=0)return 0;
+    SnMem m={0};if((n->legacy?sw_memory(n->live,n->caller,&m):sn_memory(n->live,n->caller,&m))<=0)return 0;
     size_t len=0;uint8_t *p=JS_GetArrayBuffer(c,&len,n->buffer);
-    if(!p){JSValue e=JS_GetException(c);JS_FreeValue(c,e);return nested_sync_out(c,n);}
-    if(len!=m.len)return nested_sync_out(c,n);
+    if(!p){JSValue e=JS_GetException(c);JS_FreeValue(c,e);return nested_sync_out_mode(c,n,mandatory);}
+    if(len!=m.len)return nested_sync_out_mode(c,n,mandatory);
+    if(nested_charge_mirror(c,n,len,mandatory)<0)return -1;
     if(len)memcpy(m.ptr,p,len);return 0;
 }
-static void nested_save_error(JSContext *c,Nested *n){JS_FreeValue(c,n->error);n->error=JS_GetException(c);}
+static int nested_sync_in(JSContext *c,Nested *n){return nested_sync_in_mode(c,n,0);}
+static void nested_save_error(JSContext *c,Nested *n){JS_FreeValue(c,n->error);n->error=JS_GetException(c);n->has_error=1;}
+/* Exception token retains the exact JSValue (primitive Infinity/undefined or
+ * object identity), not an error string. The interpreter's Exception object
+ * finalizer retires the root. No token or pointer is supplied by JS. */
+uint32_t stasis_nested_capture_exception(uintptr_t owner){
+    Nested*n=(Nested*)owner;if(!n->legacy||!n->has_error)return 0;
+    if(!n->legacy_errors){n->legacy_errors=calloc(64,sizeof(JSValue));if(!n->legacy_errors)return 0;}
+    for(unsigned i=0;i<64;i++)if(!(n->exception_mask&(UINT64_C(1)<<i))){n->legacy_errors[i]=n->error;n->error=JS_UNDEFINED;n->has_error=0;n->exception_mask|=UINT64_C(1)<<i;return i+1;}
+    return 0;
+}
+void stasis_nested_release_exception(uintptr_t owner,uint32_t token){
+    Nested*n=(Nested*)owner;if(!token||token>64)return;unsigned i=token-1;if(n->exception_mask&(UINT64_C(1)<<i)){JS_FreeValueRT(n->runtime,n->legacy_errors[i]);n->legacy_errors[i]=JS_UNDEFINED;n->exception_mask&=~(UINT64_C(1)<<i);}
+}
+void stasis_nested_restore_exception(uintptr_t owner,uint32_t token){
+    Nested*n=(Nested*)owner;if(!token||token>64)return;unsigned i=token-1;if(n->exception_mask&(UINT64_C(1)<<i)){JS_FreeValue(n->context,n->error);n->error=JS_DupValue(n->context,n->legacy_errors[i]);n->has_error=1;}
+}
 int stasis_nested_js_import(uintptr_t owner,size_t idx,void *caller,const SnValue *args,size_t argc,SnValue *results,size_t result_count){
     Nested *n=(Nested*)owner;JSContext *c=n->context;
     if(argc>64||result_count>16||n->in_callback>=16)return -1;
@@ -197,13 +270,13 @@ int stasis_nested_js_import(uintptr_t owner,size_t idx,void *caller,const SnValu
     else if(result_count>1){
         for(size_t j=0;j<result_count;j++){JSValue v=JS_GetPropertyUint32(c,value,j);if(JS_IsException(v))goto fail;int ok=nested_to_value(c,v,results[j].tag,&results[j]);JS_FreeValue(c,v);if(ok<0)goto fail;}
     }
-    if(nested_sync_in(c,n)<0)goto fail;
+    if(nested_sync_in_mode(c,n,1)<0)goto fail;
     rc=0;goto done;
 fail:
     nested_save_error(c,n);
     /* Writes in a throwing JS import remain observable in Wasm memory after
        the trap; copy them before the interpreter unwinds the borrowed Caller. */
-    if(entered_js&&nested_sync_in(c,n)<0){JSValue ignored=JS_GetException(c);JS_FreeValue(c,ignored);}
+    if(entered_js&&nested_sync_in_mode(c,n,1)<0){JSValue ignored=JS_GetException(c);JS_FreeValue(c,ignored);}
 
 done:
     for(size_t j=0;j<i;j++)JS_FreeValue(c,av[j]);JS_FreeValue(c,value);JS_FreeValue(c,fn);
@@ -215,7 +288,7 @@ static JSValue nested_compile(JSContext *c,JSValueConst self,int argc,JSValueCon
     size_t len=buf_len;if(argc==3){int64_t off,count;if(!JS_IsNumber(argv[1])||!JS_IsNumber(argv[2])||JS_ToInt64(c,&off,argv[1])<0||JS_ToInt64(c,&count,argv[2])<0||off<0||count<0||(uint64_t)off>buf_len||(uint64_t)count>buf_len-(size_t)off)return JS_ThrowRangeError(c,"Invalid Wasm source range");p+=(size_t)off;len=(size_t)count;}
     int large=len>2*1024*1024;
     if(large&&(!nested_large_profile||len>NESTED_LARGE_MODULE_BYTES))return JS_ThrowRangeError(c,"Nested Wasm module exceeds policy bytes");
-    int candidate=sn_adapter_candidate(p,len);
+    int legacy=0,candidate=sn_adapter_candidate(p,len);
     if(candidate){
         if(nested_adapter_modules>=NESTED_ADAPTER_MODULES_MAX||nested_adapter_compile_turn>=NESTED_ADAPTER_COMPILE_MAX)
             return JS_ThrowRangeError(c,"Nested Wasm function adapter module quota");
@@ -223,20 +296,23 @@ static JSValue nested_compile(JSContext *c,JSValueConst self,int argc,JSValueCon
     }else{
         if(nested_modules>=8||nested_compile_turn>=4)return JS_ThrowRangeError(c,"Nested Wasm module quota");
         nested_compile_turn++;
-        if(large){if(nested_large_modules||nested_large_turn)return JS_ThrowRangeError(c,"Large nested Wasm module quota");nested_large_turn++;}
+        if(nested_legacy_profile)legacy=sn_legacy_probe(p,len);
+        if(legacy)large=1;
+        if(large){if(nested_large_modules||nested_large_turn||nested_legacy_instances)return JS_ThrowRangeError(c,"Large nested Wasm module quota");nested_large_turn++;}
     }
     // Only a module over the ordinary transport threshold invokes the wider
     // compiler/count/table profile; ordinary modules preserve strict policy.
-    void *m=sn_compile(p,len,large);if(!m)return nested_throw(c,"CompileError",sn_error());
-    if(sn_is_adapter(m)!=candidate){sn_module_free(m);return nested_throw(c,"CompileError","Invalid function adapter classification");}
-    NestedModule *owned=malloc(sizeof(*owned));if(!owned){sn_module_free(m);return JS_ThrowOutOfMemory(c);}owned->module=m;owned->large=(unsigned)large;
-    JSValue obj=JS_NewObjectClass(c,nested_module_class);if(JS_IsException(obj)){free(owned);sn_module_free(m);return obj;}
+    void *m=NULL;
+    if(legacy){int reserve=sn_legacy_preflight(p,len);if(reserve<0)return nested_throw(c,"CompileError",sn_error());m=sw_validate(p,len,(size_t)reserve);if(!m)return nested_throw(c,"CompileError",sw_error());}
+    else{m=sn_compile(p,len,large);if(!m)return nested_throw(c,"CompileError",sn_error());if(sn_is_adapter(m)!=candidate){sn_module_free(m);return nested_throw(c,"CompileError","Invalid function adapter classification");}}
+    NestedModule *owned=malloc(sizeof(*owned));if(!owned){if(legacy)sw_free(m);else sn_module_free(m);return JS_ThrowOutOfMemory(c);}owned->module=m;owned->large=(unsigned)large;owned->legacy=(unsigned)legacy;
+    JSValue obj=JS_NewObjectClass(c,nested_module_class);if(JS_IsException(obj)){free(owned);if(legacy)sw_free(m);else sn_module_free(m);return obj;}
     JS_SetOpaque(obj,owned);if(candidate)nested_adapter_modules++;else{nested_modules++;if(large)nested_large_modules++;}return obj;
 }
 static JSValue nested_metadata(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
     (void)self;if(argc!=1)return JS_ThrowTypeError(c,"Wasm module required");
-    void *m=nested_get_module(c,argv[0]);if(!m)return JS_EXCEPTION;
-    const char *meta=sn_meta(m);return JS_ParseJSON(c,meta,strlen(meta),"<wasm module>");
+    NestedModule *m=nested_get_module(c,argv[0]);if(!m)return JS_EXCEPTION;
+    const char *meta=m->legacy?sw_meta(m->module):sn_meta(m->module);return JS_ParseJSON(c,meta,strlen(meta),"<wasm module>");
 }
 static JSValue nested_instantiate_adapter(JSContext *c,void *m,JSValueConst imports){
     if(nested_adapters>=NESTED_ADAPTERS_MAX)return JS_ThrowRangeError(c,"Nested Wasm function adapter quota");
@@ -323,15 +399,18 @@ static int memory_standalone_buffer(JSContext *c,NestedMemory *m){
 }
 static JSValue nested_instantiate(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
     (void)self;if(argc!=2&&argc!=3)return JS_ThrowTypeError(c,"Wasm module and imports required");
-    void *m=nested_get_module(c,argv[0]);if(!m)return JS_EXCEPTION;
-    if(sn_is_adapter(m)){
+    NestedModule *compiled=nested_get_module(c,argv[0]);if(!compiled)return JS_EXCEPTION;
+    if(compiled->legacy&&!nested_legacy_execution_profile)return nested_throw(c,"LinkError","Legacy Wasm module validated; execution adapter not admitted");
+    if(compiled->legacy&&nested_legacy_instances)return nested_throw(c,"LinkError","Only one admitted legacy interpreter Store");
+    void *m=compiled->module;
+    if(!compiled->legacy&&sn_is_adapter(m)){
         if(argc==3&&!JS_IsUndefined(argv[2]))return nested_throw(c,"LinkError","Unexpected function adapter memory");
         if(nested_active&&nested_active->context!=c)return JS_ThrowTypeError(c,"Cross-realm Wasm adapter");
         return nested_instantiate_adapter(c,m,argv[1]);
     }
     if(nested_active)return JS_ThrowTypeError(c,"Nested Wasm instantiation during a call is unsupported");
     NestedMemory *memory=NULL;JSValueConst memarg=argc==3?argv[2]:JS_UNDEFINED;
-    if(sn_has_memory_import(m)){
+    if(compiled->legacy?sw_has_memory_import(m):sn_has_memory_import(m)){
         memory=nested_memory_checked(c,memarg);if(!memory)return JS_EXCEPTION;
         if(!JS_IsUndefined(memory->owner))return nested_throw(c,"LinkError","Wasm memory already owns a different interpreter store");
         if(memory_standalone_buffer(c,memory)<0)return JS_EXCEPTION;
@@ -349,17 +428,17 @@ static JSValue nested_instantiate(JSContext *c,JSValueConst self,int argc,JSValu
     if(memory){if(!JS_IsUndefined(memory->owner)||memory_standalone_buffer(c,memory)<0){JS_FreeValue(c,imports);return nested_throw(c,"LinkError","Invalidated Wasm memory import");}}
     else if(!nested_reservation_room()){JS_FreeValue(c,imports);return nested_memory_quota(c);}
     Nested *n=calloc(1,sizeof(*n));if(!n){JS_FreeValue(c,imports);return JS_ThrowOutOfMemory(c);}
-    n->context=c;n->imports=imports;n->buffer=n->error=n->imported_memory=JS_UNDEFINED;
+    n->context=c;n->runtime=JS_GetRuntime(c);n->imports=imports;n->buffer=n->error=n->imported_memory=JS_UNDEFINED;n->legacy=compiled->legacy;
     JSValue object=JS_NewObjectClass(c,nested_live_class);if(JS_IsException(object)){JS_FreeValue(c,imports);free(n);return object;}
-    JS_SetOpaque(object,n);nested_instances++;
+    JS_SetOpaque(object,n);nested_instances++;if(n->legacy)nested_legacy_instances++;
     size_t mem_len=0;uint8_t *mem_ptr=NULL;int32_t mem_max=-1;
     if(memory){
-        nested_standalone--;memory->owner=JS_DupValue(c,object);n->imported_memory=JS_DupValue(c,memarg);
+        nested_standalone--;memory->owner=JS_DupValue(c,object);n->imported_memory=JS_DupValue(c,memarg);if(n->legacy)n->legacy_epoch_seen=1;
         n->buffer=memory->buffer;memory->buffer=JS_UNDEFINED;
         mem_ptr=JS_GetArrayBuffer(c,&mem_len,n->buffer);mem_max=memory->maximum;
     }
     nested_active=n;
-    n->live=sn_instantiate(m,(uintptr_t)n,&nested_fuel,nested_memory_limit,mem_ptr,mem_len,mem_max);nested_active=NULL;
+    n->live=n->legacy?sw_instantiate(m,(uintptr_t)n,&nested_fuel,nested_memory_limit,mem_ptr,mem_len,mem_max):sn_instantiate(m,(uintptr_t)n,&nested_fuel,nested_memory_limit,mem_ptr,mem_len,mem_max);nested_active=NULL;
     if(!n->live){
         if(memory){
             size_t len=0;uint8_t *p=JS_GetArrayBuffer(c,&len,n->buffer);
@@ -378,12 +457,12 @@ static JSValue nested_call(JSContext *c,JSValueConst self,int argc,JSValueConst 
     if(n->context!=c||!n->live||(nested_active&&nested_active!=n))return JS_ThrowTypeError(c,"Cross-realm or cross-instance Wasm reentry");
     uint32_t index;if(JS_ToUint32(c,&index,argv[1])<0)return JS_EXCEPTION;
     if(!JS_IsArray(c,argv[2]))return JS_ThrowTypeError(c,"Wasm arguments required");
-    SnSig sig={0};if(sn_signature(n->live,index,n->caller,&sig)<0)return nested_failure(c,n,"RuntimeError");
+    SnSig sig={0};if((n->legacy?sw_signature(n->live,index,n->caller,&sig):sn_signature(n->live,index,n->caller,&sig))<0)return nested_failure(c,n,"RuntimeError");
     SnValue args[64]={{0}},results[16]={{0}};
     for(unsigned i=0;i<sig.argc;i++){JSValue v=JS_GetPropertyUint32(c,argv[2],i);if(JS_IsException(v))return v;int ok=nested_to_value(c,v,sig.args[i],&args[i]);JS_FreeValue(c,v);if(ok<0)return JS_EXCEPTION;}
     if(nested_sync_in(c,n)<0)return JS_EXCEPTION;
     Nested *prior=nested_active;nested_active=n;
-    int rc=sn_call(n->live,index,n->caller,args,sig.argc,results,sig.results,&nested_fuel);
+    int rc=n->legacy?sw_call(n->live,index,n->caller,args,sig.argc,results,sig.results,&nested_fuel):sn_call(n->live,index,n->caller,args,sig.argc,results,sig.results,&nested_fuel);
     nested_active=prior;
     if(nested_sync_out(c,n)<0)return JS_EXCEPTION;
     if(rc<0)return nested_failure(c,n,"RuntimeError");
@@ -400,7 +479,7 @@ static JSValue nested_buffer(JSContext *c,JSValueConst self,int argc,JSValueCons
     Nested *n=JS_GetOpaque2(c,memory?memory->owner:argv[0],nested_live_class);if(!n)return JS_EXCEPTION;
     if(n->context!=c||(nested_active&&nested_active!=n))return JS_ThrowTypeError(c,"Cross-instance Wasm memory access");
     if(!JS_IsUndefined(n->buffer)){size_t len=0;if(!JS_GetArrayBuffer(c,&len,n->buffer)){JSValue ex=JS_GetException(c);JS_FreeValue(c,ex);JS_FreeValue(c,n->buffer);n->buffer=JS_UNDEFINED;}}
-    if(JS_IsUndefined(n->buffer)&&nested_sync_out(c,n)<0)return JS_EXCEPTION;
+    if(JS_IsUndefined(n->buffer)&&nested_sync_out_mode(c,n,0)<0)return JS_EXCEPTION;
     if(JS_IsUndefined(n->buffer))return JS_ThrowTypeError(c,"No exported Wasm memory");
     return JS_DupValue(c,n->buffer);
 }
@@ -422,8 +501,8 @@ static JSValue nested_grow(JSContext *c,JSValueConst self,int argc,JSValueConst 
     }
     Nested *n=JS_GetOpaque2(c,memory?memory->owner:argv[0],nested_live_class);if(!n)return JS_EXCEPTION;
     if(n->context!=c||(nested_active&&nested_active!=n))return JS_ThrowTypeError(c,"Cross-instance Wasm memory access");
-    if(nested_sync_in(c,n)<0)return JS_EXCEPTION;int r=sn_grow(n->live,n->caller,pages);
-    if(r<0)return JS_ThrowRangeError(c,"%s",sn_error());
+    if(nested_sync_in(c,n)<0)return JS_EXCEPTION;int r=n->legacy?sw_grow(n->live,n->caller,pages,&nested_fuel):sn_grow(n->live,n->caller,pages);
+    if(r<0)return JS_ThrowRangeError(c,"%s",n->legacy?sw_error():sn_error());
     // grow(0) also detaches the old JS buffer per the non-shared Wasm API.
     if(!JS_IsUndefined(n->buffer)){JS_DetachArrayBuffer(c,n->buffer);JS_FreeValue(c,n->buffer);n->buffer=JS_UNDEFINED;}
     if(nested_sync_out(c,n)<0)return JS_EXCEPTION;return JS_NewInt32(c,r);
@@ -433,10 +512,10 @@ static JSValue nested_global(JSContext *c,JSValueConst self,int argc,JSValueCons
     Nested *n=JS_GetOpaque2(c,argv[0],nested_live_class);if(!n)return JS_EXCEPTION;
     if(n->context!=c||(nested_active&&nested_active!=n))return JS_ThrowTypeError(c,"Cross-instance Wasm global access");
     uint32_t index;if(JS_ToUint32(c,&index,argv[1])<0)return JS_EXCEPTION;
-    SnValue v={0};if(sn_global(n->live,index,n->caller,0,&v)<0)return nested_failure(c,n,"RuntimeError");
+    SnValue v={0};if((n->legacy?sw_global(n->live,index,n->caller,0,&v):sn_global(n->live,index,n->caller,0,&v))<0)return nested_failure(c,n,"RuntimeError");
     if(argc==2)return nested_from_value(c,&v);
     if(nested_to_value(c,argv[2],v.tag,&v)<0)return JS_EXCEPTION;
-    if(sn_global(n->live,index,n->caller,1,&v)<0)return nested_failure(c,n,"RuntimeError");return JS_UNDEFINED;
+    if((n->legacy?sw_global(n->live,index,n->caller,1,&v):sn_global(n->live,index,n->caller,1,&v))<0)return nested_failure(c,n,"RuntimeError");return JS_UNDEFINED;
 }
 static Nested *nested_checked(JSContext *c,JSValueConst val){
     Nested *n=JS_GetOpaque2(c,val,nested_live_class);if(!n)return NULL;
@@ -458,7 +537,7 @@ static JSValue nested_bind_adapter(JSContext *c,JSValueConst self,int argc,JSVal
         n->bindings=bindings;n->binding_capacity=capacity;
     }
     unsigned index=n->binding_count;
-    int ref=sn_adapter_ref(n->live,n->caller,&a->signature,index);
+    int ref=n->legacy?sw_adapter_ref(n->live,n->caller,&a->signature,index):sn_adapter_ref(n->live,n->caller,&a->signature,index);
     if(ref<0)return nested_failure(c,n,"RuntimeError");
     n->bindings[index].adapter=JS_DupValue(c,argv[1]);
     n->bindings[index].ref=ref;n->binding_count++;
@@ -468,14 +547,14 @@ static JSValue nested_func_ref(JSContext *c,JSValueConst self,int argc,JSValueCo
     (void)self;if(argc!=2)return JS_ThrowTypeError(c,"Wasm function arguments required");
     Nested *n=nested_checked(c,argv[0]);if(!n)return JS_EXCEPTION;
     uint32_t index;if(JS_ToUint32(c,&index,argv[1])<0)return JS_EXCEPTION;
-    int r=sn_func_ref(n->live,index,n->caller);
+    int r=n->legacy?sw_func_ref(n->live,index,n->caller):sn_func_ref(n->live,index,n->caller);
     return r<0?nested_failure(c,n,"RuntimeError"):JS_NewInt32(c,r);
 }
 static JSValue nested_func_arity(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
     (void)self;if(argc!=2)return JS_ThrowTypeError(c,"Wasm function arguments required");
     Nested *n=nested_checked(c,argv[0]);if(!n)return JS_EXCEPTION;
     uint32_t index;if(JS_ToUint32(c,&index,argv[1])<0)return JS_EXCEPTION;
-    int r=sn_func_arity(n->live,index,n->caller);
+    int r=n->legacy?sw_func_arity(n->live,index,n->caller):sn_func_arity(n->live,index,n->caller);
     return r<0?nested_failure(c,n,"RuntimeError"):JS_NewInt32(c,r);
 }
 static JSValue nested_table(JSContext *c,JSValueConst self,int argc,JSValueConst *argv){
@@ -483,13 +562,13 @@ static JSValue nested_table(JSContext *c,JSValueConst self,int argc,JSValueConst
     Nested *n=nested_checked(c,argv[0]);if(!n)return JS_EXCEPTION;
     uint32_t index;if(JS_ToUint32(c,&index,argv[1])<0)return JS_EXCEPTION;
     int r;
-    if(argc==2){r=sn_table_len(n->live,index,n->caller);return r<0?nested_failure(c,n,"RuntimeError"):JS_NewInt32(c,r);}
+    if(argc==2){r=n->legacy?sw_table_len(n->live,index,n->caller):sn_table_len(n->live,index,n->caller);return r<0?nested_failure(c,n,"RuntimeError"):JS_NewInt32(c,r);}
     uint32_t slot;if(JS_ToUint32(c,&slot,argv[2])<0)return JS_EXCEPTION;
-    if(argc==3){r=sn_table_get(n->live,index,n->caller,slot);if(r<0)return JS_ThrowRangeError(c,"%s",sn_error());return r==0?JS_NULL:JS_NewInt32(c,r-1);}
+    if(argc==3){r=n->legacy?sw_table_get(n->live,index,n->caller,slot):sn_table_get(n->live,index,n->caller,slot);if(r<0)return JS_ThrowRangeError(c,"%s",n->legacy?sw_error():sn_error());return r==0?JS_NULL:JS_NewInt32(c,r-1);}
     int32_t token,grow=0;if(JS_ToInt32(c,&token,argv[3])<0)return JS_EXCEPTION;
     if(argc==5&&JS_ToInt32(c,&grow,argv[4])<0)return JS_EXCEPTION;
-    r=sn_table_write(n->live,index,n->caller,slot,token,grow);
-    return r<0?JS_ThrowRangeError(c,"%s",sn_error()):JS_NewInt32(c,r);
+    r=n->legacy?sw_table_write(n->live,index,n->caller,slot,token,grow,&nested_fuel):sn_table_write(n->live,index,n->caller,slot,token,grow);
+    return r<0?JS_ThrowRangeError(c,"%s",n->legacy?sw_error():sn_error()):JS_NewInt32(c,r);
 }
 static void install_nested_api(JSContext *c,JSValue global){
 #define NESTED_DEF(name,fn,n) JS_DefinePropertyValueStr(c,global,name,JS_NewCFunction(c,fn,name,n),0)

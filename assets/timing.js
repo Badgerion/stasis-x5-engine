@@ -111,6 +111,9 @@
   Object.defineProperty(globalThis,'PerformanceMark',{value:PerformanceMark,writable:true,configurable:true});
   Object.defineProperty(globalThis,'PerformanceMeasure',{value:PerformanceMeasure,writable:true,configurable:true});
   Object.defineProperty(globalThis,'performance',{value:new Performance(key),configurable:true,enumerable:true});
+  // Internal rendering timestamps share the real realm's monotonic time
+  // origin and remain stable even if script replaces Performance.now.
+  Object.defineProperty(globalThis,'__stasisAnimationTimestamp',{value:now});
   // Native page transfers are new documents; live relayout uses a distinct
   // structured provider path. Reset the navigation timing origin on load.
   const loadTransfer = globalThis.__stasisLoadTransfer;

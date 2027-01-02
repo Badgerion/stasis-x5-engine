@@ -331,15 +331,22 @@
       try{dispatch.call(port,event);}finally{refresh(port);}
       return 1;
     }
-    function run(other){
+    // The host samples the same port-vs-other choice before executing its
+    // separate timer tasks. Consume that reservation exactly once when
+    // running the ordinary pump chain; timer counts affect fairness but
+    // are added to the returned work count by the host only.
+    function allowMainTimers(){return !(next()&&preferPort);}
+    function run(other,turn){
+      const reserved=turn?.skipTimers===true&&turn.forceOther===true;
+      const prior=reserved?turn.priorTimerCount:0;
       const pending=next();
-      if(pending&&preferPort){preferPort=false;return pumpOne(pending);}
+      if(pending&&preferPort&&!reserved){preferPort=false;return pumpOne(pending);}
       const worked=other();
-      if(worked){preferPort=true;return worked;}
+      if(worked||prior){preferPort=true;return worked;}
       if(pending){preferPort=false;return pumpOne(pending);}
       return 0;
     }
-    return {run};
+    return {run,allowMainTimers};
   }
 
   // This function runs in a newly created native JSContext. Its own function
@@ -717,8 +724,9 @@
   let drainPressure=()=>pump(true);
   Object.defineProperty(globalThis,'__stasisDrainWorkerPressure',{value:()=>drainPressure()});
   const runTimers=globalThis.__stasisRunTimers;
-  const runWithoutChannels=()=>runTimers()+pump()+pumpBroadcast();
-  globalThis.__stasisRunTimers=()=>channels.run(runWithoutChannels);
+  const runWithoutChannels=turn=>runTimers(turn)+pump()+pumpBroadcast();
+  Object.defineProperty(globalThis,'__stasisMainTimerAdmission',{value:()=>channels.allowMainTimers()});
+  globalThis.__stasisRunTimers=turn=>channels.run(()=>runWithoutChannels(turn),turn);
   // Sandboxed inline browsing contexts. They deliberately use the same
   // bounded native data-only queues as dedicated workers, but the native
   // frame constructor supplies an independent DOM realm, not worker I/O.
@@ -1074,8 +1082,8 @@
         // Do not duplicate HTML bytes in the bootstrap source.
         capture={resources:capture.resources||{},stylesheets:capture.stylesheets||{}};
       }
-      const boot=frameDOMSource+'\n;('+frameRealmBootstrap.toString()+')('+makeCloneCodec.toString()+','+JSON.stringify(html)+','+JSON.stringify(hasScript)+','+JSON.stringify(origin())+','+installMessageChannels.toString()+','+JSON.stringify(capture)+','+JSON.stringify(frameURL)+','+JSON.stringify(frameOrigin)+','+JSON.stringify(viewport)+','+installDedicatedWorkers.toString()+','+JSON.stringify(bootstrapCode)+','+__stasisInstallNetworkRealm.toString()+','+__stasisInstallBlobRealm.toString()+','+JSON.stringify(__stasisCryptoRealm.isTrusted())+');';
-      const id=frameCreate(frameURL,'__stasisFrameStart()',boot,false,workerResources);
+      const boot=';('+frameRealmBootstrap.toString()+')('+makeCloneCodec.toString()+','+JSON.stringify(html)+','+JSON.stringify(hasScript)+','+JSON.stringify(origin())+','+installMessageChannels.toString()+','+JSON.stringify(capture)+','+JSON.stringify(frameURL)+','+JSON.stringify(frameOrigin)+','+JSON.stringify(viewport)+','+installDedicatedWorkers.toString()+','+JSON.stringify(bootstrapCode)+','+__stasisInstallNetworkRealm.toString()+','+__stasisInstallBlobRealm.toString()+','+JSON.stringify(__stasisCryptoRealm.isTrusted())+');';
+      const id=frameCreate(frameURL,'__stasisFrameStart()',frameDOMSource,false,workerResources,boot);
       const frame={id,sig:signature(el),loaded:false,external:!inline,captured:!!capture,origin:frameOrigin,url:frameURL};
       const proxy=Object.assign(Object.create(null),{
         postMessage(value,target='/',transfer=undefined) {
@@ -1210,7 +1218,7 @@
     // instead of calling the workers-only closure again. The current
     // wrapper already schedules at most one main port task per turn.
     const run=globalThis.__stasisRunTimers;
-    globalThis.__stasisRunTimers=()=>run()+pumpFrames();
+    globalThis.__stasisRunTimers=turn=>run(turn)+pumpFrames();
     const drain=drainPressure;
     drainPressure=()=>drain()+pumpFrames(true);
   }

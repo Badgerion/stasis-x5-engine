@@ -56,3 +56,51 @@ test('pooled Date clock reads use the current tenant, not prior host state',asyn
   assert.deepEqual(r.eval('[Date.now(),new Date().getTime(),recorded.getTime()]'),[1700000000300,1700000000300,1700000000100]);
  }finally{a?.dispose();b?.dispose();r?.dispose();pool.dispose()}
 });
+
+test('window RAF uses the same relative monotonic clock as Performance across cold recurring paint and rollback',async()=>{
+ const epoch=1700000000000;let clock=epoch;const host={advance:ms=>{clock+=ms}};
+ const e=await createEngine({host,pool:false,clock:()=>clock});let r;
+ try{
+   e.loadNativeDocument('<!doctype html><p>frame</p>');
+   e.eval(`globalThis.frames=[];globalThis.second=false;
+     const cancelled=requestAnimationFrame(()=>frames.push('cancelled'));cancelAnimationFrame(cancelled);
+     globalThis.paint=t=>{frames.push([t,performance.now(),performance.timeOrigin]);
+       if(!second){second=true;const next=(Math.floor(t*60/1000)+1)*1000/60;
+         setTimeout(()=>requestAnimationFrame(paint),Math.max(0,Math.ceil(next-performance.now())));}};
+     requestAnimationFrame(paint);
+     requestAnimationFrame(t=>{advance(5);frames.push([t,performance.now(),performance.timeOrigin])});`);
+   clock=epoch+16;e.tick();
+   assert.deepEqual(e.eval('frames'),[[16,16,epoch],[16,21,epoch]]);
+   const bytes=e.snapshotFull();e.dispose();
+   const child=`import fs from 'node:fs';import assert from 'node:assert/strict';
+      import {restoreEngine} from ${JSON.stringify(new URL('../src/index.js',import.meta.url).href)};
+      let now=${epoch}+10;const h={advance:ms=>{now+=ms}};
+      const e=await restoreEngine(fs.readFileSync(0),{pool:false,host:h,clock:()=>now});try{
+       assert.equal(e.eval('performance.now()'),21);
+       assert.deepEqual(e.eval('frames'),[[16,16,${epoch}],[16,21,${epoch}]]);
+       now=${epoch}+22;e.tick();now=${epoch}+38;e.tick();
+       assert.deepEqual(e.eval('frames'),[[16,16,${epoch}],[16,21,${epoch}],[38,38,${epoch}]]);
+       assert.throws(()=>e.eval('requestAnimationFrame(null)'),/callback must be a function/);
+      }finally{e.dispose()}`;
+   const {spawnSync}=await import('node:child_process');
+   const childResult=spawnSync(process.execPath,['--input-type=module','-e',child],{input:bytes,encoding:'utf8',timeout:60_000,maxBuffer:1024*1024});
+   assert.equal(childResult.status,0,childResult.stderr);
+ }finally{r?.dispose();e.dispose()}
+});
+
+test('isolated frame RAF uses its own Performance time origin after restore',async()=>{
+ let clock=1700000000000;const e=await createEngine({pool:false,clock:()=>clock});let r;
+ try{
+   e.runScripts([],'https://parent.example/');
+   clock+=100;e.eval(`const frame=document.createElement('iframe');frame.setAttribute('sandbox','allow-scripts');
+     frame.srcdoc='<script>globalThis.frames=[];requestAnimationFrame(t=>{frames.push([t,performance.now(),performance.timeOrigin]);requestAnimationFrame(t2=>frames.push([t2,performance.now(),performance.timeOrigin]))})<\\/script>';document.body.append(frame)`);
+   for(let i=0;i<4;i++)e.tick();
+   const id=e.eval('__stasisFrameIds()[0].id');
+   const origin=e.evalFrame(id,'performance.timeOrigin');assert.equal(origin,clock);
+   clock+=16;for(let i=0;i<5;i++)e.tick();
+   assert.deepEqual(e.evalFrame(id,'frames'),[[16,16,origin]]);
+   const bytes=e.snapshotFull();e.dispose();r=await restoreEngine(bytes,{pool:false,clock:()=>clock});
+   clock+=16;for(let i=0;i<5;i++)r.tick();
+   assert.deepEqual(r.evalFrame(id,'frames'),[[16,16,origin],[32,32,origin]]);
+ }finally{r?.dispose();e.dispose()}
+});

@@ -237,16 +237,48 @@ test('cooperative tick does not chase nested animation frames or intervals as wa
     `);
     now=1020;
     assert.equal(e.tick(),3);
-    assert.deepEqual(e.eval('events'),['first','interval','frame','promise']);
+    assert.deepEqual(e.eval('events'),['first','promise','interval','frame']);
     const bytes=e.snapshotFull();e.dispose();r=await restoreEngine(bytes,{host,clock,pool:false});
     // Clock advanced to 1320 in the three expensive callbacks. All
     // deferred work remains queued after cross-engine restoration.
     now+=16;
     assert.equal(r.tick(),4);
-    assert.deepEqual(r.eval('events'),['first','interval','frame','promise','nested zero','later','interval','frame']);
+    assert.deepEqual(r.eval('events'),['first','promise','interval','frame','nested zero','later','interval','frame']);
     r.eval('clearInterval(interval)');
     now+=16;
     assert.equal(r.tick(),1);
     assert.equal(r.eval('events.at(-1)'),'frame');
   }finally{r?.dispose();e.dispose()}
+});
+
+test('bounded timer task snapshot runs microtasks between tasks and retains excess/nested work across cold restore',async()=>{
+ let now=1000;const clock=()=>now,e=await createEngine({clock,pool:false});let r;
+ try{
+   e.eval(`globalThis.turns=[];for(let i=0;i<20;i++)setTimeout(()=>{turns.push(i);if(i===0){Promise.resolve().then(()=>turns.push('micro'));setTimeout(()=>turns.push('nested'),0)}},0)`);
+   assert.equal(e.tick(),16);
+   assert.deepEqual(e.eval('turns'),[0,'micro',...Array.from({length:15},(_,i)=>i+1)]);
+   const bytes=e.snapshotFull();e.dispose();r=await restoreEngine(bytes,{clock,pool:false});
+   assert.equal(r.tick(),5);assert.deepEqual(r.eval('turns'),[0,'micro',...Array.from({length:19},(_,i)=>i+1),'nested']);
+   assert.equal(r.tick(),0);
+ }finally{r?.dispose();e.dispose()}
+});
+
+test('timer error is propagated before any other due task executes',async()=>{
+ const e=await createEngine({clock:()=>1000,pool:false});
+ try{
+   e.eval("globalThis.turns=[];setTimeout(()=>{turns.push('failed');throw new Error('timer boom')},0);setTimeout(()=>turns.push('later'),0)");
+   assert.throws(()=>e.tick(),/timer boom/);assert.deepEqual(e.eval('turns'),['failed']);
+   assert.equal(e.tick(),1);assert.deepEqual(e.eval('turns'),['failed','later']);
+ }finally{e.dispose()}
+});
+
+test('timer task checkpoints preserve MessagePort fairness and microtask order',async()=>{
+ const e=await createEngine({clock:()=>1000,pool:false});
+ try{
+   e.eval(`globalThis.turns=[];globalThis.ch=new MessageChannel();ch.port1.onmessage=ev=>turns.push(ev.data);ch.port2.postMessage('portA');ch.port2.postMessage('portB');
+     setTimeout(()=>{turns.push('timer');Promise.resolve().then(()=>turns.push('micro'))},0)`);
+   assert.equal(e.tick(),1);assert.deepEqual(e.eval('turns'),['portA']);
+   assert.equal(e.tick(),1);assert.deepEqual(e.eval('turns'),['portA','timer','micro']);
+   assert.equal(e.tick(),1);assert.deepEqual(e.eval('turns'),['portA','timer','micro','portB']);
+ }finally{e.dispose()}
 });

@@ -21,6 +21,15 @@ test('native sampler-color raster exactly matches portable fallback and continue
   const unmatched=fragment('<').replace('tid<0.5','tid<2.5');
   const fallbackProof=`globalThis.unmatched=stage.compile(${JSON.stringify(vertex)},${JSON.stringify(unmatched)});stage.clear(.1,.2,.3,.4);stage.drawTriangles(unmatched,{pos,coord,tint,id},{},{samplers:tex});const first=Array.from(stage.readRGBA());stage.clear(.2,.1,.3,.4);const stencil=new Uint8Array(16*12);stage.drawTriangles(programs[0],{pos,coord,tint,id},{},{samplers:tex},{stencil:{bytes:stencil,func:'always',ref:1,readMask:255,writeMask:255,fail:'keep',depthFail:'keep',pass:'replace'}});[first,Array.from(stage.readRGBA()),Array.from(stencil)];`;
   assert.deepEqual(native.eval(fallbackProof),baseline.eval(fallbackProof));assert.equal(native.eval("__stasisGraphicsTraceLog.some(x=>x.name==='native sampler-color raster')"),false);
+  // A new constant-color blend uses the genuine portable raster, not an
+  // unknown native kernel enum. Confirm exact output on both engine variants.
+  const constantBlendProof="stage.clear(.1,.2,.3,.4);stage.drawTriangles(programs[0],{pos,coord,tint,id},{},{samplers:tex},{viewport:[1,1,14,10],scissor:[2,0,12,11],blend:['constant-color','one-minus-constant-color','constant-alpha','one-minus-constant-alpha'],blendColor:[.2,.4,.6,.8]});Array.from(stage.readRGBA());";
+  const mixed=baseline.eval(constantBlendProof);assert.deepEqual(native.eval(constantBlendProof),mixed);
+  assert.equal(native.eval("__stasisGraphicsTraceLog.some(x=>x.name==='native sampler-color raster')"),false);
+  const constantCold=native.snapshotFull();native.dispose();native=await restoreEngine(constantCold,opt);
+  assert.deepEqual(native.eval('Array.from(stage.readRGBA())'),mixed);
+  assert.deepEqual(native.eval(constantBlendProof),mixed);
+
   expect=baseline.eval('runProof()');assert.deepEqual(native.eval('runProof()'),expect);
   assert.ok(native.eval("__stasisGraphicsTraceLog.some(x=>x.name==='native sampler-color raster')"),'actual native route not fallback');
   image=native.snapshotFull();

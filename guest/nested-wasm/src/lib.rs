@@ -116,7 +116,7 @@ fn adapter_candidate(bytes:&[u8])->bool{
 // validating Wasmi compiler, with lazy translation charged to guest fuel.
 // Never select unchecked/lazy-validation modes. The real outer WASM memory
 // cap remains enforced on every Rust allocation and physical inner growth.
-fn admit_large(source:&[u8])->Result<(),Error>{
+fn admit_large(source:&[u8],legacy:bool)->Result<(),Error>{
     use wasmparser::{Parser,Payload,TypeRef,ElementItems,Operator};
     fn limit(ok:bool,what:&str)->Result<(),Error>{if ok{Ok(())}else{Err(Error::new(format!("large nested Wasm {what} quota")))}}
     let mut funcs=0u64;let mut memories=0u32;let mut locals_total=0u64;let mut elements_total=0u64;let mut operators_total=0u64;
@@ -138,12 +138,63 @@ fn admit_large(source:&[u8])->Result<(),Error>{
             Payload::CodeSectionEntry(body)=>{limit(body.range().len()<=1024*1024,"function body bytes")?;let rd=body.get_locals_reader().map_err(|e|Error::new(e.to_string()))?;limit(rd.get_count()<=4096,"local groups")?;let mut n=0u64;for x in rd{let(nr,_ty)=x.map_err(|e|Error::new(e.to_string()))?;n+=nr as u64;limit(n<=16384,"function locals")?;}locals_total+=n;limit(locals_total<=1_000_000,"aggregate locals")?;
                 let mut rd=body.get_operators_reader().map_err(|e|Error::new(e.to_string()))?;while !rd.eof(){let op=rd.read().map_err(|e|Error::new(e.to_string()))?;operators_total+=1;limit(operators_total<=20_000_000,"operator count")?;if let Operator::BrTable{targets}=op{limit(targets.len()<=16384,"branch table")?;} }
             },
-            Payload::TagSection(_)=>return Err(Error::new("large nested Wasm exception tags unsupported")),
+            Payload::TagSection(rd)=>{if !legacy{return Err(Error::new("large nested Wasm exception tags unsupported"))}limit(rd.count()<=256,"tag count")?;},
             _=>{}
         }
         limit(memories<=1,"memory count")?;
     }
     Ok(())
+}
+
+
+// The legacy path requires actual deprecated EH instructions, never a fallback
+// triggered by arbitrary Wasmi errors. This scan retains no native module state.
+#[no_mangle] pub unsafe extern "C" fn sn_legacy_probe(bytes:*const u8,len:usize)->i32 {
+    use wasmparser::{Parser,Payload,Operator};
+    if bytes.is_null()||len>LARGE_MAX_BYTES{return 0;}
+    let source=slice::from_raw_parts(bytes,len);
+    for x in Parser::new(0).parse_all(source){
+        let Ok(payload)=x else{return 0;};
+        if let Payload::CodeSectionEntry(body)=payload{
+            let Ok(mut rd)=body.get_operators_reader() else{return 0;};
+            while !rd.eof(){let Ok(op)=rd.read() else{return 0;};
+                if matches!(op,Operator::Try{..}|Operator::Catch{..}|Operator::CatchAll|Operator::Rethrow{..}|Operator::Delegate{..}){return 1;}
+            }
+        }
+    }0
+}
+// Fully validating feature-limited preflight before any WABT translation.
+#[no_mangle] pub unsafe extern "C" fn sn_legacy_preflight(bytes:*const u8,len:usize)->i32 {
+    use wasmparser::{Parser,Payload,Operator,WasmFeatures,Validator,ValType as PVal,ExternalKind};
+    let r=(||->Result<u32,Error>{
+        if bytes.is_null()||len>LARGE_MAX_BYTES{return Err(Error::new("legacy Wasm bytes quota"));}
+        let source=slice::from_raw_parts(bytes,len);admit_large(source,true)?;
+        let mut legacy=false;let mut total_handlers=0u32;let mut total_targets=0u32;let mut total_ops=0u32;let mut bodies=0u32;
+        for payload in Parser::new(0).parse_all(source){match payload.map_err(|e|Error::new(e.to_string()))?{
+            Payload::TypeSection(rd)=>{for ty in rd.into_iter_err_on_gc_types(){let t=ty.map_err(|e|Error::new(e.to_string()))?;if !t.params().iter().chain(t.results()).all(|x|matches!(x,PVal::I32|PVal::I64|PVal::F32|PVal::F64)){return Err(Error::new("legacy Wasm boundary types must be numeric"));}}},
+            Payload::ExportSection(rd)=>{for e in rd{if e.map_err(|e|Error::new(e.to_string()))?.kind==ExternalKind::Tag{return Err(Error::new("exported tags unsupported in legacy Wasm profile"));}}},
+            Payload::CodeSectionEntry(body)=>{bodies+=1;let mut rd=body.get_operators_reader().map_err(|e|Error::new(e.to_string()))?;let mut nesting=0u32;let mut handlers=0u32;
+              while !rd.eof(){let op=rd.read().map_err(|e|Error::new(e.to_string()))?;total_ops+=1;match op{
+                Operator::Try{..}=>{legacy=true;nesting+=1;handlers+=1;},
+                Operator::Catch{..}|Operator::CatchAll|Operator::Rethrow{..}=>{legacy=true;handlers+=1;},
+                Operator::Delegate{..}=>{legacy=true;nesting=nesting.saturating_sub(1);},
+                Operator::Block{..}|Operator::Loop{..}|Operator::If{..}=>nesting+=1,
+                Operator::End=>nesting=nesting.saturating_sub(1),
+                Operator::BrTable{targets}=>total_targets+=targets.len(),
+                Operator::TryTable{..}|Operator::ThrowRef=>return Err(Error::new("legacy Wasm profile does not allow modern try_table/exnref")),
+                _=>{}
+              }if nesting>1024||handlers>1024||total_ops>16_000_000||total_targets>131072{return Err(Error::new("legacy Wasm control nesting/handler/branch/operator quota"));}}
+              total_handlers+=handlers;if total_handlers>8192{return Err(Error::new("legacy Wasm aggregate handler quota"));}
+            },_=>{}
+        }}
+        if !legacy{return Err(Error::new("no legacy Wasm exception instruction"));}
+        let features=(WasmFeatures::WASM2-WasmFeatures::SIMD)|WasmFeatures::EXCEPTIONS|WasmFeatures::LEGACY_EXCEPTIONS;
+        Validator::new_with_features(features).validate_all(source).map_err(|e|Error::new(e.to_string()))?;
+        // WABT expands core bytecode into a serialized 4-byte-opcode stream.
+        // Reserve from validated decoded work, not a user-provided size hint.
+        // Bound the allocation independently of actual declared memory max.
+        Ok((u64::from(total_ops)*10+u64::from(total_targets)*32+u64::from(bodies)*64).min(160*1024*1024) as u32)
+    })();match r{Ok(n)=>n as i32,Err(e)=>error(e)}
 }
 
 #[no_mangle] pub unsafe extern "C" fn sn_compile(bytes:*const u8,len:usize,large:i32)->*mut Compiled {
@@ -152,7 +203,7 @@ fn admit_large(source:&[u8])->Result<(),Error>{
         if bytes.is_null()||len>max_bytes{return Err(Error::new("nested WebAssembly module exceeds policy bytes"))}
         let source=slice::from_raw_parts(bytes,len);
         let mut config=Config::default();
-        if large{admit_large(source)?;config.compilation_mode(wasmi::CompilationMode::LazyTranslation);}else{config.enforced_limits(EnforcedLimits::strict());}
+        if large{admit_large(source,false)?;config.compilation_mode(wasmi::CompilationMode::LazyTranslation);}else{config.enforced_limits(EnforcedLimits::strict());}
         config.consume_fuel(true).set_max_recursion_depth(512).set_max_stack_height(512*1024).set_max_cached_stacks(0);
         let engine=Engine::new(&config);
         let candidate=adapter_candidate(source);

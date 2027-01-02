@@ -14,6 +14,7 @@ export interface StasisEngine {
   drainNetwork(policy: NetworkPolicy): { requests: NetworkRequest[]; cancellations: {sequence:number;operationId:string}[] };
   pendingNetwork(): {sequence:number;state:'queued'|'leased'}[];
   completeNetwork(policy: NetworkPolicy, sequence: number, response: NetworkResponse | NetworkFailure): boolean;
+  completeLargeBinaryNetwork(policy: NetworkPolicy, sequence: number, response: NetworkResponse & {body:Uint8Array}): boolean;
   configureWebSocket(policy: WebSocketPolicy): void;
   drainWebSocket(policy: WebSocketPolicy): WebSocketOperation[];
   pendingWebSocket(policy: WebSocketPolicy): WebSocketPending;
@@ -43,6 +44,10 @@ export interface EngineOptions {
   nestedWasmMemoryBytes?: number;
   /** Explicit bounded 32 MiB nested-module profile. Requires at least 512 MiB outer memory; restore must reauthorize. */
   experimentalLargeNestedWasm?: boolean;
+  /** Separately opt in to validated legacy-EH Module compilation (execution not admitted in staging). */
+  experimentalLegacyNestedWasm?: boolean;
+  /** Separately admit experimental legacy-EH execution in the bounded WABT engine. */
+  experimentalLegacyNestedWasmExecution?: boolean;
   /** Hard outer Wasm linear-memory ceiling (page-aligned 16 MiB to 2 GiB).
    * Default 2 GiB; choose a lower bound for deployed sessions. */
   maxGuestMemoryBytes?: number;
@@ -112,6 +117,7 @@ export declare class NetworkPolicy {
   readonly workerNetworkEnabled: boolean;
   allowWorkerNetwork(allowed?: boolean): this;
   allowCorsOrigin(origin: string): this;
+  allowLargeBinaryResource(url:string,length:number,sha256:string): this;
   operationId(sequence: number): string;
   authorizeRedirect(currentUrl: string, location: string): string;
 }
@@ -165,7 +171,7 @@ export declare function createCapturedPngStore():CapturedPngStore;
  * local hostModule exports createHostOptions(config), returning host,
  * clock and/or layoutProvider callbacks constructed in the child. */
 export interface HostSessionOptions {
-  engineOptions?: Pick<EngineOptions,'base'|'maxGuestMemoryBytes'|'nestedWasmMemoryBytes'|'experimentalLargeNestedWasm'|'wasmBytes'|'wasmPath'>;
+  engineOptions?: Pick<EngineOptions,'base'|'maxGuestMemoryBytes'|'nestedWasmMemoryBytes'|'experimentalLargeNestedWasm'|'experimentalLegacyNestedWasm'|'experimentalLegacyNestedWasmExecution'|'wasmBytes'|'wasmPath'>;
   hostModule?: string | URL;
   hostConfig?: unknown;
 }

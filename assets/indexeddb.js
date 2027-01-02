@@ -439,9 +439,13 @@ class IDBFactory {
 Object.assign(globalThis,{IDBFactory,IDBOpenDBRequest,IDBRequest,IDBVersionChangeEvent,IDBDatabase,IDBTransaction,IDBObjectStore,IDBIndex,IDBKeyRange,IDBCursor,IDBCursorWithValue});
 Object.defineProperty(globalThis,'indexedDB',{value:new IDBFactory(origins),writable:false,configurable:true,enumerable:true});
 const tick=globalThis.__stasisRunTimers;
-globalThis.__stasisRunTimers=function(){
+function beforeTimerTasks(){
   // Do not extend a previous request's active window into unrelated timers.
   if(active)active.accept=false;
-  return tick()+pump();
+}
+Object.defineProperty(globalThis,'__stasisBeforeTimerTasks',{value:beforeTimerTasks});
+globalThis.__stasisRunTimers=function(turn){
+  beforeTimerTasks();
+  return tick(turn)+pump();
 };
 })();
