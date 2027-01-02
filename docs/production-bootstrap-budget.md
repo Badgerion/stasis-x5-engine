@@ -60,3 +60,32 @@ including Intl formatting, worker/crypto presence, hidden native enrollment
 hook and rejection of a 32MiB allocation. Existing base/page-diff, pool,
 Rust compatibility snapshot and Node/Rust interop regressions are retained
 without relaxed expectations.
+
+Exact phased standalone regression results (same asset hashes above):
+
+- Node: original base suite 8/8 (including 100 base+diff cycles, cross-process
+  restore and hostile container checks); explicit capped bootstrap 1/1;
+  crypto 6/6; frame-owned worker 4/4; host-session 11/11 (including hard
+  deadline and independent per-tenant resource limits); Intl / mixed dates
+  6/6 (including new worker realm source enrollment after cold restore).
+- Rust: original `compat_snapshot` **7/7** including all three previously
+  failing pool/default memory/resource-ceiling cases. Original
+  `compat_interop` **4/4**, actual Node→Rust→Node snapshots (module/network,
+  native layout/listeners, canvas/blob, private worker state and queued
+  messages) prove identical fingerprint and cross-host restore semantics.
+  Rust tests built with a separate copied target, never mutating the shared
+  build output. Existing entropy snapshot regression 1/1.
+
+```sh
+node --test --test-concurrency=1 test/base.test.mjs test/pool.test.mjs test/host-session.test.mjs test/intl-resume.test.mjs test/intl-mixed-date-resume.test.mjs test/crypto-resume.test.mjs test/frame-workers-resume.test.mjs test/software-webgl2-worker.test.mjs
+cargo test --release --locked --offline -p stasis-x5-engine --test compat_snapshot --test compat_interop --test intl_resume --test crypto_resume --test worker_resume -- --test-threads=1
+```
+
+Full targeted commands completed: **52/52 Node** (including 15 pool and
+host-table cases, 100 pooled identity cycles, and both actual transferred
+worker WebGL2 pixel/texture tests), plus the new capped base test **1/1**
+run independently. **21/21 Rust** across compat_snapshot (7),
+compat_interop (4), crypto_resume (1), intl_resume (2), and worker_resume
+(7). No skipped or failed tests. These measurements and tests are on
+the exact standalone stage-3 source and Wasm hashes listed above;
+later integrated artifact changes require their own retest.
