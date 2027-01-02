@@ -103,3 +103,34 @@ fn typed_import_adapter_destination_table_cross_node_rust_node(){
     "#,&[b.to_str().unwrap()]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn imported_memory_and_large_profile_cross_node_rust_node() {
+    let dir=std::env::temp_dir().join(format!("stasis-owned-memory-profile-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a=dir.join("node.bin"); let b=dir.join("rust.bin");
+    node(r#"
+      import {createEngine} from './src/index.js';import fs from 'node:fs';import assert from 'node:assert/strict';
+      const e=await createEngine({pool:false,maxGuestMemoryBytes:512*1024*1024,experimentalLargeNestedWasm:true});
+      const raw=[0,97,115,109,1,0,0,0,2,13,1,3,101,110,118,1,109,2,1,1,128,128,4,7,5,1,1,109,2,0];
+      e.eval('globalThis.mem=new WebAssembly.Memory({initial:1,maximum:65536});globalThis.old=new Uint8Array(mem.buffer);old[23]=47;globalThis.m=new WebAssembly.Module(Uint8Array.from('+JSON.stringify(raw)+'));globalThis.i=new WebAssembly.Instance(m,{env:{m:mem}})');
+      assert.deepEqual(e.eval('[i.exports.m===mem,old.buffer===mem.buffer,old[23]]'),[true,true,47]);
+      fs.writeFileSync(process.argv[1],e.snapshotFull());e.dispose();
+    "#,&[a.to_str().unwrap()]);
+    let bytes=std::fs::read(&a).unwrap();
+    let denied=restore_engine(&[&bytes],None,host_table(vec![]),system_clock()).err().unwrap();
+    assert_eq!(denied.code,"nested-wasm-large-policy-mismatch");
+    let limits=GuestResourceLimits{max_guest_memory_bytes:512*1024*1024,experimental_large_nested_wasm:true,..Default::default()};
+    let mut e=restore_engine_with_limits(&[&bytes],None,host_table(vec![]),system_clock(),limits).unwrap();
+    assert_eq!(e.eval("[i.exports.m===mem,old.buffer===mem.buffer,old[23],mem.grow(1),old.byteLength,mem.buffer.byteLength]").unwrap(),json!([true,true,47,1,0,131072]));
+    e.eval("new Uint8Array(mem.buffer)[25]=59").unwrap();
+    std::fs::write(&b,e.snapshot_full()).unwrap();e.dispose();
+    node(r#"
+      import {restoreEngine} from './src/index.js';import fs from 'node:fs';import assert from 'node:assert/strict';
+      const bytes=fs.readFileSync(process.argv[1]);
+      await assert.rejects(restoreEngine(bytes,{pool:false}),e=>e.code==='nested-wasm-large-policy-mismatch');
+      const e=await restoreEngine(bytes,{pool:false,maxGuestMemoryBytes:512*1024*1024,experimentalLargeNestedWasm:true});
+      assert.deepEqual(e.eval('[i.exports.m===mem,old.byteLength,mem.buffer.byteLength,new Uint8Array(mem.buffer)[23],new Uint8Array(mem.buffer)[25]]'),[true,0,131072,47,59]);e.dispose();
+    "#,&[b.to_str().unwrap()]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

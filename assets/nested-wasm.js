@@ -2,31 +2,56 @@
 // This realm-local JS binding never delegates execution to a host VM.
 function __stasisInstallNestedWasmRealm() {
   const compileNative=globalThis.__stasisWasmCompile,metadataNative=globalThis.__stasisWasmMetadata,instantiateNative=globalThis.__stasisWasmInstantiate;
+  const memoryNew=globalThis.__stasisWasmMemoryNew;
   const call=globalThis.__stasisWasmCall,buffer=globalThis.__stasisWasmBuffer,grow=globalThis.__stasisWasmGrow,globalValue=globalThis.__stasisWasmGlobal;
   const funcRef=globalThis.__stasisWasmFuncRef,funcArity=globalThis.__stasisWasmFuncArity,tableNative=globalThis.__stasisWasmTable;
   const adapterArity=globalThis.__stasisWasmAdapterArity,adapterCall=globalThis.__stasisWasmAdapterCall,bindAdapter=globalThis.__stasisWasmBindAdapter;
   if(typeof compileNative!=='function')return;
-  const modules=new WeakMap(),instances=new WeakMap(),memoryHandles=new WeakMap(),globalHandles=new WeakMap(),tableHandles=new WeakMap(),functionHandles=new WeakMap(),functionCaches=new WeakMap(),token={};
+  const modules=new WeakMap(),instances=new WeakMap(),memoryHandles=new WeakMap(),globalHandles=new WeakMap(),tableHandles=new WeakMap(),functionHandles=new WeakMap(),functionCaches=new WeakMap(),standaloneMemories=new WeakSet(),token={};
   class CompileError extends Error {constructor(m){super(m);this.name='CompileError';}}
   class LinkError extends Error {constructor(m){super(m);this.name='LinkError';}}
   class RuntimeError extends Error {constructor(m){super(m);this.name='RuntimeError';}}
   const errorClass={CompileError,LinkError,RuntimeError};
   function translateError(e){const c=errorClass[e?.name];return c&&!(e instanceof c)?new c(String(e.message)):e;}
+  // Pass the original bounded BufferSource range into synchronous Wasmi
+  // validation. Wasmi owns its retained validated code; avoid a second full
+  // guest byte copy for large buffers. Intrinsic getters cannot be shadowed by
+  // an app or subclass when validating the exact visible range.
+  const abLength=Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,'byteLength').get;
+  const viewProto=Object.getPrototypeOf(Uint8Array.prototype),dvProto=DataView.prototype;
+  const viewGetters=(p)=>['buffer','byteOffset','byteLength'].map(k=>Object.getOwnPropertyDescriptor(p,k).get);
+  const typed=viewGetters(viewProto),dv=viewGetters(dvProto),apply=Reflect.apply;
   function bytes(input){
-    if(input instanceof ArrayBuffer)return input.slice(0);
-    if(ArrayBuffer.isView(input))return input.buffer.slice(input.byteOffset,input.byteOffset+input.byteLength);
+    if(input instanceof ArrayBuffer)return [input,0,apply(abLength,input,[])];
+    if(ArrayBuffer.isView(input)){
+      let g=typed, b;try{b=apply(g[0],input,[]);}catch{g=dv;b=apply(g[0],input,[]);}
+      return [b,apply(g[1],input,[]),apply(g[2],input,[])];
+    }
     throw new TypeError('Expected WebAssembly bytes');
   }
   function moduleState(m){const state=modules.get(m);if(!state)throw new TypeError('Expected WebAssembly.Module');return state;}
   class Module {
-    constructor(source){try{const native=compileNative(bytes(source)),meta=metadataNative(native);modules.set(this,{native,meta});}catch(e){throw translateError(e);}}
+    constructor(source){try{const native=compileNative(...bytes(source)),meta=metadataNative(native);modules.set(this,{native,meta});}catch(e){throw translateError(e);}}
     static imports(m){return moduleState(m).meta.imports.map(x=>({...x}));}
     static exports(m){return moduleState(m).meta.exports.map(x=>({...x}));}
   }
+  function memoryPageCount(value,name,max){
+    const n=Number(value);if(!Number.isFinite(n)||n<0)throw new TypeError('Invalid Wasm '+name+' page count');
+    if(n>max)throw new RangeError('Wasm '+name+' page count exceeds policy');return Math.trunc(n);
+  }
   class Memory {
-    constructor(secret,handle){if(secret!==token)throw new TypeError('Only exported instance memory is supported');memoryHandles.set(this,handle);}
+    constructor(descriptor,handle){
+      if(descriptor===token){memoryHandles.set(this,handle);return;}
+      if(descriptor===null||typeof descriptor!=='object')throw new TypeError('Wasm memory descriptor required');
+      const min=memoryPageCount(descriptor.initial,'initial',65536);
+      const rawMax=descriptor.maximum,max=rawMax===undefined?-1:memoryPageCount(rawMax,'maximum',65536);
+      if(descriptor.shared)throw new TypeError('Shared Wasm memories are not supported');
+      if(descriptor.address!==undefined&&descriptor.address!=='i32')throw new TypeError('Only memory32 is supported');
+      if(max>=0&&min>max)throw new RangeError('Wasm memory initial exceeds maximum');
+      memoryHandles.set(this,memoryNew(min,max));standaloneMemories.add(this);
+    }
     get buffer(){const h=memoryHandles.get(this);if(!h)throw new TypeError('Illegal invocation');return buffer(h);}
-    grow(pages){const h=memoryHandles.get(this);if(!h)throw new TypeError('Illegal invocation');if(!Number.isInteger(Number(pages))||Number(pages)<0||Number(pages)>0xffffffff)throw new RangeError('Invalid Wasm page count');return grow(h,Number(pages));}
+    grow(pages){const h=memoryHandles.get(this);if(!h)throw new TypeError('Illegal invocation');return grow(h,memoryPageCount(pages,'grow',0xffffffff));}
   }
   class Global {
     constructor(secret,handle,index){if(secret!==token)throw new TypeError('Only exported globals are supported');globalHandles.set(this,{handle,index});}
@@ -76,19 +101,24 @@ function __stasisInstallNestedWasmRealm() {
   }
   class Instance {
     constructor(module,imports={}){
-      const s=moduleState(module),fns=[];
+      const s=moduleState(module),fns=[];let importedMemory,importedHandle;
       for(const desc of s.meta.imports){
-        if(desc.kind!=='function')throw new LinkError('Only numeric function imports are supported');
         const f=imports?.[desc.module]?.[desc.name];
+        if(desc.kind==='memory'){
+          if(importedMemory||!memoryHandles.has(f))throw new LinkError('Missing or invalid Wasm memory import '+desc.module+'.'+desc.name);
+          if(!standaloneMemories.has(f))throw new LinkError('Wasm memory already belongs to another interpreter store');
+          importedMemory=f;importedHandle=memoryHandles.get(f);fns.push(undefined);continue;
+        }
+        if(desc.kind!=='function')throw new LinkError('Only numeric function and owned memory imports are supported');
         if(typeof f!=='function')throw new LinkError('Missing Wasm function import '+desc.module+'.'+desc.name);
         fns.push(f);
       }
-      let handle;try{handle=instantiateNative(s.native,fns);}catch(e){throw translateError(e);}
-      const exports=Object.create(null);
+      let handle;try{handle=instantiateNative(s.native,fns,importedHandle);}catch(e){throw translateError(e);}
+      const exports=Object.create(null);let memoryObject=importedMemory;
       for(let i=0;i<s.meta.exports.length;i++){
         const e=s.meta.exports[i];let v;
         if(e.kind==='function')v=s.meta.functionAdapter?wrapAdapter(handle):wrapFunc(handle,funcRef(handle,i));
-        else if(e.kind==='memory')v=new Memory(token,handle);
+        else if(e.kind==='memory')v=memoryObject||(memoryObject=new Memory(token,handle));
         else if(e.kind==='global')v=new Global(token,handle,i);
         else if(e.kind==='table')v=new Table(token,handle,i);
         else throw new LinkError('Non-numeric references are not supported');

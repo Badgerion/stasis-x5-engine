@@ -36,7 +36,7 @@ function sessionConfig(options,restore,snapshot){
   if(!options||typeof options!=='object'||Object.keys(options).some(k=>!['engineOptions','hostModule','hostConfig'].includes(k)))
     throw new TypeError('isolated options must use engineOptions, hostModule and hostConfig');
   const engineOptions=options.engineOptions??{};
-  if(!engineOptions||typeof engineOptions!=='object'||Object.keys(engineOptions).some(k=>!['base','maxGuestMemoryBytes','nestedWasmMemoryBytes','wasmBytes','wasmPath'].includes(k)))
+  if(!engineOptions||typeof engineOptions!=='object'||Object.keys(engineOptions).some(k=>!['base','maxGuestMemoryBytes','nestedWasmMemoryBytes','experimentalLargeNestedWasm','wasmBytes','wasmPath'].includes(k)))
     throw new TypeError('isolated engineOptions accepts only serializable guest resource/image options; use hostModule for callbacks');
   if(restore&&!(Buffer.isBuffer(snapshot)||snapshot instanceof Uint8Array||Array.isArray(snapshot)&&snapshot.length>0&&snapshot.every(b=>b instanceof Uint8Array)))
     throw new TypeError('restore requires snapshot bytes or a snapshot chain');

@@ -344,13 +344,13 @@
 
   // This function runs in a newly created native JSContext. Its own function
   // declarations/prototypes/closures are distinct from the page's realm.
-  function workerRealmBootstrap(makeCodec,URLCtor,URLSearchParamsCtor,installNetwork,installWasm,installChannels,installBase64,installCanvas,installFonts) {
+  function workerRealmBootstrap(makeCodec,URLCtor,URLSearchParamsCtor,installNetwork,installWasm,installChannels,installBase64,installCanvas,installFonts,installCrypto,installConsole) {
     const now=globalThis.__stasisNow, read=globalThis.__stasisWorkerRead, resolve=globalThis.__stasisWorkerResolve;
     const classicRead=globalThis.__stasisWorkerClassicRead, classicResolve=globalThis.__stasisWorkerClassicResolve;
     const classicEval=globalThis.__stasisEvalClassic, post=globalThis.__stasisWorkerPost;
     const ready=globalThis.__stasisWorkerReady, closeNative=globalThis.__stasisWorkerClose;
     const report=globalThis.__stasisWorkerFail, unhandled=globalThis.__stasisTakeUnhandledRejections;
-    const entropy=globalThis.__stasisRandomBytes, entry=globalThis.__stasisWorkerEntryURL, isModule=globalThis.__stasisWorkerIsModule;
+    const entry=globalThis.__stasisWorkerEntryURL, isModule=globalThis.__stasisWorkerIsModule;
     class DOMException extends Error {constructor(message='',name='Error'){super(String(message));this.name=String(name);}}
     globalThis.DOMException=DOMException;
     installBase64();
@@ -401,7 +401,7 @@
     const url=new URLCtor(entry);
     globalThis.location=Object.freeze({href:entry,protocol:url.protocol,host:url.host,hostname:url.hostname,port:url.port,pathname:url.pathname,search:url.search,hash:url.hash,origin:entry.startsWith('blob:null/')?'null':entry.startsWith('blob:')?new URLCtor(entry.slice(5)).origin:url.origin,toString(){return entry;}});
     globalThis.navigator={userAgent:'StasisEngine (QuickJS; dedicated worker)',language:'en',languages:['en'],onLine:true,hardwareConcurrency:1};
-    globalThis.console={log(){},info(){},warn(){},error(){},debug(){}};
+    installConsole();
     const start=now();let latest=0;
     const relativeNow=()=>{latest=Math.max(latest,now()-start);return latest;};
     globalThis.performance={timeOrigin:start,now:relativeNow};
@@ -444,12 +444,10 @@
         for(let i=0;i<b.length;){const a=b[i++];if(a<128){out+=String.fromCharCode(a);continue;}let count,cp,min;if(a>=194&&a<=223){count=1;cp=a&31;min=128;}else if(a>=224&&a<=239){count=2;cp=a&15;min=2048;}else if(a>=240&&a<=244){count=3;cp=a&7;min=65536;}else{invalid();continue;}let consumed=0;while(consumed<count&&i<b.length&&b[i]>=128&&b[i]<=191){cp=(cp<<6)|(b[i++]&63);consumed++;}if(consumed!==count||cp<min||cp>0x10ffff||(cp>=0xd800&&cp<=0xdfff)){invalid();continue;}out+=String.fromCodePoint(cp);}
         return !this.ignoreBOM&&out.charCodeAt(0)===0xfeff?out.slice(1):out;}
     };
-    const integerNames=new Set(['Int8Array','Uint8Array','Uint8ClampedArray','Int16Array','Uint16Array','Int32Array','Uint32Array','BigInt64Array','BigUint64Array']);
-    const arrayTag=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get;
-    globalThis.crypto={
-      getRandomValues(array){if(!ArrayBuffer.isView(array)||!integerNames.has(arrayTag.call(array)))throw new DOMException('Expected integer TypedArray','TypeMismatchError');if(array.byteLength>65536)throw new DOMException('Entropy size exceeds limit','QuotaExceededError');const view=new Uint8Array(array.buffer,array.byteOffset,array.byteLength);if(view.length){const bytes=entropy(view.length);if(!Array.isArray(bytes)||bytes.length!==view.length||bytes.some(x=>!Number.isInteger(x)||x<0||x>255))throw new DOMException('Invalid entropy response','OperationError');view.set(bytes);}return array;},
-      randomUUID(){const b=this.getRandomValues(new Uint8Array(16));b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;const h=Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);}
-    };
+    // Same real realm-local crypto installer as the owning document.
+    // Its immutable trust decision was passed at the native worker creation.
+    const cryptoRealm=installCrypto(globalThis.__stasisWorkerCryptoSecure===true);
+    delete globalThis.__stasisWorkerCryptoSecure;
     // Worker fetch/XHR use the owning page's policy-bound lease broker.
     // No other implicit I/O: socket/nested worker/port APIs refuse explicitly.
     function unsupported(){throw new DOMException('This worker I/O API is not implemented','NotSupportedError');}
@@ -479,6 +477,7 @@
           if(globalThis.dispatchEvent(event))report(formatError(x.reason),false);
         }
         return channels.run(()=>{
+        if(cryptoRealm.pump())return 1;
         if(!timers.length)return 0;
         const at=now();let index=-1;
         for(let i=0;i<timers.length;i++)if(timers[i].due<=at&&(index<0||timers[i].due<timers[index].due||(timers[i].due===timers[index].due&&timers[i].id<timers[index].id)))index=i;
@@ -497,7 +496,7 @@
   const terminate=globalThis.__stasisNativeWorkerTerminate, exists=globalThis.__stasisNativeWorkerExists;
   const URLCtor=globalThis.URL;
   const normalizeModule=__stasisModuleURL, addressModule=__stasisModuleAddress;
-  const bootstrapCode='(()=>{'+StasisURLSearchParams.toString()+';'+StasisURL.toString()+';('+workerRealmBootstrap.toString()+')('+makeCloneCodec.toString()+',StasisURL,StasisURLSearchParams,'+__stasisInstallNetworkRealm.toString()+','+__stasisInstallNestedWasmRealm.toString()+','+installMessageChannels.toString()+','+__stasisInstallBase64.toString()+','+StasisInstallCanvasRealm.toString()+','+__stasisInstallFontsRealm.toString()+');})()';
+  const bootstrapCode='(()=>{'+StasisURLSearchParams.toString()+';'+StasisURL.toString()+';('+workerRealmBootstrap.toString()+')('+makeCloneCodec.toString()+',StasisURL,StasisURLSearchParams,'+__stasisInstallNetworkRealm.toString()+','+__stasisInstallNestedWasmRealm.toString()+','+installMessageChannels.toString()+','+__stasisInstallBase64.toString()+','+StasisInstallCanvasRealm.toString()+','+__stasisInstallFontsRealm.toString()+','+__stasisInstallCryptoRealm.toString()+','+__stasisInstallConsoleRealm.toString()+');})()';
   function docAddress(){return String(document.baseURI||globalThis.location.href);}
   function getOrigin(url){
     const text=String(url);
@@ -645,7 +644,7 @@
     return delivered;
   }
 
-  function installDedicatedWorkers(codec,bootstrapCode,canonical,docAddress,verifyEntry,sourceGateway,allowed=()=>true,diagnostic=false) {
+  function installDedicatedWorkers(codec,bootstrapCode,canonical,docAddress,verifyEntry,sourceGateway,allowed=()=>true,diagnostic=false,ownerTrusted=()=>false) {
     const create=globalThis.__stasisNativeWorkerCreate,send=globalThis.__stasisNativeWorkerSend;
     const step=globalThis.__stasisNativeWorkerStep,take=globalThis.__stasisNativeWorkerTake;
     const counts=globalThis.__stasisNativeWorkerQueueCounts;
@@ -667,7 +666,7 @@
       }else{try{text=sourceGateway(url,url);}catch(error){throw new DOMException(String(error?.message||error),'NetworkError');}}
       if(typeof text!=='string')throw new DOMException('Worker script unavailable','NetworkError');
       const name=String(options?.name??'');if(name.length>1024)throw new DOMException('Worker name exceeds limit','QuotaExceededError');
-      const id=create(url,text,bootstrapCode+';globalThis.name='+JSON.stringify(name)+';',type==='module');
+      const id=create(url,text,'globalThis.__stasisWorkerCryptoSecure='+JSON.stringify(ownerTrusted()===true)+';'+bootstrapCode+';globalThis.name='+JSON.stringify(name)+';',type==='module');
       brands.set(this,{id,url});workerList.set(id,this);
     }
     postMessage(value,options){const state=brands.get(this);if(!state)throw new TypeError('Illegal invocation');if(exists(state.id))codec.send(send,[state.id],value,options);}
@@ -711,7 +710,7 @@
   }
   return pump;
   }
-  const pump=installDedicatedWorkers(codec,bootstrapCode+experimentalGraphicsBootstrap+'\n;delete globalThis.__stasisNativeWebGLSampleColor;',canonical,docAddress,url=>sameOrigin(url,docAddress()),sourceGateway,()=>true,traceGraphics);
+  const pump=installDedicatedWorkers(codec,bootstrapCode+experimentalGraphicsBootstrap+'\n;delete globalThis.__stasisNativeWebGLSampleColor;',canonical,docAddress,url=>sameOrigin(url,docAddress()),sourceGateway,()=>true,traceGraphics,__stasisCryptoRealm.isTrusted);
   Object.defineProperty(globalThis,'__stasisPumpWorkers',{value:()=>pump()});
   // No timer flood and no concurrent callbacks: host only invokes this
   // through a fresh eval/checkpoint when native queues are under pressure.
@@ -761,7 +760,10 @@
       let u;try{u=new URLCtor(t);if(u.origin==='null')throw new Error();}catch(_){throw new DOMException('Invalid target origin','SyntaxError');}
       return u.origin===target&&target!=='null';
     }
-    function frameRealmBootstrap(makeCodec,html,scriptAllowed,parentOrigin,installChannels,capture,frameURL,frameOrigin,viewport,installWorkers,workerSource,installNetwork,installBlob) {
+    function frameRealmBootstrap(makeCodec,html,scriptAllowed,parentOrigin,installChannels,capture,frameURL,frameOrigin,viewport,installWorkers,workerSource,installNetwork,installBlob,parentTrusted) {
+      // Frame inherits the top-level creation context, not a misleading
+      // opaque frame-origin string; no new network or storage authority.
+      __stasisCryptoRealm.setOwnerTrust(parentTrusted===true);
       const codec=makeCodec(globalThis.__stasisTakeCanvasTransferHooks?.()), post=globalThis.__stasisWorkerPost;
       const report=globalThis.__stasisWorkerFail, unhandled=globalThis.__stasisTakeUnhandledRejections;
       // No native resolver, broker or host functions (other than pure layout
@@ -892,7 +894,7 @@
         __stasisWorkerClassicNormalizeGateway:{value:(entry,referrer,spec)=>normalizeWorker(entry,referrer,spec,true)},
         __stasisWorkerClassicSourceGateway:{value:capturedSource}
       });
-      const pumpWorkers=installWorkers(codec,workerSource,frameCanonical,()=>capture?document.baseURI:frameURL,verifyEntry,capturedSource,()=>allowContentScript);
+      const pumpWorkers=installWorkers(codec,workerSource,frameCanonical,()=>capture?document.baseURI:frameURL,verifyEntry,capturedSource,()=>allowContentScript,false,__stasisCryptoRealm.isTrusted);
       function control(kind,data){codec.send(post,[],{kind,data},undefined);}
       function finishExternal(){
         if(finished||!parserResults)return;
@@ -959,7 +961,7 @@
         if(!allowContentScript){parserResults=[];finishExternal();return;}
         globalThis.__stasisRegisterModules(assets,moduleBase);
         const immediate=[],deferred=[];
-        for(const [index,script] of document.scripts.entries()){
+        for(const [index,script] of Array.from(document.scripts).entries()){
           const type=(script.getAttributeNS(null,'type')||'').trim().toLowerCase(),module=type==='module';
           if(!module&&!['','text/javascript','application/javascript','text/ecmascript','application/ecmascript'].includes(type))continue;
           if(!module&&script.noModule)continue;
@@ -1017,7 +1019,7 @@
           const hasCsp=Array.from(document.querySelectorAll('meta[http-equiv]')).some(n=>(n.getAttributeNS(null,'http-equiv')||'').toLowerCase()==='content-security-policy');
           allowContentScript=scriptAllowed&&!hasCsp;
           if(!allowContentScript)for(const el of document.querySelectorAll('*'))for(const name of el.getAttributeNames())if(name.startsWith('on'))setHandlerImpl(el,name.slice(2),null);
-          if(allowContentScript)for(const script of document.scripts.slice()){
+          if(allowContentScript)for(const script of Array.from(document.scripts)){
             const type=(script.getAttributeNS(null,'type')||'').trim().toLowerCase();
             if(script.hasAttributeNS(null,'src')||!['','text/javascript','application/javascript'].includes(type))continue;
             try{__stasisEvalClassicSource(script.textContent,'about:srcdoc',script);}
@@ -1072,7 +1074,7 @@
         // Do not duplicate HTML bytes in the bootstrap source.
         capture={resources:capture.resources||{},stylesheets:capture.stylesheets||{}};
       }
-      const boot=frameDOMSource+'\n;('+frameRealmBootstrap.toString()+')('+makeCloneCodec.toString()+','+JSON.stringify(html)+','+JSON.stringify(hasScript)+','+JSON.stringify(origin())+','+installMessageChannels.toString()+','+JSON.stringify(capture)+','+JSON.stringify(frameURL)+','+JSON.stringify(frameOrigin)+','+JSON.stringify(viewport)+','+installDedicatedWorkers.toString()+','+JSON.stringify(bootstrapCode)+','+__stasisInstallNetworkRealm.toString()+','+__stasisInstallBlobRealm.toString()+');';
+      const boot=frameDOMSource+'\n;('+frameRealmBootstrap.toString()+')('+makeCloneCodec.toString()+','+JSON.stringify(html)+','+JSON.stringify(hasScript)+','+JSON.stringify(origin())+','+installMessageChannels.toString()+','+JSON.stringify(capture)+','+JSON.stringify(frameURL)+','+JSON.stringify(frameOrigin)+','+JSON.stringify(viewport)+','+installDedicatedWorkers.toString()+','+JSON.stringify(bootstrapCode)+','+__stasisInstallNetworkRealm.toString()+','+__stasisInstallBlobRealm.toString()+','+JSON.stringify(__stasisCryptoRealm.isTrusted())+');';
       const id=frameCreate(frameURL,'__stasisFrameStart()',boot,false,workerResources);
       const frame={id,sig:signature(el),loaded:false,external:!inline,captured:!!capture,origin:frameOrigin,url:frameURL};
       const proxy=Object.assign(Object.create(null),{

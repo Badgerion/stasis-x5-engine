@@ -36,3 +36,19 @@ initialization failures. Its remaining boot path repeatedly requests native
 layout during setup; complex graph interaction and cold resumption remain
 unverified. The opt-in real-world trace reports native layout begin/end times
 to distinguish layout cost from guest JavaScript failure.
+
+## ICU4X Collator increment
+
+See [Intl.Collator](intl-collator.md) for the separately verified in-guest collation provider, including shared worker realm support. Existing formatter inventories are unchanged.
+
+## Mixed date/time timestamp skeletons
+
+The existing pinned Node ICU 78.3 build-time generator now enumerates complete year/month/day plus hour/minute skeletons over all supported numeric and month name widths, optional seconds and each supported hour cycle. The generated data is actual ICU pattern tokens and resolved options (not concatenated independent date/time strings or application-specific formatter output). The two supported date locales each expand from 1,083 to 2,247 exact keys, deduplicated into 748 en-US and 772 en-GB patterns. Regeneration verified that every previous key's token sequence and resolved options stayed identical and all non-date data categories stayed identical. The source grows from 421 KiB to 666 KiB. To admit this single immutable engine-owned worker Intl source, the private one-time bootstrap limit is bounded at 1 MiB; there is no change to arbitrary worker, page, network, or module source admission.
+
+UTC and its existing ETC/GMT aliases remain the only supported date time zones. Named non-UTC zones and unsupported component combinations continue to raise an explicit NotSupportedError. The formatter's existing snapshot-bound identity and locale/time-zone behavior are retained. This broadens a useful skeleton family rather than claiming full ECMA-402 date formatter support.
+
+### Verified mixed timestamp and real application read-only startup
+
+The exact isolated rebuilt artifact `0d55ddc33cdf0f59d3550cc510a90733bf3810ee`, guest SHA-256 a823c57e564ddaedae01b169195d754476f161918ad6cad1decbdd61c84043a2 and generated Intl data SHA-256 d8e4a028ceb22cefc0ab1214df2e9f7302a2266adf059d364c1e28bbb1022b2a, passed 9/9 Node focused/existing regressions. All 2,400 mixed skeleton configurations across two locales were compared to pinned ICU at two timestamps (4,800 exact sets of format, formatToParts and resolvedOptions); aliases UTC/Etc/UTC/Etc/GMT/GMT and hour12 choices were compared to ICU, unsupported named time zones remain explicitly rejected, and bound format functions survived cold restoration in both the main realm and actual independent worker. Freshly created workers after the restoration also passed the same mixed formatting assertion.
+
+With the same isolated artifact, the original captured public Figma prototype's 49 classic/module scripts **all returned successfully (49/49)**. This is a real main-script execution gate: earlier script 43 failures at Collator, Console binding, and mixed DateTimeFormat are absent. Large script 35 evaluated in 23.120s and script 43 in 12.557s under concurrent workload. The actual guest increased from 335 to 480 DOM nodes, readyState complete, zero captured promise rejections, and 328,925,184 allocated guest bytes. There were **zero canvases**. The app's own error UI reports that necessary dictionaries could not be loaded, and original renderer Wasm is still denied. Three uncaptured module requests, four same-origin-read-mode GETs, and two WSS connections were denied; no remote requests or credentials were forwarded via the replay. Consequently this is successful captured script startup, **not** Figma rendering, editing, network/session parity, or renderer resumption.

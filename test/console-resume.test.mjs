@@ -1,0 +1,42 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {createEngine} from '../src/index.js';
+test('actual realm-owned bounded console diagnostics support assertion, clear and cold identity',async()=>{
+  const e=await createEngine({pool:false});
+  const dir=mkdtempSync(join(tmpdir(),'stasis-console-')),file=join(dir,'heap.bin');
+  try{
+    e.runScripts([],'https://console.example/');
+    assert.deepEqual(e.eval(`globalThis.boundAssert=console.assert.bind(console);globalThis.boundClear=console.clear.bind(console);
+      console.log('old');boundAssert(true,'not logged');boundAssert(false,'condition',42);boundAssert(false,{toString(){throw Error('must not inspect')}});boundAssert(false);boundAssert(false,'value %s / %d','ok',3);console.log();
+      __stasisReadConsoleLog()`),{records:[{level:'log',message:'old'},{level:'error',message:'Assertion failed: condition 42'},{level:'error',message:'Assertion failed: [Object]'},{level:'error',message:'Assertion failed:'},{level:'error',message:'Assertion failed: value ok / 3'}],cleared:0,dropped:0});
+    assert.equal(e.eval("boundClear()===undefined"),true);
+    assert.deepEqual(e.eval('__stasisReadConsoleLog()'),{records:[],cleared:1,dropped:0});
+    e.eval("for(let i=0;i<132;i++)console.info(i);console.warn('z'.repeat(10000));globalThis.mainBefore=__stasisReadConsoleLog()");
+    const b=e.eval('mainBefore');assert.equal(b.records.length,128);assert.equal(b.dropped,5);assert.equal(b.records[0].message,'5');assert.equal(b.records.at(-1).message.length,4096);
+    e.registerModules({'https://console.example/log.js':`const assertion=console.assert.bind(console);console.log('worker only');
+      onmessage=()=>{assertion(false,'worker assertion');postMessage(__stasisReadConsoleLog());console.clear();}`},'https://console.example/');
+    const html='<script>console.log("frame only");addEventListener("message",()=>{console.assert(false,"frame assertion");parent.postMessage(__stasisReadConsoleLog(),"*");console.clear()})<'+ '/script>';
+    e.eval(`globalThis.events=[];globalThis.w=new Worker('log.js',{type:'module'});w.onmessage=e=>events.push(e.data);
+      const f=document.createElement('iframe');f.setAttribute('sandbox','allow-scripts');f.srcdoc=${JSON.stringify(html)};document.body.append(f);globalThis.f=f;
+      addEventListener('message',e=>events.push(e.data));`);
+    for(let i=0;i<5;i++)e.tick();
+    e.eval("w.postMessage('first');f.contentWindow.postMessage('first','*')");
+    for(let i=0;i<5;i++)e.tick();
+    const events=e.eval('events');assert.equal(events.length,2);
+    assert.deepEqual(events.map(x=>x.records.map(r=>r.message)).sort(),[['frame only','Assertion failed: frame assertion'],['worker only','Assertion failed: worker assertion']].sort());
+    assert.deepEqual(e.eval('__stasisReadConsoleLog()'),b);
+    writeFileSync(file,e.snapshotFull());e.dispose();
+    const url=new URL('../src/index.js',import.meta.url).href;
+    const child=spawnSync(process.execPath,['--input-type=module','-e',`import {readFileSync} from 'node:fs';import assert from 'node:assert/strict';import {restoreEngine} from ${JSON.stringify(url)};
+      const e=await restoreEngine(readFileSync(process.argv[1]),{pool:false});
+      assert.deepEqual(e.eval('__stasisReadConsoleLog()'),e.eval('mainBefore'));
+      e.eval("boundClear();boundAssert(false,'continued');w.postMessage('second');f.contentWindow.postMessage('second','*')");for(let i=0;i<6;i++)e.tick();
+      assert.deepEqual(e.eval('__stasisReadConsoleLog()'),{records:[{level:'error',message:'Assertion failed: continued'}],cleared:2,dropped:0});
+      const events=e.eval('events.slice(2)');assert.equal(events.length,2);assert.deepEqual(events.map(x=>x.records.map(r=>r.message)).sort(),[['Assertion failed: frame assertion'],['Assertion failed: worker assertion']].sort());assert.ok(events.every(x=>x.cleared===1));e.dispose();`,file],{encoding:'utf8',timeout:60000});
+    assert.equal(child.status,0,child.stderr);
+  }finally{e.dispose();rmSync(dir,{force:true,recursive:true});}
+});

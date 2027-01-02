@@ -2,9 +2,13 @@
 //! Only a synchronous outer guest checkpoint can snapshot this interpreter.
 use std::{collections::{BTreeSet,BTreeMap}, ffi::CString, slice};
 use serde_json::json;
-use wasmi::{AsContextMut, Caller, Config, EnforcedLimits, Engine, Error, ExternType, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Val, ValType, Func, Ref, RefType, Nullable};
+use wasmi::{AsContextMut, Caller, Config, EnforcedLimits, Engine, Error, ExternType, Instance, Linker, Memory, MemoryType, Module, Store, StoreLimits, StoreLimitsBuilder, Val, ValType, Func, Ref, RefType, Nullable};
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+const LARGE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const LARGE_MAX_IMPORTS: usize = 1024;
+const LARGE_MAX_EXPORTS: usize = 4096;
+const LARGE_MAX_TABLE_ELEMENTS: usize = 32768;
 const MIN_MEMORY: usize = 16 * 1024 * 1024;
 const MAX_MEMORY: usize = 64 * 1024 * 1024;
 const MAX_FUEL: u64 = 500_000_000;
@@ -13,6 +17,7 @@ const MAX_RESULTS: usize = 16;
 const MAX_EXPORTS: usize = 1024;
 const MAX_IMPORTS: usize = 128;
 const MAX_FUNC_REFS: usize = 16384;
+const LARGE_MAX_FUNC_REFS: usize=32768;
 const FUNC_REF_BIT: usize = 0x8000_0000;
 
 #[repr(C)]
@@ -27,6 +32,7 @@ pub struct MemoryView { ptr: *mut u8, len: usize }
 extern "C" {
     fn stasis_nested_js_import(owner: usize, index: usize, caller: *mut std::ffi::c_void,
         args: *const Value, argc: usize, results: *mut Value, result_count: usize) -> i32;
+    fn stasis_nested_failed_memory(owner:usize,data:*const u8,len:usize)->i32;
 }
 
 thread_local! { static LAST_ERROR: std::cell::RefCell<CString> =
@@ -48,9 +54,9 @@ fn from_abi(v:&Value,ty:ValType)->Result<Val,Error>{
     Ok(match ty{ValType::I32=>Val::I32(v.bits as i32),ValType::I64=>Val::I64(v.bits as i64),ValType::F32=>Val::F32(f32::from_bits(v.bits as u32).into()),ValType::F64=>Val::F64(f64::from_bits(v.bits).into()),_=>return Err(Error::new("unsupported Wasm value"))})
 }
 fn kind(t:&ExternType)->&'static str{match t {ExternType::Func(_)=>"function",ExternType::Memory(_)=>"memory",ExternType::Global(_)=>"global",ExternType::Table(_)=>"table"}}
-pub struct Compiled { executable:Option<(Engine,Module)>, alias:Option<Signature>, names:Vec<String>, meta:CString, memory_name:Option<String> }
-struct State { owner:usize, limits:StoreLimits, memory_name:Option<String> }
-pub struct Live { store:Store<State>, instance:Instance, names:Vec<String>, memory:Option<Memory>, refs:Vec<Func>, ref_ids:BTreeMap<String,usize> }
+pub struct Compiled { executable:Option<(Engine,Module)>, alias:Option<Signature>, names:Vec<String>, meta:CString, memory_name:Option<String>, memory_import:Option<(String,String)>, large:bool }
+struct State { owner:usize, limits:StoreLimits, memory_name:Option<String>, imported_memory:Option<Memory> }
+pub struct Live { store:Store<State>, instance:Instance, names:Vec<String>, memory:Option<Memory>, refs:Vec<Func>, ref_ids:BTreeMap<String,usize>, large:bool }
 
 // A stateless direct re-export may be represented by a typed host function
 // rather than retaining an independent Wasmi store. Only the type, import
@@ -104,23 +110,61 @@ fn adapter_candidate(bytes:&[u8])->bool{
     if bytes.is_null()||len>512{return 0;}
     adapter_candidate(slice::from_raw_parts(bytes,len)) as i32
 }
-#[no_mangle] pub unsafe extern "C" fn sn_compile(bytes:*const u8,len:usize)->*mut Compiled {
+// Wasmi 2.0's strict limits are private and fixed (10k functions/1k data
+// segments/32 parameters). For the explicitly selected profile use the same
+// pinned upstream wasmparser to bound the structure *before* the fully
+// validating Wasmi compiler, with lazy translation charged to guest fuel.
+// Never select unchecked/lazy-validation modes. The real outer WASM memory
+// cap remains enforced on every Rust allocation and physical inner growth.
+fn admit_large(source:&[u8])->Result<(),Error>{
+    use wasmparser::{Parser,Payload,TypeRef,ElementItems,Operator};
+    fn limit(ok:bool,what:&str)->Result<(),Error>{if ok{Ok(())}else{Err(Error::new(format!("large nested Wasm {what} quota")))}}
+    let mut funcs=0u64;let mut memories=0u32;let mut locals_total=0u64;let mut elements_total=0u64;let mut operators_total=0u64;
+    for payload in Parser::new(0).parse_all(source){
+        let payload=payload.map_err(|e|Error::new(e.to_string()))?;
+        match payload {
+            Payload::Version{encoding,..}=>limit(encoding==wasmparser::Encoding::Module,"core module")?,
+            Payload::TypeSection(rd)=>{limit(rd.count()<=4096,"type")?;for ty in rd.into_iter_err_on_gc_types(){let t=ty.map_err(|e|Error::new(e.to_string()))?;limit(t.params().len()<=MAX_ARGS&&t.results().len()<=MAX_RESULTS,"signature")?;}},
+            Payload::ImportSection(rd)=>{limit(rd.count()<=LARGE_MAX_IMPORTS as u32,"import")?;for entry in rd{let i=entry.map_err(|e|Error::new(e.to_string()))?;limit(i.module.len()<=1024&&i.name.len()<=1024,"import name")?;match i.ty{TypeRef::Func(_)=>funcs+=1,TypeRef::Memory(m)=>{memories+=1;limit(!m.memory64&&!m.shared&&m.page_size_log2.is_none()&&m.initial<=1024,"memory descriptor")?;},_=>return Err(Error::new("large nested Wasm unsupported import kind"))}}},
+            Payload::FunctionSection(rd)=>{funcs+=rd.count() as u64;limit(funcs<=40_000,"function")?;},
+            Payload::TableSection(rd)=>{limit(rd.count()<=2,"table count")?;for t in rd{let t=t.map_err(|e|Error::new(e.to_string()))?.ty;limit(!t.table64&&!t.shared&&t.element_type==wasmparser::RefType::FUNCREF&&t.initial<=LARGE_MAX_TABLE_ELEMENTS as u64,"table descriptor")?;}},
+            Payload::MemorySection(rd)=>{memories+=rd.count();for m in rd{let m=m.map_err(|e|Error::new(e.to_string()))?;limit(!m.memory64&&!m.shared&&m.page_size_log2.is_none()&&m.initial<=1024,"memory descriptor")?;}},
+            Payload::GlobalSection(rd)=>limit(rd.count()<=4096,"global")?,
+            Payload::ExportSection(rd)=>{limit(rd.count()<=LARGE_MAX_EXPORTS as u32,"export")?;for e in rd{limit(e.map_err(|e|Error::new(e.to_string()))?.name.len()<=1024,"export name")?;}},
+            Payload::ElementSection(rd)=>{limit(rd.count()<=4096,"element segment")?;for e in rd{let e=e.map_err(|e|Error::new(e.to_string()))?;elements_total+=match e.items{ElementItems::Functions(r)=>r.count() as u64,ElementItems::Expressions(_,r)=>r.count() as u64};limit(elements_total<=131072,"element items")?;}},
+            Payload::DataSection(rd)=>limit(rd.count()<=8192,"data segment")?,
+            Payload::DataCountSection{count,..}=>limit(count<=8192,"data segment")?,
+            Payload::CodeSectionStart{count,size,..}=>limit(count<=40_000&&(size<1000||count==0||size/count>=40),"code count/average")?,
+            Payload::CodeSectionEntry(body)=>{limit(body.range().len()<=1024*1024,"function body bytes")?;let rd=body.get_locals_reader().map_err(|e|Error::new(e.to_string()))?;limit(rd.get_count()<=4096,"local groups")?;let mut n=0u64;for x in rd{let(nr,_ty)=x.map_err(|e|Error::new(e.to_string()))?;n+=nr as u64;limit(n<=16384,"function locals")?;}locals_total+=n;limit(locals_total<=1_000_000,"aggregate locals")?;
+                let mut rd=body.get_operators_reader().map_err(|e|Error::new(e.to_string()))?;while !rd.eof(){let op=rd.read().map_err(|e|Error::new(e.to_string()))?;operators_total+=1;limit(operators_total<=20_000_000,"operator count")?;if let Operator::BrTable{targets}=op{limit(targets.len()<=16384,"branch table")?;} }
+            },
+            Payload::TagSection(_)=>return Err(Error::new("large nested Wasm exception tags unsupported")),
+            _=>{}
+        }
+        limit(memories<=1,"memory count")?;
+    }
+    Ok(())
+}
+
+#[no_mangle] pub unsafe extern "C" fn sn_compile(bytes:*const u8,len:usize,large:i32)->*mut Compiled {
     let result=(|| -> Result<Compiled,Error>{
-        if bytes.is_null()||len>MAX_BYTES{return Err(Error::new("nested WebAssembly module exceeds 2 MiB"))}
+        let large=large!=0;let max_bytes=if large{LARGE_MAX_BYTES}else{MAX_BYTES};
+        if bytes.is_null()||len>max_bytes{return Err(Error::new("nested WebAssembly module exceeds policy bytes"))}
+        let source=slice::from_raw_parts(bytes,len);
         let mut config=Config::default();
-        config.enforced_limits(EnforcedLimits::strict());
+        if large{admit_large(source)?;config.compilation_mode(wasmi::CompilationMode::LazyTranslation);}else{config.enforced_limits(EnforcedLimits::strict());}
         config.consume_fuel(true).set_max_recursion_depth(512).set_max_stack_height(512*1024).set_max_cached_stacks(0);
         let engine=Engine::new(&config);
-        let source=slice::from_raw_parts(bytes,len);
         let candidate=adapter_candidate(source);
         let module=Module::new(&engine,source)?;
-        let mut imports=Vec::new();let mut exports=Vec::new();let mut names=Vec::new();let mut memory_name=None;
+        let mut imports=Vec::new();let mut exports=Vec::new();let mut names=Vec::new();let mut memory_name=None;let mut memory_import=None;
         for i in module.imports(){
-            if imports.len()>=MAX_IMPORTS{return Err(Error::new("nested Wasm import limit"))}
+            if imports.len()>=if large{LARGE_MAX_IMPORTS}else{MAX_IMPORTS}{return Err(Error::new("nested Wasm import limit"))}
+            if matches!(i.ty(),ExternType::Memory(_)){if memory_import.is_some(){return Err(Error::new("only one imported memory is supported"))}memory_import=Some((i.module().to_owned(),i.name().to_owned()));}
             imports.push(json!({"module":i.module(),"name":i.name(),"kind":kind(i.ty())}));
         }
         for e in module.exports(){
-            if exports.len()>=MAX_EXPORTS{return Err(Error::new("nested Wasm export limit"))}
+            if exports.len()>=if large{LARGE_MAX_EXPORTS}else{MAX_EXPORTS}{return Err(Error::new("nested Wasm export limit"))}
             if memory_name.is_none()&&matches!(e.ty(),ExternType::Memory(_)){memory_name=Some(e.name().to_owned())}
             names.push(e.name().to_owned());
             exports.push(json!({"name":e.name(),"kind":kind(e.ty())}));
@@ -143,27 +187,44 @@ fn adapter_candidate(bytes:&[u8])->bool{
         // A validated pure import-only adapter has no interpreter state to
         // retain. Drop its validation engine/module immediately.
         let executable=if alias.is_some(){None}else{Some((engine,module))};
-        Ok(Compiled{executable,alias,names,meta,memory_name})
+        Ok(Compiled{executable,alias,names,meta,memory_name,memory_import,large})
     })();
     match result{Ok(m)=>Box::into_raw(Box::new(m)),Err(e)=>{error(e);std::ptr::null_mut()}}
 }
 #[no_mangle] pub unsafe extern "C" fn sn_meta(m:*const Compiled)->*const std::ffi::c_char { (*m).meta.as_ptr() }
+#[no_mangle] pub unsafe extern "C" fn sn_has_memory_import(m:*const Compiled)->i32{(*m).memory_import.is_some() as i32}
 #[no_mangle] pub unsafe extern "C" fn sn_is_adapter(m:*const Compiled)->i32{(*m).alias.is_some() as i32}
 #[no_mangle] pub unsafe extern "C" fn sn_adapter_signature(m:*const Compiled,out:*mut Signature)->i32{
     match (*m).alias{Some(sig)=>{*out=sig;0},None=>error("not a pure function adapter")}
 }
 #[no_mangle] pub unsafe extern "C" fn sn_module_free(m:*mut Compiled){if !m.is_null(){drop(Box::from_raw(m));}}
 
-#[no_mangle] pub unsafe extern "C" fn sn_instantiate(m:*const Compiled,owner:usize,budget:*mut u64,memory_limit:usize)->*mut Live{
+#[no_mangle] pub unsafe extern "C" fn sn_instantiate(m:*const Compiled,owner:usize,budget:*mut u64,memory_limit:usize,memory_ptr:*const u8,memory_len:usize,memory_max:i32)->*mut Live{
     let m=&*m;
     let result=(||->Result<Live,Error>{
         if !(MIN_MEMORY..=MAX_MEMORY).contains(&memory_limit)||memory_limit%65536!=0{return Err(Error::new("invalid nested Wasm memory policy"))}
         let (engine,module)=m.executable.as_ref().ok_or_else(||Error::new("pure adapter has no interpreter instance"))?;
-        let mut store=Store::new(engine,State{owner,limits:StoreLimitsBuilder::new().memory_size(memory_limit).table_elements(16384).instances(1).memories(1).tables(2).build(),memory_name:m.memory_name.clone()});
+        let table_limit=if m.large{LARGE_MAX_TABLE_ELEMENTS}else{16384};
+        let mut store=Store::new(engine,State{owner,limits:StoreLimitsBuilder::new().memory_size(memory_limit).table_elements(table_limit).instances(1).memories(1).tables(2).build(),memory_name:m.memory_name.clone(),imported_memory:None});
         store.limiter(|s|&mut s.limits);let fuel=(*budget).min(MAX_FUEL);*budget-=fuel;store.set_fuel(fuel)?;
         let mut linker=Linker::<State>::new(engine);let mut seen=BTreeSet::new();
+        let imported_memory=match m.memory_import.as_ref(){
+            None=>{if !memory_ptr.is_null(){return Err(Error::new("unexpected imported memory"))}None},
+            Some((module,name))=>{
+                if memory_ptr.is_null()||memory_len%65536!=0||memory_len>memory_limit||memory_max< -1||memory_max>65536{return Err(Error::new("invalid imported memory"))}
+                let maximum=if memory_max<0{None}else{Some(memory_max as u64)};
+                if maximum.is_some_and(|max|max<(memory_len/65536) as u64){return Err(Error::new("invalid imported memory maximum"))}
+                // Preserve the user-declared maximum for actual import subtyping.
+                // Wasmi's ResourceLimiter caps *physical growth*, never a 4GiB eager reserve.
+                let mut builder=MemoryType::builder();builder.min((memory_len/65536) as u64).max(maximum);
+                let memory=Memory::new(&mut store,builder.build().map_err(|e|Error::new(e.to_string()))?)?;
+                memory.data_mut(&mut store).copy_from_slice(slice::from_raw_parts(memory_ptr,memory_len));
+                linker.define(module,name,memory)?;
+                store.data_mut().imported_memory=Some(memory);Some(memory)
+            }
+        };
         for (index,i) in module.imports().enumerate(){
-            let ty=match i.ty(){ExternType::Func(t)=>t.clone(),_=>return Err(Error::new("only numeric function imports are supported"))};
+            let ty=match i.ty(){ExternType::Func(t)=>t.clone(),ExternType::Memory(_)=>continue,_=>return Err(Error::new("only numeric function and owned memory imports are supported"))};
             let params=ty.params();let returns=ty.results();
             if params.len()>MAX_ARGS||returns.len()>MAX_RESULTS||params.iter().chain(returns).any(|t|tag(*t).is_none()){return Err(Error::new("unsupported nested Wasm import signature"))}
             if !seen.insert((i.module().to_owned(),i.name().to_owned())){continue}
@@ -181,9 +242,15 @@ fn adapter_candidate(bytes:&[u8])->bool{
                 Ok(())
             }).map_err(|e|Error::new(e.to_string()))?;
         }
-        let instantiated=linker.instantiate_and_start(&mut store,module);*budget+=store.get_fuel().unwrap_or(0);let instance=instantiated?;
-        let memory=m.memory_name.as_ref().and_then(|name|instance.get_memory(&store,name));
-        Ok(Live{store,instance,names:m.names.clone(),memory,refs:Vec::new(),ref_ids:BTreeMap::new()})
+        let instantiated=linker.instantiate_and_start(&mut store,module);*budget+=store.get_fuel().unwrap_or(0);
+        let instance=match instantiated{Ok(v)=>v,Err(e)=>{
+            // Start may have mutated/grown imported memory before trapping.
+            // Preserve its bytes on the JS-owned memory before dropping Store.
+            if let Some(mem)=imported_memory{let bytes=mem.data(&store);if stasis_nested_failed_memory(owner,bytes.as_ptr(),bytes.len())!=0{return Err(Error::new("could not mirror failed start memory"));}}
+            return Err(e)
+        }};
+        let memory=imported_memory.or_else(||m.memory_name.as_ref().and_then(|name|instance.get_memory(&store,name)));
+        Ok(Live{store,instance,names:m.names.clone(),memory,refs:Vec::new(),ref_ids:BTreeMap::new(),large:m.large})
     })();
     match result{Ok(v)=>Box::into_raw(Box::new(v)),Err(e)=>{error(e);std::ptr::null_mut()}}
 }
@@ -202,7 +269,7 @@ unsafe fn func_index(v:*mut Live,f:Func)->Result<i32,Error>{
     let ids=&mut (*v).ref_ids;
     let idx=match ids.get(&key).copied(){
         Some(i)=>i,None=>{
-            if refs.len()>=MAX_FUNC_REFS{return Err(Error::new("nested Wasm function reference quota"))}
+            if refs.len()>=if (*v).large{LARGE_MAX_FUNC_REFS}else{MAX_FUNC_REFS}{return Err(Error::new("nested Wasm function reference quota"))}
             let i=refs.len();refs.push(f);ids.insert(key,i);i
         }
     };
@@ -218,7 +285,7 @@ unsafe fn function(v:*mut Live,index:usize,caller:*mut std::ffi::c_void)->Result
     let result=(||->Result<i32,Error>{
         if v.is_null()||sig.is_null()||index>=1024{return Err(Error::new("invalid adapter reference"))}
         let sig=&*sig;
-        if sig.argc as usize>MAX_ARGS||sig.results as usize>MAX_RESULTS||(*v).refs.len()>=MAX_FUNC_REFS{
+        if sig.argc as usize>MAX_ARGS||sig.results as usize>MAX_RESULTS||(*v).refs.len()>=if (*v).large{LARGE_MAX_FUNC_REFS}else{MAX_FUNC_REFS}{
             return Err(Error::new("adapter reference signature or quota"))
         }
         fn ty(tag:u8)->Result<ValType,Error>{
@@ -337,7 +404,7 @@ fn run(mut ctx:impl AsContextMut<Data=State>,f:wasmi::Func,args:&[Value],out:&mu
         v.memory.map(|m|MemoryView{ptr:m.data_ptr(&v.store),len:m.data_size(&v.store)})
     }else{
         let c=&*caller.cast::<Caller<'_,State>>();
-        c.data().memory_name.as_ref().and_then(|name|c.get_export(name)).and_then(|m|m.into_memory()).map(|m|MemoryView{ptr:m.data_ptr(c),len:m.data_size(c)})
+        c.data().imported_memory.or_else(||c.data().memory_name.as_ref().and_then(|name|c.get_export(name)).and_then(|m|m.into_memory())).map(|m|MemoryView{ptr:m.data_ptr(c),len:m.data_size(c)})
     };
     if let Some(view)=view{*out=view;1}else{*out=MemoryView{ptr:std::ptr::null_mut(),len:0};0}
 }
@@ -345,7 +412,7 @@ fn run(mut ctx:impl AsContextMut<Data=State>,f:wasmi::Func,args:&[Value],out:&mu
     let result=if caller.is_null(){
         let v=&mut *v;match v.memory{Some(m)=>m.grow(&mut v.store,pages as u64),None=>return error("no exported memory")}
     }else{
-        let c=&mut *caller.cast::<Caller<'_,State>>();let m=c.data().memory_name.as_ref().and_then(|name|c.get_export(name)).and_then(|e|e.into_memory());
+        let c=&mut *caller.cast::<Caller<'_,State>>();let m=c.data().imported_memory.or_else(||c.data().memory_name.as_ref().and_then(|name|c.get_export(name)).and_then(|e|e.into_memory()));
         match m{Some(m)=>m.grow(c,pages as u64),None=>return error("no exported memory")}
     };
     match result{Ok(n)=>n as i32,Err(e)=>error(e)}
@@ -362,3 +429,5 @@ fn run(mut ctx:impl AsContextMut<Data=State>,f:wasmi::Func,args:&[Value],out:&mu
 }
 
 mod font;
+
+mod collator;

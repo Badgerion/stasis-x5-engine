@@ -136,9 +136,9 @@ test('scoped selectors retain the context root for child combinators, matches an
     globalThis.root=document.getElementById('root');
     globalThis.frag=document.createDocumentFragment();const f=document.createElement('span');f.id='frag-item';frag.append(f);
     globalThis.selectorProof=()=>[
-      root.querySelectorAll(':scope > .item').map(x=>x.id),
-      root.querySelectorAll(':scope .item').map(x=>x.id),
-      root.querySelectorAll(':scope > #two > .item, :scope > #one').map(x=>x.id),
+      Array.from(root.querySelectorAll(':scope > .item')).map(x=>x.id),
+      Array.from(root.querySelectorAll(':scope .item')).map(x=>x.id),
+      Array.from(root.querySelectorAll(':scope > #two > .item, :scope > #one')).map(x=>x.id),
       root.querySelectorAll(':scope > #outside').length,
       root.matches(':scope'),root.matches('body :scope'),root.closest(':scope')===root,
       root.closest(':scope > body')===null,
@@ -152,7 +152,7 @@ test('scoped selectors retain the context root for child combinators, matches an
   try {
     assert.deepEqual(r.eval('selectorProof()'),expected);
     r.eval("root.firstElementChild.remove()");
-    assert.deepEqual(r.eval("root.querySelectorAll(':scope > .item').map(x=>x.id)"),[]);
+    assert.deepEqual(r.eval("Array.from(root.querySelectorAll(':scope > .item')).map(x=>x.id)"),[]);
   } finally{r.dispose();}
 });
 
