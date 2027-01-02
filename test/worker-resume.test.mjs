@@ -488,3 +488,67 @@ test('worker event handler objects and abort dependencies survive fresh-process 
     assert.equal(child.status,0,child.stderr||String(child.error));
   }finally{e.dispose();rmSync(dir,{recursive:true,force:true});}
 });
+
+test('genuine ImageData and MessageEvent survive queued worker messages and process restore',async()=>{
+  const e=await tab({clock:()=>0,pool:false}),dir=mkdtempSync(join(tmpdir(),'stasis-image-data-'));
+  try{
+    register(e,{'pixels.js':`
+      onmessage=ev=>{
+        const {image,view,buf,alias}=ev.data;
+        const before=image.data[0];
+        const transfer=new ArrayBuffer(4);let typeError=false;
+        try{postMessage('unexpected',[transfer,null]);}catch(error){typeError=error instanceof TypeError&&transfer.byteLength===4}
+        const facts=[Object.prototype.toString.call(ev),ev instanceof MessageEvent,
+          image instanceof ImageData,Object.prototype.toString.call(image),image===alias,
+          image.data===view,view.buffer===buf,before,image.width,image.height,image.colorSpace,image.pixelFormat,typeError];
+        image.data[0]=128;
+        postMessage({image,view,buf,alias,facts});
+      };
+    `});
+    e.eval(`globalThis.events=[];globalThis.worker=new Worker('pixels.js');
+      worker.onmessage=ev=>events.push({classString:Object.prototype.toString.call(ev),event:ev instanceof MessageEvent,value:ev.data});
+      worker.onerror=ev=>events.push({error:ev.message});
+      globalThis.image=document.createElement('canvas').getContext('2d').getImageData(0,0,300,150);
+      image.data[0]=17;
+      worker.postMessage({image,view:image.data,buf:image.data.buffer,alias:image});
+      image.data[0]=99;`);
+    const file=join(dir,'image.bin');writeFileSync(file,e.snapshotFull());e.dispose();
+    const script=`import {restoreEngine} from './src/index.js';import {readFileSync} from 'node:fs';import assert from 'node:assert/strict';
+      const e=await restoreEngine(readFileSync(process.argv[1]),{clock:()=>0,pool:false});
+      for(let i=0;i<10;i++)e.tick();
+      assert.deepEqual(e.eval("events[0].value.facts"),['[object MessageEvent]',true,true,'[object ImageData]',true,true,true,17,300,150,'srgb','rgba-unorm8',true]);
+      assert.deepEqual(e.eval("(()=>{const {classString,event,value:x}=events[0];return [classString,event,x.image instanceof ImageData,x.image===x.alias,x.image.data===x.view,x.view.buffer===x.buf,x.image.data[0],x.image.data.length,image.data[0],image.data.length]})()"),['[object MessageEvent]',true,true,true,true,true,128,180000,99,180000]);
+      e.eval("worker.postMessage({image,view:image.data,buf:image.data.buffer,alias:image})");for(let i=0;i<10;i++)e.tick();
+      assert.equal(e.eval("events[1].value.facts[7]"),99);e.dispose();`;
+    const child=spawnSync(process.execPath,['--input-type=module','-e',script,file],{encoding:'utf8',timeout:30000});
+    assert.equal(child.status,0,child.stderr||String(child.error));
+  }finally{e.dispose();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('ImageData clone preserves view identity, private brand and atomic transfer validation',async()=>{
+  const e=await tab({pool:false});
+  try{
+    assert.deepEqual(e.eval(`(()=>{
+      const source=new Uint8ClampedArray([1,2,3,4,5,6,7,8]),image=new ImageData(source,2,1);
+      const copy=structuredClone({image,source,buffer:source.buffer});
+      copy.image.data[0]=88;
+      const b=new ArrayBuffer(4);let primitive=false,object=false,duplicate=false;
+      try{structuredClone(b,{transfer:[b,null]})}catch(e){primitive=e instanceof TypeError&&b.byteLength===4}
+      try{structuredClone(b,{transfer:[b,{}]})}catch(e){object=e.name==='DataCloneError'&&b.byteLength===4}
+      try{structuredClone(b,{transfer:[b,b]})}catch(e){duplicate=e.name==='DataCloneError'&&b.byteLength===4}
+      const fake=Object.create(ImageData.prototype);let fakeRejected=false;
+      try{Object.getOwnPropertyDescriptor(ImageData.prototype,'data').get.call(fake)}catch(e){fakeRejected=e instanceof TypeError}
+      const fakeCopy=structuredClone(fake);
+      let transferImageRejected=false;try{structuredClone(image,{transfer:[image]})}catch(e){transferImageRejected=e.name==='DataCloneError'&&source.byteLength===8}
+      const moved=structuredClone({image,source},{transfer:[source.buffer]});
+      let detachedRejected=false;try{structuredClone(image)}catch(e){detachedRejected=e.name==='DataCloneError'}
+      return [copy.image instanceof ImageData,copy.image.data===copy.source,copy.source.buffer===copy.buffer,
+        copy.image.data[0],moved.image.data===moved.source,moved.source[0],source.byteLength,
+        primitive,object,duplicate,fakeRejected,fakeCopy instanceof ImageData,transferImageRejected,detachedRejected];
+    })()`),[true,true,true,88,true,1,0,true,true,true,true,false,true,true]);
+    e.eval(`globalThis.imageChannel=new MessageChannel();globalThis.received=null;
+      imageChannel.port2.onmessage=e=>received=[String(e),String(e.data),e.data instanceof ImageData,e.data.data[0]];
+      imageChannel.port1.postMessage(new ImageData(new Uint8ClampedArray([7,8,9,10]),1,1));`);
+    tick(e,4);assert.deepEqual(e.eval('received'),['[object MessageEvent]','[object ImageData]',true,7]);
+  }finally{e.dispose()}
+});
