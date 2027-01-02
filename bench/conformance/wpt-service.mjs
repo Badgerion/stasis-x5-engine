@@ -1,0 +1,138 @@
+// Trusted test-only adapter for the pinned upstream WPT service.
+// No DNS resolution, no arbitrary host, no ambient cookies or proxies.
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import { NetworkPolicy } from '../../src/index.js';
+const PORTS={ 'http:':new Set(['8000','8001']), 'https:':new Set(['8443','8444']) };
+const domains=['web-platform.test','not-web-platform.test'];
+export class Prerequisite extends Error {}
+export function serviceURL(input,base) {
+ const u=new URL(input,base);
+ if(u.username||u.password||!PORTS[u.protocol]?.has(u.port)||
+    !domains.some(d=>u.hostname===d||u.hostname.endsWith('.'+d)))
+   throw new Prerequisite('outside pinned local WPT HTTP(S) origin profile');
+ u.hash='';
+ return u;
+}
+export function serviceDocumentURL(c) {
+ if(/\.h2\./.test(c.source))throw new Prerequisite('requires HTTP/2 executor');
+ const protocol=/\.https\./.test(c.source)?'https://web-platform.test:8443/':'http://web-platform.test:8000/';
+ return serviceURL(c.url,protocol).href;
+}
+export function serviceClassification(c) {
+ if(c.type!=='testharness')return {reason:'requires '+c.type+' executor'};
+ if(c.url.includes('pipe='))return {reason:'requires WPT response pipeline policy semantics'};
+ if(/\.h2\./.test(c.source))return {reason:'requires HTTP/2 executor'};
+ if(/\.(html|htm)$/.test(c.source)&&c.url.split(/[?#]/)[0]===c.source)return {mode:'service-window'};
+ if(/\.any\.js$/.test(c.source)&&c.url.split(/[?#]/)[0]===c.source.replace(/\.js$/,'.html'))return {mode:'service-window'};
+ if(/\.window\.js$/.test(c.source)&&c.url.split(/[?#]/)[0]===c.source.replace(/\.window\.js$/,'.window.html'))return {mode:'service-window'};
+ return {reason:'service adapter currently supports window documents and generated window wrappers only'};
+}
+export function requestService(input,{ca,method='GET',headers=[],body=null,maxBytes=4194304,timeout=3000}={}) {
+ const u=serviceURL(input);
+ if(!['GET','HEAD','OPTIONS','POST','PUT','PATCH','DELETE'].includes(method))throw new Prerequisite('unsupported local transport method');
+ // Node adds framing. Keep repeated header values in wire order; caller cannot
+ // control destination Host, TLS server name, socket address or connection.
+ const h={Host:u.host};
+ for(const [key,value] of headers){
+  if(/^(host|connection|content-length|transfer-encoding|upgrade|proxy-.*)$/i.test(key))throw new Prerequisite('forbidden transport header');
+  const k=key.toLowerCase();
+  h[k]=Object.hasOwn(h,k)?[].concat(h[k],value):value;
+ }
+ if(body!==null){if(!(body instanceof Uint8Array)||body.length>1048576)throw new Prerequisite('unsupported body');h['content-length']=body.length;}
+ return new Promise((resolve,reject)=>{
+  const secure=u.protocol==='https:';
+  const opts={hostname:'127.0.0.1',port:Number(u.port),path:u.pathname+u.search,method,headers:h,agent:false,...(secure?{servername:u.hostname,ca,rejectUnauthorized:true}:{})};
+  const req=(secure?https:http).request(opts,res=>{
+   const chunks=[];let size=0;
+   res.on('data',b=>{size+=b.length;if(size>maxBytes){req.destroy(new Prerequisite('response exceeds adapter bound'));return}chunks.push(b)});
+   res.on('error',reject);
+   res.on('end',()=>resolve({status:res.statusCode,statusText:res.statusMessage||'',headers:Array.from({length:res.rawHeaders.length/2},(_,i)=>[res.rawHeaders[i*2].toLowerCase(),res.rawHeaders[i*2+1]]),body:Buffer.concat(chunks),url:u.href,redirected:false}));
+  });
+  req.setTimeout(timeout,()=>req.destroy(new Error('local WPT request timeout')));
+  req.on('error',reject);req.end(body??undefined);
+ });
+}
+function checkSource(source){
+ // These capabilities need explicit semantics, not silent omissions. This
+ // is a conservative initial adapter, not complete dependency detection.
+ if(/\b(?:window\.open|document\.write|import)\s*\(|\bcreateElement\s*\(\s*['"](?:iframe|script|img|link|audio|video)['"]/i.test(source))throw new Prerequisite('requires dynamic document/resource navigation');
+ if(/\btest_driver\b|\b(?:WebSocket|EventSource|SharedWorker|Worker|ServiceWorker)\s*\(|\b(?:document\.cookie|cookieStore|localStorage|sessionStorage)\b|\bcredentials\s*:|\b(?:no-cors|navigate)\b|\bredirect\s*:/i.test(source))
+   throw new Prerequisite('requires unsupported browser-control, worker, credential, or request-mode semantics');
+}
+export async function windowServiceTests(e,c,root,source){
+ const url=serviceDocumentURL(c),ca=fs.readFileSync(root+'/tools/certs/cacert.pem');
+ const log=[];let bytes=0;
+ async function get(target,options={}){
+  if(log.length>=64||bytes>8*1024*1024)throw new Prerequisite('service request budget exhausted');
+  let r;try{r=await requestService(target,{ca,...options})}catch(error){log.push({url:String(target),method:options.method??'GET',error:String(error).slice(0,300)});throw error}bytes+=r.body.length;
+  log.push({url:r.url,method:options.method??'GET',status:r.status,bytes:r.body.length});
+  if(bytes>8*1024*1024)throw new Prerequisite('service response aggregate exceeded');
+  return r;
+ }
+ function text(r,kind){if(r.status!==200)throw new Prerequisite('resource HTTP status '+r.status);
+  const policyHeaders=/^(content-security-policy|content-security-policy-report-only|set-cookie|set-cookie2|cross-origin-(embedder|opener|resource)-policy|permissions-policy|referrer-policy|refresh|clear-site-data|content-disposition|location|x-frame-options)$/i;
+  if(r.headers.some(([k])=>policyHeaders.test(k)))throw new Prerequisite('resource response requires browser policy header semantics');
+  const mime=r.headers.find(([k])=>k==='content-type')?.[1].split(';')[0].trim().toLowerCase();
+  if(kind==='script'&&!['application/javascript','text/javascript','application/ecmascript','text/ecmascript'].includes(mime))throw new Prerequisite('script MIME policy not supported: '+mime);
+  if(kind==='html'&&mime!=='text/html')throw new Prerequisite('document MIME not supported: '+mime);
+  return r.body.toString('utf8');
+ }
+ try {
+ checkSource(source);
+ const html=text(await get(url),'html');
+ const expected=fs.readFileSync(root+'/resources/testharness.js');
+ const h=await get(new URL('/resources/testharness.js',url).href);
+ if(h.status!==200||!h.body.equals(expected))throw new Error('WPT service harness does not match pinned source');
+ e.loadNativeDocument(html,{viewport:{width:800,height:600}});e.runScripts([],url);
+ const blockers=e.eval(`Array.from(document.querySelectorAll('base,iframe,frame,img,audio,video,object,embed,link')).filter(e=>e.tagName!=='LINK'||!(e.getAttribute('rel')||'').toLowerCase().split(/\\s+/).every(x=>['help','author','license','canonical'].includes(x))).map(e=>e.tagName)`);
+ if(blockers.length)throw new Prerequisite('document subresource not supported: '+blockers.join(','));
+ const scripts=e.eval("Array.from(document.querySelectorAll('script')).map(s=>({src:s.getAttribute('src'),text:s.textContent,attrs:Array.from(s.attributes).map(a=>[a.name,a.value])}))");
+ if(!scripts.length||scripts.length>32)throw new Prerequisite('no supported ordered scripts or script budget exceeded');
+ const policy=new NetworkPolicy(url,'wpt-local-case').allowMutations(true);
+ for(const proto of ['http:','https:'])for(const port of PORTS[proto])for(const d of domains)for(const prefix of ['','www.','www1.','www2.'])policy.allowCorsOrigin(proto+'//'+prefix+d+':'+port);
+ e.configureNetwork(policy);
+ let attached=false;
+ for(const script of scripts){
+  const attrs=new Map(script.attrs);
+  if([...attrs.keys()].some(x=>!['src','type','id'].includes(x))||!['','text/javascript','application/javascript'].includes((attrs.get('type')??'').toLowerCase()))throw new Prerequisite('non-classic or scheduled script');
+  let src=url+'#inline',code=script.text;
+  if(script.src!==null){
+   const target=serviceURL(script.src,url);
+   if(target.origin!==new URL(url).origin)throw new Prerequisite('cross-origin classic script load not yet supported');
+   src=target.href;
+   if(target.pathname==='/resources/testharness.js'){if(attached)throw new Prerequisite('duplicate harness');code=h.body.toString('utf8')}
+   else code=text(await get(src),'script');
+  }
+  // The official testharness and reporter are trusted runner resources. Do not
+  // apply application-prerequisite regexes to the harness's implementation.
+  if(!src.endsWith('/resources/testharness.js')&&!src.endsWith('/resources/testharnessreport.js'))checkSource(code);
+  const result=e.runScripts([{kind:'classic',src,code}],url);
+  if(result.length!==1||result[0].status!=='ok')throw Error('script execution failed: '+JSON.stringify(result));
+  if(src.endsWith('/resources/testharness.js')){
+   e.eval("globalThis.__wptServiceResult=null;add_completion_callback((tests,status)=>{__wptServiceResult={tests:tests.map(t=>({name:t.name,status:t.status,message:t.message})),status:status.status,message:status.message};});true");attached=true;
+  }
+ }
+ if(!attached)throw new Prerequisite('official harness not attached');
+ e.eval("document.readyState='interactive';document.dispatchEvent(new Event('DOMContentLoaded',{bubbles:true}));document.readyState='complete';window.dispatchEvent(new Event('load'));true");
+ for(let i=0;i<256;i++){
+  e.tick();
+  const queued=e.pendingNetwork().filter(x=>x.state==='queued').length;
+  const batch=e.drainNetwork(policy);
+  if(queued>batch.requests.length)throw new Prerequisite('network policy denied a queued operation');
+  for(const r of batch.requests){
+   if(r.credentials==='include')throw new Prerequisite('cookie-bearing request unsupported');
+   const headers=[...r.headers];if(r.crossOrigin||!['GET','HEAD'].includes(r.method))headers.push(['origin',r.origin]);
+   const response=await get(r.url,{method:r.method,headers,body:r.body});
+   if(response.headers.some(([k,v])=>/^(set-cookie2?)$/i.test(k)||k==='content-encoding'&&v.toLowerCase()!=='identity'))throw new Prerequisite('response requires cookie or decoding semantics');
+   if([301,302,303,307,308].includes(response.status))throw new Prerequisite('redirect handling not implemented by local adapter');
+   if(!e.completeNetwork(policy,r.sequence,response))throw Error('network completion rejected');
+  }
+  const result=e.eval('__wptServiceResult');
+  if(result)return {report:result,transport:log};
+  if(!batch.requests.length)await new Promise(resolve=>setTimeout(resolve,2));
+ }
+ throw Error('WPT window service test did not complete within 256 ticks');
+ }catch(error){error.transport=log;throw error}
+}

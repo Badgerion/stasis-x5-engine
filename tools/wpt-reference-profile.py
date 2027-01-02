@@ -263,6 +263,9 @@ def compare_stasis(db, revision, inventory_path, ledger_path):
     return {
         "status": "diagnostic_lower_bound_not_release_score",
         "manifestSha256": manifest_hash, "manifest_case_total": len(cases),
+        "stasis_profile": ledger.get("profile"),
+        "stasis_runtime_fingerprint": ledger.get("runtimeFingerprint"),
+        "stasis_runner_fingerprint": ledger.get("runnerFingerprint"),
         "stasis_case_counts": dict(counts), "reference_shared_named_total": total,
         "aligned_default_unique_testharness_named_total": aligned,
         "named_outcomes": outcomes,
