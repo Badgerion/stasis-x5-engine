@@ -198,3 +198,8 @@ Reference: [WHATWG Fetch standard](https://fetch.spec.whatwg.org/).
   shared passing reference assertions accounted for, including unrun and
   unmatched. These are initial measurement tools, not a completed
   conformance runner or a release score.
+- Second production increment: [bounded full-inventory Test262 variant runner](production-test262-ledger.md)
+  executes actual guest scripts/modules with disjoint sharding and explicit
+  prerequisites. 90 actual variants: 55 pass, seven genuine Temporal failures,
+  28 unsupported host/stage cases, 103,880 unrun. This is diagnostic evidence,
+  not a complete Test262 pass. Preserve the finite prior Test262 regression.

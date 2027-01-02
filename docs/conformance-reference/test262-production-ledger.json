@@ -1,0 +1,4457 @@
+{
+  "upstreamCommit": "3bdf15a6e251c469fea90cc613486b84272785a7",
+  "inventorySha256": "e3626abe841c6753b56f491654ec7ffd5a3258d5c0b34690db093cc8007ca93f",
+  "runtimeFingerprint": "42e4c004a22cd4979bed63122d07f3ab04532ea8406cb6d32d3b589a4b3d0ff8",
+  "runnerFingerprint": "d3a66e19880ac51eb4c879963df33f542036c4cd5bb7e6db4b8ff5663f5b0a2d",
+  "node": "v24.24.0",
+  "platform": "linux",
+  "arch": "x64",
+  "selections": [
+    {
+      "order": "sha256(id)",
+      "prefix": "test/built-ins/",
+      "shard": 0,
+      "n": 20,
+      "offset": 0,
+      "limit": 20,
+      "jobs": 3,
+      "timeout": 20000,
+      "eligible": 2385
+    },
+    {
+      "order": "sha256(id)",
+      "prefix": "test/language/",
+      "shard": 0,
+      "n": 20,
+      "offset": 0,
+      "limit": 20,
+      "jobs": 3,
+      "timeout": 20000,
+      "eligible": 2264
+    },
+    {
+      "order": "sha256(id)",
+      "prefix": "test/language/comments/hashbang/",
+      "shard": 0,
+      "n": 1,
+      "offset": 0,
+      "limit": 24,
+      "jobs": 3,
+      "timeout": 20000,
+      "eligible": 35
+    },
+    {
+      "order": "sha256(id)",
+      "prefix": "test/language/comments/hashbang/",
+      "shard": 0,
+      "n": 1,
+      "offset": 24,
+      "limit": 11,
+      "jobs": 3,
+      "timeout": 20000,
+      "eligible": 35
+    },
+    {
+      "order": "sha256(id)",
+      "prefix": "test/language/module-code/",
+      "shard": 0,
+      "n": 5,
+      "offset": 0,
+      "limit": 12,
+      "jobs": 3,
+      "timeout": 20000,
+      "eligible": 116
+    },
+    {
+      "order": "sha256(id)",
+      "prefix": "test/annexB/language/comments/single-line-html-close-first-line",
+      "shard": 0,
+      "n": 1,
+      "offset": 0,
+      "limit": 3,
+      "jobs": 2,
+      "timeout": 20000,
+      "eligible": 3
+    }
+  ],
+  "counts": {
+    "total": 103970,
+    "pass": 55,
+    "fail": 7,
+    "timeout": 0,
+    "unsupported": 28,
+    "error": 0,
+    "unrun": 103880
+  },
+  "byMode": {
+    "sloppy": {
+      "total": 52551,
+      "pass": 18,
+      "fail": 4,
+      "timeout": 0,
+      "unsupported": 2,
+      "error": 0,
+      "unrun": 52527
+    },
+    "strict": {
+      "total": 50542,
+      "pass": 18,
+      "fail": 3,
+      "timeout": 0,
+      "unsupported": 7,
+      "error": 0,
+      "unrun": 50514
+    },
+    "raw": {
+      "total": 32,
+      "pass": 9,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 17,
+      "error": 0,
+      "unrun": 6
+    },
+    "module": {
+      "total": 845,
+      "pass": 10,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 2,
+      "error": 0,
+      "unrun": 833
+    }
+  },
+  "byGroup": {
+    "annexB/built-ins": {
+      "total": 458,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 458
+    },
+    "annexB/language": {
+      "total": 895,
+      "pass": 3,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 892
+    },
+    "built-ins/AbstractModuleSource": {
+      "total": 8,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 8
+    },
+    "built-ins/AggregateError": {
+      "total": 50,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 50
+    },
+    "built-ins/Array": {
+      "total": 6139,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 6139
+    },
+    "built-ins/ArrayBuffer": {
+      "total": 444,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 444
+    },
+    "built-ins/ArrayIteratorPrototype": {
+      "total": 48,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 48
+    },
+    "built-ins/AsyncDisposableStack": {
+      "total": 208,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 208
+    },
+    "built-ins/AsyncFromSyncIteratorPrototype": {
+      "total": 76,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 76
+    },
+    "built-ins/AsyncFunction": {
+      "total": 36,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 36
+    },
+    "built-ins/AsyncGeneratorFunction": {
+      "total": 46,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 46
+    },
+    "built-ins/AsyncGeneratorPrototype": {
+      "total": 96,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 96
+    },
+    "built-ins/AsyncIteratorPrototype": {
+      "total": 26,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 26
+    },
+    "built-ins/Atomics": {
+      "total": 796,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 1,
+      "error": 0,
+      "unrun": 795
+    },
+    "built-ins/BigInt": {
+      "total": 154,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 154
+    },
+    "built-ins/Boolean": {
+      "total": 101,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 101
+    },
+    "built-ins/DataView": {
+      "total": 1120,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 1120
+    },
+    "built-ins/Date": {
+      "total": 1228,
+      "pass": 1,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 1227
+    },
+    "built-ins/DisposableStack": {
+      "total": 186,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 186
+    },
+    "built-ins/Error": {
+      "total": 186,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 186
+    },
+    "built-ins/FinalizationRegistry": {
+      "total": 94,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 94
+    },
+    "built-ins/Function": {
+      "total": 893,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 893
+    },
+    "built-ins/GeneratorFunction": {
+      "total": 46,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 46
+    },
+    "built-ins/GeneratorPrototype": {
+      "total": 122,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 122
+    },
+    "built-ins/Infinity": {
+      "total": 10,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 10
+    },
+    "built-ins/Iterator": {
+      "total": 1446,
+      "pass": 2,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 1444
+    },
+    "built-ins/JSON": {
+      "total": 332,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 332
+    },
+    "built-ins/Map": {
+      "total": 410,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 410
+    },
+    "built-ins/MapIteratorPrototype": {
+      "total": 22,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 22
+    },
+    "built-ins/Math": {
+      "total": 654,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 654
+    },
+    "built-ins/NaN": {
+      "total": 10,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 10
+    },
+    "built-ins/NativeErrors": {
+      "total": 188,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 188
+    },
+    "built-ins/Number": {
+      "total": 680,
+      "pass": 1,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 679
+    },
+    "built-ins/Object": {
+      "total": 6809,
+      "pass": 3,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 6806
+    },
+    "built-ins/Promise": {
+      "total": 1466,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 1466
+    },
+    "built-ins/Proxy": {
+      "total": 607,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 607
+    },
+    "built-ins/Reflect": {
+      "total": 306,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 306
+    },
+    "built-ins/RegExp": {
+      "total": 3792,
+      "pass": 2,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 3790
+    },
+    "built-ins/RegExpStringIteratorPrototype": {
+      "total": 34,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 34
+    },
+    "built-ins/Set": {
+      "total": 766,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 766
+    },
+    "built-ins/SetIteratorPrototype": {
+      "total": 22,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 22
+    },
+    "built-ins/ShadowRealm": {
+      "total": 124,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 124
+    },
+    "built-ins/SharedArrayBuffer": {
+      "total": 210,
+      "pass": 1,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 209
+    },
+    "built-ins/String": {
+      "total": 2473,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2473
+    },
+    "built-ins/StringIteratorPrototype": {
+      "total": 14,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 14
+    },
+    "built-ins/SuppressedError": {
+      "total": 44,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 44
+    },
+    "built-ins/Symbol": {
+      "total": 192,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 192
+    },
+    "built-ins/Temporal": {
+      "total": 9256,
+      "pass": 0,
+      "fail": 7,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 9249
+    },
+    "built-ins/ThrowTypeError": {
+      "total": 28,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 28
+    },
+    "built-ins/TypedArray": {
+      "total": 2890,
+      "pass": 1,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2889
+    },
+    "built-ins/TypedArrayConstructors": {
+      "total": 1454,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 1,
+      "error": 0,
+      "unrun": 1453
+    },
+    "built-ins/Uint8Array": {
+      "total": 140,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 140
+    },
+    "built-ins/WeakMap": {
+      "total": 281,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 281
+    },
+    "built-ins/WeakRef": {
+      "total": 58,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 58
+    },
+    "built-ins/WeakSet": {
+      "total": 170,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 170
+    },
+    "built-ins/decodeURI": {
+      "total": 110,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 110
+    },
+    "built-ins/decodeURIComponent": {
+      "total": 112,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 112
+    },
+    "built-ins/encodeURI": {
+      "total": 62,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 62
+    },
+    "built-ins/encodeURIComponent": {
+      "total": 62,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 62
+    },
+    "built-ins/eval": {
+      "total": 20,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 20
+    },
+    "built-ins/global": {
+      "total": 56,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 56
+    },
+    "built-ins/isFinite": {
+      "total": 30,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 30
+    },
+    "built-ins/isNaN": {
+      "total": 30,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 30
+    },
+    "built-ins/parseFloat": {
+      "total": 108,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 108
+    },
+    "built-ins/parseInt": {
+      "total": 110,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 110
+    },
+    "built-ins/undefined": {
+      "total": 12,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 12
+    },
+    "harness/assert-false.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-notsamevalue-nan.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-notsamevalue-notsame.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-notsamevalue-objects.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-notsamevalue-tostring.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-notsamevalue-zeros.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-obj.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-samevalue-nan.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-samevalue-objects.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-samevalue-same.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-samevalue-tostring.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-samevalue-zeros.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-throws-custom-typeerror.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-throws-custom.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-throws-incorrect-ctor.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-throws-native.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-throws-no-arg.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-throws-no-error.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-throws-null-fn.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-throws-null.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-throws-primitive.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-throws-same-realm.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-throws-single-arg.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-tostring.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assert-true.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/assertRelativeDateMs.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-asyncTest-func-throws-sync.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-asyncTest-module.js": {
+      "total": 1,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 1
+    },
+    "harness/asyncHelpers-asyncTest-rejects-non-callable.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-asyncTest-return-not-thenable.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-asyncTest-returns-undefined.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-asyncTest-then-rejects.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-asyncTest-then-resolves.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-asyncTest-without-async-flag-module.js": {
+      "total": 1,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 1
+    },
+    "harness/asyncHelpers-asyncTest-without-async-flag.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-throwsAsync-custom-typeerror.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-throwsAsync-custom.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-throwsAsync-func-never-settles.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-throwsAsync-func-throws-sync.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-throwsAsync-incorrect-ctor.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-throwsAsync-invalid-func.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-throwsAsync-native.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-throwsAsync-no-arg.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-throwsAsync-no-error.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-throwsAsync-null.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-throwsAsync-primitive.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-throwsAsync-resolved-error.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-throwsAsync-same-realm.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/asyncHelpers-throwsAsync-single-arg.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/byteConversionValues.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/compare-array-arguments.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/compare-array-arraylike.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/compare-array-different-elements.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/compare-array-different-length.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/compare-array-empty.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/compare-array-falsy-arguments.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/compare-array-message.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/compare-array-same-elements-different-order.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/compare-array-same-elements-same-order.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/compare-array-samevalue.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/compare-array-sparse.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/compare-array-symbol.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/dateConstants.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/decimalToHexString.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/deepEqual-array.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/deepEqual-circular.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/deepEqual-deep.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/deepEqual-mapset.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/deepEqual-object.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/deepEqual-primitives-bigint.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/deepEqual-primitives.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/detachArrayBuffer-host-detachArrayBuffer.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/detachArrayBuffer.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/fnGlobalObject.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/isConstructor.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/nans.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/nativeFunctionMatcher.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/promiseHelper.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifyconfigurable-configurable-object.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifyconfigurable-configurable.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifyconfigurable-not-configurable.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifyenumerable-enumerable-symbol.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifyenumerable-enumerable.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifyenumerable-not-enumerable-symbol.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifyenumerable-not-enumerable.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifynotconfigurable-configurable.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifynotconfigurable-not-configurable.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifynotenumerable-enumerable-symbol.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifynotenumerable-enumerable.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifynotenumerable-not-enumerable-symbol.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifynotenumerable-not-enumerable.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifynotwritable-not-writable-strict.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifynotwritable-writable.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifywritable-array-length.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifywritable-not-writable.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/propertyhelper-verifywritable-writable.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/proxytrapshelper-default.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/proxytrapshelper-overrides.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/sta.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/tcoHelper.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/testIntl-getLocaleBaseName.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/testTypedArray-conversions-call-error.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/testTypedArray-conversions.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/testTypedArray.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/verifyProperty-arguments.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/verifyProperty-configurable-object.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/verifyProperty-desc-is-not-object.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/verifyProperty-noproperty.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/verifyProperty-restore-accessor-symbol.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/verifyProperty-restore-accessor.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/verifyProperty-restore-symbol.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/verifyProperty-restore.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/verifyProperty-same-value.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/verifyProperty-string-prop.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/verifyProperty-symbol-prop.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/verifyProperty-undefined-desc.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/verifyProperty-value-error.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/verifyProperty-value.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "harness/wellKnownIntrinsicObjects.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/Array": {
+      "total": 4,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 4
+    },
+    "intl402/BigInt": {
+      "total": 22,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 22
+    },
+    "intl402/Collator": {
+      "total": 132,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 132
+    },
+    "intl402/Date": {
+      "total": 24,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 24
+    },
+    "intl402/DateTimeFormat": {
+      "total": 496,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 496
+    },
+    "intl402/DisplayNames": {
+      "total": 114,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 114
+    },
+    "intl402/DurationFormat": {
+      "total": 220,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 220
+    },
+    "intl402/FallbackSymbol": {
+      "total": 4,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 4
+    },
+    "intl402/Intl": {
+      "total": 132,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 132
+    },
+    "intl402/ListFormat": {
+      "total": 162,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 162
+    },
+    "intl402/Locale": {
+      "total": 382,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 382
+    },
+    "intl402/Number": {
+      "total": 14,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 14
+    },
+    "intl402/NumberFormat": {
+      "total": 506,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 506
+    },
+    "intl402/PluralRules": {
+      "total": 116,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 116
+    },
+    "intl402/RelativeTimeFormat": {
+      "total": 160,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 160
+    },
+    "intl402/Segmenter": {
+      "total": 158,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 158
+    },
+    "intl402/String": {
+      "total": 38,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 38
+    },
+    "intl402/Temporal": {
+      "total": 4142,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 4142
+    },
+    "intl402/TypedArray": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/constructors-string-and-single-element-array.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/constructors-taint-Object-prototype-2.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/constructors-taint-Object-prototype.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/default-locale-is-canonicalized.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/default-locale-is-supported.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/fallback-locales-are-supported.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/language-tags-canonicalized.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/language-tags-invalid.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/language-tags-valid.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/language-tags-with-underscore.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/supportedLocalesOf-consistent-with-resolvedOptions.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/supportedLocalesOf-default-locale-and-zxx-locale.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/supportedLocalesOf-duplicate-elements-removed.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/supportedLocalesOf-empty-and-undefined.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/supportedLocalesOf-locales-arg-coered-to-object.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/supportedLocalesOf-locales-arg-empty-array.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/supportedLocalesOf-returned-array-elements-are-not-frozen.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/supportedLocalesOf-taint-Array-2.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/supportedLocalesOf-taint-Array.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/supportedLocalesOf-test-option-localeMatcher.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/supportedLocalesOf-throws-if-element-not-string-or-object.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "intl402/supportedLocalesOf-unicode-extensions-ignored.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "language/arguments-object": {
+      "total": 460,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 460
+    },
+    "language/asi": {
+      "total": 204,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 204
+    },
+    "language/block-scope": {
+      "total": 287,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 287
+    },
+    "language/comments": {
+      "total": 81,
+      "pass": 14,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 21,
+      "error": 0,
+      "unrun": 46
+    },
+    "language/computed-property-names": {
+      "total": 96,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 96
+    },
+    "language/destructuring": {
+      "total": 37,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 37
+    },
+    "language/directive-prologue": {
+      "total": 62,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 62
+    },
+    "language/eval-code": {
+      "total": 454,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 454
+    },
+    "language/export": {
+      "total": 3,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 3
+    },
+    "language/expressions": {
+      "total": 21563,
+      "pass": 6,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 1,
+      "error": 0,
+      "unrun": 21556
+    },
+    "language/function-code": {
+      "total": 281,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 281
+    },
+    "language/future-reserved-words": {
+      "total": 85,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 85
+    },
+    "language/global-code": {
+      "total": 75,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 75
+    },
+    "language/identifier-resolution": {
+      "total": 22,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 22
+    },
+    "language/identifiers": {
+      "total": 535,
+      "pass": 2,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 533
+    },
+    "language/import": {
+      "total": 135,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 135
+    },
+    "language/keywords": {
+      "total": 50,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 50
+    },
+    "language/line-terminators": {
+      "total": 82,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 82
+    },
+    "language/literals": {
+      "total": 1041,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 1041
+    },
+    "language/module-code": {
+      "total": 604,
+      "pass": 10,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 2,
+      "error": 0,
+      "unrun": 592
+    },
+    "language/punctuators": {
+      "total": 22,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 22
+    },
+    "language/reserved-words": {
+      "total": 53,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 53
+    },
+    "language/rest-parameters": {
+      "total": 42,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 42
+    },
+    "language/source-text": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "language/statementList": {
+      "total": 160,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 160
+    },
+    "language/statements": {
+      "total": 18234,
+      "pass": 9,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 2,
+      "error": 0,
+      "unrun": 18223
+    },
+    "language/types": {
+      "total": 211,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 211
+    },
+    "language/white-space": {
+      "total": 134,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 134
+    },
+    "staging/Temporal": {
+      "total": 4,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 4
+    },
+    "staging/Uint8Array": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "staging/built-ins": {
+      "total": 16,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 16
+    },
+    "staging/decorators": {
+      "total": 14,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 14
+    },
+    "staging/explicit-resource-management": {
+      "total": 105,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 105
+    },
+    "staging/set-is-subset-of-empty-index.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "staging/set-is-subset-on-set-like.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "staging/set-is-subset-table-receiver-cleared.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "staging/set-is-subset-table-transition.js": {
+      "total": 2,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2
+    },
+    "staging/set-methods": {
+      "total": 6,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 6
+    },
+    "staging/sm": {
+      "total": 2631,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 2631
+    },
+    "staging/source-phase-imports": {
+      "total": 4,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 4
+    },
+    "staging/top-level-await": {
+      "total": 1,
+      "pass": 0,
+      "fail": 0,
+      "timeout": 0,
+      "unsupported": 0,
+      "error": 0,
+      "unrun": 1
+    }
+  },
+  "results": [
+    {
+      "id": "[\"test/built-ins/Atomics/wait/poisoned-object-for-timeout-throws-agent.js\",\"strict\"]",
+      "path": "test/built-ins/Atomics/wait/poisoned-object-for-timeout-throws-agent.js",
+      "variant": "strict",
+      "status": "unsupported",
+      "reason": "unsupported $262.agent",
+      "features": [
+        "Atomics",
+        "SharedArrayBuffer",
+        "TypedArray"
+      ],
+      "negative": null
+    },
+    {
+      "id": "[\"test/built-ins/Date/prototype/setUTCHours/length.js\",\"strict\"]",
+      "path": "test/built-ins/Date/prototype/setUTCHours/length.js",
+      "variant": "strict",
+      "features": [],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/built-ins/Iterator/prototype/filter/this-non-callable-next.js\",\"sloppy\"]",
+      "path": "test/built-ins/Iterator/prototype/filter/this-non-callable-next.js",
+      "variant": "sloppy",
+      "features": [
+        "iterator-helpers"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/built-ins/Iterator/prototype/flatMap/suspended-yield-iterator-close-calls-next-from-inner.js\",\"sloppy\"]",
+      "path": "test/built-ins/Iterator/prototype/flatMap/suspended-yield-iterator-close-calls-next-from-inner.js",
+      "variant": "sloppy",
+      "features": [
+        "iterator-helpers"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/built-ins/Number/S9.3.1_A1.js\",\"sloppy\"]",
+      "path": "test/built-ins/Number/S9.3.1_A1.js",
+      "variant": "sloppy",
+      "features": [],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/built-ins/Object/create/15.2.3.5-4-120.js\",\"strict\"]",
+      "path": "test/built-ins/Object/create/15.2.3.5-4-120.js",
+      "variant": "strict",
+      "features": [],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/built-ins/Object/defineProperty/15.2.3.6-4-459.js\",\"sloppy\"]",
+      "path": "test/built-ins/Object/defineProperty/15.2.3.6-4-459.js",
+      "variant": "sloppy",
+      "features": [],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/built-ins/Object/defineProperty/15.2.3.6-4-465.js\",\"sloppy\"]",
+      "path": "test/built-ins/Object/defineProperty/15.2.3.6-4-465.js",
+      "variant": "sloppy",
+      "features": [],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/built-ins/RegExp/regexp-modifiers/changing-dotAll-flag-does-not-affect-dotAll-modifier.js\",\"strict\"]",
+      "path": "test/built-ins/RegExp/regexp-modifiers/changing-dotAll-flag-does-not-affect-dotAll-modifier.js",
+      "variant": "strict",
+      "features": [
+        "regexp-modifiers"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "regexp-modifiers"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/built-ins/RegExp/unicodeSets/generated/property-of-strings-escape-union-character-property-escape.js\",\"strict\"]",
+      "path": "test/built-ins/RegExp/unicodeSets/generated/property-of-strings-escape-union-character-property-escape.js",
+      "variant": "strict",
+      "features": [
+        "regexp-unicode-property-escapes",
+        "regexp-v-flag"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "regexp-unicode-property-escapes"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/built-ins/SharedArrayBuffer/prototype/slice/species.js\",\"sloppy\"]",
+      "path": "test/built-ins/SharedArrayBuffer/prototype/slice/species.js",
+      "variant": "sloppy",
+      "features": [
+        "SharedArrayBuffer",
+        "Symbol.species"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "Symbol.species"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/built-ins/Temporal/Instant/prototype/until/subseconds.js\",\"sloppy\"]",
+      "path": "test/built-ins/Temporal/Instant/prototype/until/subseconds.js",
+      "variant": "sloppy",
+      "features": [
+        "Temporal"
+      ],
+      "negative": null,
+      "status": "fail",
+      "missingFeatures": [
+        "Temporal"
+      ],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "threw",
+        "name": "ReferenceError",
+        "expected": false,
+        "message": "ReferenceError: 'Temporal' is not defined"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": "declared feature probe failed"
+    },
+    {
+      "id": "[\"test/built-ins/Temporal/PlainDate/prototype/equals/branding.js\",\"sloppy\"]",
+      "path": "test/built-ins/Temporal/PlainDate/prototype/equals/branding.js",
+      "variant": "sloppy",
+      "features": [
+        "Symbol",
+        "Temporal"
+      ],
+      "negative": null,
+      "status": "fail",
+      "missingFeatures": [
+        "Temporal"
+      ],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "threw",
+        "name": "ReferenceError",
+        "expected": false,
+        "message": "ReferenceError: 'Temporal' is not defined"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": "declared feature probe failed"
+    },
+    {
+      "id": "[\"test/built-ins/Temporal/PlainDate/prototype/with/order-of-operations.js\",\"sloppy\"]",
+      "path": "test/built-ins/Temporal/PlainDate/prototype/with/order-of-operations.js",
+      "variant": "sloppy",
+      "features": [
+        "Temporal"
+      ],
+      "negative": null,
+      "status": "fail",
+      "missingFeatures": [
+        "Temporal"
+      ],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "threw",
+        "name": "ReferenceError",
+        "expected": false,
+        "message": "ReferenceError: 'Temporal' is not defined"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": "declared feature probe failed"
+    },
+    {
+      "id": "[\"test/built-ins/Temporal/PlainTime/prototype/since/argument-string-multiple-time-zone.js\",\"strict\"]",
+      "path": "test/built-ins/Temporal/PlainTime/prototype/since/argument-string-multiple-time-zone.js",
+      "variant": "strict",
+      "features": [
+        "Temporal"
+      ],
+      "negative": null,
+      "status": "fail",
+      "missingFeatures": [
+        "Temporal"
+      ],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "threw",
+        "name": "ReferenceError",
+        "expected": false,
+        "message": "ReferenceError: 'Temporal' is not defined"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": "declared feature probe failed"
+    },
+    {
+      "id": "[\"test/built-ins/Temporal/PlainYearMonth/prototype/add/limits.js\",\"sloppy\"]",
+      "path": "test/built-ins/Temporal/PlainYearMonth/prototype/add/limits.js",
+      "variant": "sloppy",
+      "features": [
+        "Temporal"
+      ],
+      "negative": null,
+      "status": "fail",
+      "missingFeatures": [
+        "Temporal"
+      ],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "threw",
+        "name": "ReferenceError",
+        "expected": false,
+        "message": "ReferenceError: 'Temporal' is not defined"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": "declared feature probe failed"
+    },
+    {
+      "id": "[\"test/built-ins/Temporal/ZonedDateTime/prototype/millisecond/branding.js\",\"strict\"]",
+      "path": "test/built-ins/Temporal/ZonedDateTime/prototype/millisecond/branding.js",
+      "variant": "strict",
+      "features": [
+        "Symbol",
+        "Temporal"
+      ],
+      "negative": null,
+      "status": "fail",
+      "missingFeatures": [
+        "Temporal"
+      ],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "threw",
+        "name": "ReferenceError",
+        "expected": false,
+        "message": "ReferenceError: 'Temporal' is not defined"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": "declared feature probe failed"
+    },
+    {
+      "id": "[\"test/built-ins/Temporal/ZonedDateTime/prototype/toStringTag/prop-desc.js\",\"strict\"]",
+      "path": "test/built-ins/Temporal/ZonedDateTime/prototype/toStringTag/prop-desc.js",
+      "variant": "strict",
+      "features": [
+        "Temporal"
+      ],
+      "negative": null,
+      "status": "fail",
+      "missingFeatures": [
+        "Temporal"
+      ],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "threw",
+        "name": "ReferenceError",
+        "expected": false,
+        "message": "ReferenceError: 'Temporal' is not defined"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": "declared feature probe failed"
+    },
+    {
+      "id": "[\"test/built-ins/TypedArray/prototype/slice/detached-buffer-speciesctor-get-species-custom-ctor-throws.js\",\"strict\"]",
+      "path": "test/built-ins/TypedArray/prototype/slice/detached-buffer-speciesctor-get-species-custom-ctor-throws.js",
+      "variant": "strict",
+      "features": [
+        "align-detached-buffer-semantics-with-web-reality",
+        "Symbol.species",
+        "TypedArray"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "align-detached-buffer-semantics-with-web-reality",
+        "Symbol.species",
+        "TypedArray"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/built-ins/TypedArrayConstructors/ctors-bigint/typedarray-arg/proto-from-ctor-realm.js\",\"strict\"]",
+      "path": "test/built-ins/TypedArrayConstructors/ctors-bigint/typedarray-arg/proto-from-ctor-realm.js",
+      "variant": "strict",
+      "status": "unsupported",
+      "reason": "unsupported $262.createRealm",
+      "features": [
+        "BigInt",
+        "cross-realm",
+        "Reflect",
+        "TypedArray"
+      ],
+      "negative": null
+    },
+    {
+      "id": "[\"test/language/expressions/class/dstr/gen-meth-ary-ptrn-elem-id-init-hole.js\",\"sloppy\"]",
+      "path": "test/language/expressions/class/dstr/gen-meth-ary-ptrn-elem-id-init-hole.js",
+      "variant": "sloppy",
+      "features": [
+        "generators",
+        "destructuring-binding"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "generators",
+        "destructuring-binding"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/expressions/class/dstr/private-gen-meth-static-ary-ptrn-rest-ary-rest.js\",\"sloppy\"]",
+      "path": "test/language/expressions/class/dstr/private-gen-meth-static-ary-ptrn-rest-ary-rest.js",
+      "variant": "sloppy",
+      "features": [
+        "class",
+        "class-static-methods-private",
+        "generators",
+        "destructuring-binding"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "class",
+        "class-static-methods-private",
+        "generators",
+        "destructuring-binding"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/expressions/compound-assignment/S11.13.2_A3.1_T8.js\",\"strict\"]",
+      "path": "test/language/expressions/compound-assignment/S11.13.2_A3.1_T8.js",
+      "variant": "strict",
+      "features": [],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/expressions/dynamic-import/syntax/invalid/nested-else-typeof-import-call-source-property.js\",\"strict\"]",
+      "path": "test/language/expressions/dynamic-import/syntax/invalid/nested-else-typeof-import-call-source-property.js",
+      "variant": "strict",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "source-phase-imports",
+        "dynamic-import"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/expressions/dynamic-import/syntax/valid/nested-with-script-code-valid.js\",\"sloppy\"]",
+      "path": "test/language/expressions/dynamic-import/syntax/valid/nested-with-script-code-valid.js",
+      "variant": "sloppy",
+      "features": [
+        "dynamic-import"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "dynamic-import"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 1,
+      "fixtureBytes": 141,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/expressions/logical-assignment/left-hand-side-private-reference-method-short-circuit-nullish.js\",\"sloppy\"]",
+      "path": "test/language/expressions/logical-assignment/left-hand-side-private-reference-method-short-circuit-nullish.js",
+      "variant": "sloppy",
+      "features": [
+        "class-fields-private",
+        "logical-assignment-operators"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "class-fields-private",
+        "logical-assignment-operators"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/expressions/new/spread-err-sngl-err-itr-get-get.js\",\"strict\"]",
+      "path": "test/language/expressions/new/spread-err-sngl-err-itr-get-get.js",
+      "variant": "strict",
+      "features": [
+        "Symbol.iterator"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "Symbol.iterator"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/identifiers/part-unicode-11.0.0.js\",\"sloppy\"]",
+      "path": "test/language/identifiers/part-unicode-11.0.0.js",
+      "variant": "sloppy",
+      "features": [],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/identifiers/start-unicode-5.2.0-class-escaped.js\",\"strict\"]",
+      "path": "test/language/identifiers/start-unicode-5.2.0-class-escaped.js",
+      "variant": "strict",
+      "features": [
+        "class",
+        "class-fields-private"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "class",
+        "class-fields-private"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/statements/async-generator/yield-star-getiter-async-returns-symbol-throw.js\",\"strict\"]",
+      "path": "test/language/statements/async-generator/yield-star-getiter-async-returns-symbol-throw.js",
+      "variant": "strict",
+      "features": [
+        "Symbol.iterator",
+        "Symbol.asyncIterator",
+        "async-iteration"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "Symbol.iterator",
+        "Symbol.asyncIterator",
+        "async-iteration"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [
+        "Test262:AsyncTestComplete"
+      ],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/statements/class/async-gen-method-static/await-as-identifier-reference.js\",\"strict\"]",
+      "path": "test/language/statements/class/async-gen-method-static/await-as-identifier-reference.js",
+      "variant": "strict",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "async-iteration"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/statements/class/dstr/private-meth-ary-ptrn-rest-id-elision.js\",\"strict\"]",
+      "path": "test/language/statements/class/dstr/private-meth-ary-ptrn-rest-id-elision.js",
+      "variant": "strict",
+      "features": [
+        "class",
+        "class-methods-private",
+        "destructuring-binding"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "class",
+        "class-methods-private",
+        "destructuring-binding"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/statements/class/elements/private-accessor-name/static-private-name-u2118.js\",\"sloppy\"]",
+      "path": "test/language/statements/class/elements/private-accessor-name/static-private-name-u2118.js",
+      "variant": "sloppy",
+      "features": [
+        "class",
+        "class-static-methods-private"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "class",
+        "class-static-methods-private"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/statements/class/elements/static-private-method-and-instance-method-brand-check.js\",\"strict\"]",
+      "path": "test/language/statements/class/elements/static-private-method-and-instance-method-brand-check.js",
+      "variant": "strict",
+      "features": [
+        "class-static-methods-private",
+        "class-methods-private",
+        "class"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "class-static-methods-private",
+        "class-methods-private",
+        "class"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/statements/class/private-static-getter-non-static-setter-early-error.js\",\"strict\"]",
+      "path": "test/language/statements/class/private-static-getter-non-static-setter-early-error.js",
+      "variant": "strict",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "class-static-methods-private",
+        "class-methods-private"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/statements/for-await-of/async-func-decl-dstr-obj-prop-identifier-resolution-trlng.js\",\"strict\"]",
+      "path": "test/language/statements/for-await-of/async-func-decl-dstr-obj-prop-identifier-resolution-trlng.js",
+      "variant": "strict",
+      "features": [
+        "destructuring-binding",
+        "async-iteration"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "destructuring-binding",
+        "async-iteration"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [
+        "Test262:AsyncTestComplete"
+      ],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/statements/for-await-of/async-gen-dstr-var-async-ary-ptrn-elem-obj-prop-id.js\",\"strict\"]",
+      "path": "test/language/statements/for-await-of/async-gen-dstr-var-async-ary-ptrn-elem-obj-prop-id.js",
+      "variant": "strict",
+      "features": [
+        "destructuring-binding",
+        "async-iteration"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "destructuring-binding",
+        "async-iteration"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [
+        "Test262:AsyncTestComplete"
+      ],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/statements/for-await-of/async-gen-dstr-var-obj-ptrn-empty.js\",\"sloppy\"]",
+      "path": "test/language/statements/for-await-of/async-gen-dstr-var-obj-ptrn-empty.js",
+      "variant": "sloppy",
+      "features": [
+        "destructuring-binding",
+        "async-iteration"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "destructuring-binding",
+        "async-iteration"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [
+        "Test262:AsyncTestComplete"
+      ],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/statements/for-of/dstr/array-rest-iter-rtrn-close.js\",\"sloppy\"]",
+      "path": "test/language/statements/for-of/dstr/array-rest-iter-rtrn-close.js",
+      "variant": "sloppy",
+      "features": [
+        "Symbol.iterator",
+        "generators",
+        "destructuring-binding"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "Symbol.iterator",
+        "generators",
+        "destructuring-binding"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/statements/let/dstr/ary-ptrn-rest-id-exhausted.js\",\"strict\"]",
+      "path": "test/language/statements/let/dstr/ary-ptrn-rest-id-exhausted.js",
+      "variant": "strict",
+      "features": [
+        "Symbol.iterator",
+        "destructuring-binding"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "Symbol.iterator",
+        "destructuring-binding"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/escaped-bang-041.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/escaped-bang-041.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/escaped-bang-u0021.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/escaped-bang-u0021.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/escaped-bang-u21.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/escaped-bang-u21.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/escaped-bang-x21.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/escaped-bang-x21.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/escaped-hash-043.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/escaped-hash-043.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/escaped-hash-u23.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/escaped-hash-u23.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/eval-indirect.js\",\"sloppy\"]",
+      "path": "test/language/comments/hashbang/eval-indirect.js",
+      "variant": "sloppy",
+      "features": [
+        "hashbang"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "hashbang"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/eval.js\",\"sloppy\"]",
+      "path": "test/language/comments/hashbang/eval.js",
+      "variant": "sloppy",
+      "features": [
+        "hashbang"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "hashbang"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/eval.js\",\"strict\"]",
+      "path": "test/language/comments/hashbang/eval.js",
+      "variant": "strict",
+      "features": [
+        "hashbang"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "hashbang"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/function-body.js\",\"sloppy\"]",
+      "path": "test/language/comments/hashbang/function-body.js",
+      "variant": "sloppy",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/function-body.js\",\"strict\"]",
+      "path": "test/language/comments/hashbang/function-body.js",
+      "variant": "strict",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/line-terminator-carriage-return.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/line-terminator-carriage-return.js",
+      "variant": "raw",
+      "features": [
+        "hashbang"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "hashbang"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "raw",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/line-terminator-paragraph-separator.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/line-terminator-paragraph-separator.js",
+      "variant": "raw",
+      "features": [
+        "hashbang"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "hashbang"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "raw",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/no-line-separator.js\",\"sloppy\"]",
+      "path": "test/language/comments/hashbang/no-line-separator.js",
+      "variant": "sloppy",
+      "features": [
+        "hashbang"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "hashbang"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/no-line-separator.js\",\"strict\"]",
+      "path": "test/language/comments/hashbang/no-line-separator.js",
+      "variant": "strict",
+      "features": [
+        "hashbang"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "hashbang"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/not-empty.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/not-empty.js",
+      "variant": "raw",
+      "features": [
+        "hashbang"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "hashbang"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "raw",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/preceding-directive-prologue-sc.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/preceding-directive-prologue-sc.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/preceding-directive-prologue.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/preceding-directive-prologue.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/preceding-empty-statement.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/preceding-empty-statement.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/preceding-line-comment.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/preceding-line-comment.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/preceding-multi-line-comment.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/preceding-multi-line-comment.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/preceding-whitespace.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/preceding-whitespace.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/statement-block.js\",\"sloppy\"]",
+      "path": "test/language/comments/hashbang/statement-block.js",
+      "variant": "sloppy",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/statement-block.js\",\"strict\"]",
+      "path": "test/language/comments/hashbang/statement-block.js",
+      "variant": "strict",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/escaped-hash-u0023.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/escaped-hash-u0023.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/escaped-hash-x23.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/escaped-hash-x23.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/escaped-hashbang.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/escaped-hashbang.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/eval-indirect.js\",\"strict\"]",
+      "path": "test/language/comments/hashbang/eval-indirect.js",
+      "variant": "strict",
+      "features": [
+        "hashbang"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "hashbang"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/function-constructor.js\",\"sloppy\"]",
+      "path": "test/language/comments/hashbang/function-constructor.js",
+      "variant": "sloppy",
+      "features": [
+        "hashbang"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "hashbang"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "sloppy",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/function-constructor.js\",\"strict\"]",
+      "path": "test/language/comments/hashbang/function-constructor.js",
+      "variant": "strict",
+      "features": [
+        "hashbang"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "hashbang"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "strict",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/line-terminator-line-separator.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/line-terminator-line-separator.js",
+      "variant": "raw",
+      "features": [
+        "hashbang"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "hashbang"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "raw",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/module.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/module.js",
+      "variant": "raw",
+      "features": [
+        "hashbang"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "hashbang"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "module",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/multi-line-comment.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/multi-line-comment.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/preceding-hashbang.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/preceding-hashbang.js",
+      "variant": "raw",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [
+        "hashbang"
+      ],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/comments/hashbang/use-strict.js\",\"raw\"]",
+      "path": "test/language/comments/hashbang/use-strict.js",
+      "variant": "raw",
+      "features": [
+        "hashbang"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "hashbang"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "raw",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/module-code/early-dup-top-function-async-generator.js\",\"module\"]",
+      "path": "test/language/module-code/early-dup-top-function-async-generator.js",
+      "variant": "module",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/module-code/instn-star-props-circular.js\",\"module\"]",
+      "path": "test/language/module-code/instn-star-props-circular.js",
+      "variant": "module",
+      "features": [],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 2,
+      "fixtureBytes": 430,
+      "refused": [],
+      "mode": "module",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/module-code/namespace/internals/get-str-found-uninit.js\",\"module\"]",
+      "path": "test/language/module-code/namespace/internals/get-str-found-uninit.js",
+      "variant": "module",
+      "features": [
+        "let"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "let"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "module",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/module-code/namespace/internals/super-set-to-tdz-binding-with-accessor.js\",\"module\"]",
+      "path": "test/language/module-code/namespace/internals/super-set-to-tdz-binding-with-accessor.js",
+      "variant": "module",
+      "features": [
+        "let"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "let"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "module",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/module-code/parse-err-decl-pos-import-if-if.js\",\"module\"]",
+      "path": "test/language/module-code/parse-err-decl-pos-import-if-if.js",
+      "variant": "module",
+      "status": "unsupported",
+      "reason": "requires independent parse stage observation",
+      "features": [],
+      "negative": {
+        "phase": "parse",
+        "type": "SyntaxError"
+      }
+    },
+    {
+      "id": "[\"test/language/module-code/top-level-await/module-import-unwrapped.js\",\"module\"]",
+      "path": "test/language/module-code/top-level-await/module-import-unwrapped.js",
+      "variant": "module",
+      "features": [
+        "top-level-await"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "top-level-await"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [
+        "Test262:AsyncTestComplete"
+      ],
+      "rejections": [],
+      "fixtureCount": 1,
+      "fixtureBytes": 295,
+      "refused": [],
+      "mode": "module",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/module-code/top-level-await/syntax/export-dflt-assign-expr-await-expr-new-expr.js\",\"module\"]",
+      "path": "test/language/module-code/top-level-await/syntax/export-dflt-assign-expr-await-expr-new-expr.js",
+      "variant": "module",
+      "features": [
+        "top-level-await",
+        "class"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "top-level-await",
+        "class"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "module",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/module-code/top-level-await/syntax/for-of-await-expr-nested.js\",\"module\"]",
+      "path": "test/language/module-code/top-level-await/syntax/for-of-await-expr-nested.js",
+      "variant": "module",
+      "features": [
+        "top-level-await"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "top-level-await"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "module",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/module-code/top-level-await/syntax/if-expr-await-expr-literal-number.js\",\"module\"]",
+      "path": "test/language/module-code/top-level-await/syntax/if-expr-await-expr-literal-number.js",
+      "variant": "module",
+      "features": [
+        "top-level-await"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "top-level-await"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "module",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/module-code/top-level-await/syntax/try-await-expr-array-literal.js\",\"module\"]",
+      "path": "test/language/module-code/top-level-await/syntax/try-await-expr-array-literal.js",
+      "variant": "module",
+      "features": [
+        "top-level-await"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "top-level-await"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "module",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/module-code/top-level-await/syntax/void-await-expr-null.js\",\"module\"]",
+      "path": "test/language/module-code/top-level-await/syntax/void-await-expr-null.js",
+      "variant": "module",
+      "features": [
+        "top-level-await"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "top-level-await"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "module",
+      "reason": null
+    },
+    {
+      "id": "[\"test/language/module-code/top-level-await/syntax/while-await-expr-nested.js\",\"module\"]",
+      "path": "test/language/module-code/top-level-await/syntax/while-await-expr-nested.js",
+      "variant": "module",
+      "features": [
+        "top-level-await"
+      ],
+      "negative": null,
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [
+        "top-level-await"
+      ],
+      "observed": {
+        "state": "ok"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "module",
+      "reason": null
+    },
+    {
+      "id": "[\"test/annexB/language/comments/single-line-html-close-first-line-1.js\",\"raw\"]",
+      "path": "test/annexB/language/comments/single-line-html-close-first-line-1.js",
+      "variant": "raw",
+      "features": [],
+      "negative": {
+        "phase": "runtime",
+        "type": "EvalError"
+      },
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "threw",
+        "name": "EvalError",
+        "expected": true,
+        "message": "EvalError: This is not in a comment"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "raw",
+      "reason": null
+    },
+    {
+      "id": "[\"test/annexB/language/comments/single-line-html-close-first-line-2.js\",\"raw\"]",
+      "path": "test/annexB/language/comments/single-line-html-close-first-line-2.js",
+      "variant": "raw",
+      "features": [],
+      "negative": {
+        "phase": "runtime",
+        "type": "EvalError"
+      },
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "threw",
+        "name": "EvalError",
+        "expected": true,
+        "message": "EvalError: This is not in a comment"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "raw",
+      "reason": null
+    },
+    {
+      "id": "[\"test/annexB/language/comments/single-line-html-close-first-line-3.js\",\"raw\"]",
+      "path": "test/annexB/language/comments/single-line-html-close-first-line-3.js",
+      "variant": "raw",
+      "features": [],
+      "negative": {
+        "phase": "runtime",
+        "type": "EvalError"
+      },
+      "status": "pass",
+      "missingFeatures": [],
+      "unprobedFeatures": [],
+      "observed": {
+        "state": "threw",
+        "name": "EvalError",
+        "expected": true,
+        "message": "EvalError: This is not in a comment"
+      },
+      "markers": [],
+      "rejections": [],
+      "fixtureCount": 0,
+      "fixtureBytes": 0,
+      "refused": [],
+      "mode": "raw",
+      "reason": null
+    }
+  ]
+}
