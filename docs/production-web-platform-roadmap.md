@@ -248,3 +248,13 @@ Reference: [WHATWG Fetch standard](https://fetch.spec.whatwg.org/).
   and 94 failing observed named subtests, 164 reference-matched passes.
   Full Node 340/340 and Rust 175/175 regressions passed. The broader
   conformance checklist remains open.
+
+- Eighth production increment: [window-launched classic worker coverage](production-wpt-window-workers.md).
+  All 11 formerly unsupported cases in the fixed DedicatedWorkerGlobalScope
+  directory can execute the genuine original parent/worker scripts. The
+  directory now has 9 pass, 3 fail, 2 timeout. The fixed 86-case matrix
+  gains 15 passing structured-clone message subtests (14 passing cases,
+  184 passing and 94 failing observed named subtests, 179 reference-matched
+  passes). MessageEvent branding, null transfer-list element handling and
+  ImageData clone timeouts are measured generic runtime gaps. Runtime
+  fingerprint unchanged; no full-platform coverage claim.

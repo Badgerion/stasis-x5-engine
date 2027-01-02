@@ -1,0 +1,152 @@
+{
+  "format": "stasis-wpt-reference-profile-v1",
+  "references": [
+    {
+      "assertion_rows": {
+        "ERROR": 189,
+        "FAIL": 62681,
+        "NOTRUN": 909,
+        "PASS": 2220107,
+        "PRECONDITION_FAILED": 401,
+        "TIMEOUT": 444
+      },
+      "browser_channel": "stable",
+      "browser_version": "159.0.8154.112",
+      "case_rows": {
+        "CRASH": 52,
+        "ERROR": 322,
+        "FAIL": 4371,
+        "OK": 95677,
+        "PASS": 28622,
+        "SKIP": 386,
+        "TIMEOUT": 468
+      },
+      "duplicate_assertion_rows": 0,
+      "duplicate_case_rows": 0,
+      "os": "linux",
+      "os_version": "22.04",
+      "product": "chrome",
+      "report_sha256": "29cbb464894437dcae4421a3e9687c139d8b4b585774c35412a77e5ed844e8c4",
+      "revision": "378208ebc46feee452369329e2c06599f1d27ac8",
+      "time_end": 1797569466324,
+      "time_start": 1797554340637,
+      "unique_cases": {
+        "CRASH": 52,
+        "ERROR": 322,
+        "FAIL": 4371,
+        "OK": 95677,
+        "PASS": 28622,
+        "SKIP": 386,
+        "TIMEOUT": 468
+      },
+      "unique_named_assertions": {
+        "ERROR": 189,
+        "FAIL": 62681,
+        "NOTRUN": 909,
+        "PASS": 2220107,
+        "PRECONDITION_FAILED": 401,
+        "TIMEOUT": 444
+      }
+    },
+    {
+      "assertion_rows": {
+        "ERROR": 188,
+        "FAIL": 101458,
+        "NOTRUN": 1272,
+        "PASS": 2169296,
+        "PRECONDITION_FAILED": 369,
+        "TIMEOUT": 683
+      },
+      "browser_channel": "stable",
+      "browser_version": "162.0.1",
+      "case_rows": {
+        "CRASH": 13,
+        "ERROR": 1284,
+        "FAIL": 6474,
+        "OK": 94629,
+        "PASS": 26470,
+        "PRECONDITION_FAILED": 1,
+        "SKIP": 320,
+        "TIMEOUT": 707
+      },
+      "duplicate_assertion_rows": 1,
+      "duplicate_case_rows": 0,
+      "os": "linux",
+      "os_version": "22.04",
+      "product": "firefox",
+      "report_sha256": "5da5c314b43474dcab81a32cd95138119caf8460c57e53bb3dd6d4bac3c0b70d",
+      "revision": "378208ebc46feee452369329e2c06599f1d27ac8",
+      "time_end": 1797569030775,
+      "time_start": 1797564687895,
+      "unique_cases": {
+        "CRASH": 13,
+        "ERROR": 1284,
+        "FAIL": 6474,
+        "OK": 94629,
+        "PASS": 26470,
+        "PRECONDITION_FAILED": 1,
+        "SKIP": 320,
+        "TIMEOUT": 707
+      },
+      "unique_named_assertions": {
+        "ERROR": 188,
+        "FAIL": 101457,
+        "NOTRUN": 1272,
+        "PASS": 2169296,
+        "PRECONDITION_FAILED": 369,
+        "TIMEOUT": 683
+      }
+    }
+  ],
+  "revision": "378208ebc46feee452369329e2c06599f1d27ac8",
+  "scope_note": "Reference reports only. Compare with pinned manifest and Stasis ledger separately; absent tests and unrun assertions are not passes.",
+  "shared_reference": {
+    "common_case_ids": 129898,
+    "common_cases_harness_ok_or_pass": 119724,
+    "common_named_assertion_ids": 2269894,
+    "common_whole_case_pass": 25335,
+    "per_product_nonoverlap": {
+      "chrome": {
+        "only_cases": 0,
+        "only_named_assertions": 14837
+      },
+      "firefox": {
+        "only_cases": 0,
+        "only_named_assertions": 3371
+      }
+    },
+    "shared_reference_passing_named_assertions": 2144324,
+    "status": "reference_intersection_available"
+  },
+  "stasis_comparison": {
+    "aligned_default_unique_testharness_named_total": 2082183,
+    "aligned_reference_verified_lower_bound": 8.59674677970188e-05,
+    "manifestSha256": "4bedcc446ad53617424bd0ddfb0a13128eb3343e15b21d2fac367172bd6344bc",
+    "manifest_case_total": 135659,
+    "named_outcomes": {
+      "error": 1480,
+      "fail": 84,
+      "pass": 179,
+      "timeout": 2,
+      "unmatched_or_ambiguous_manifest": 62141,
+      "unrun": 2080262,
+      "unsupported": 176
+    },
+    "raw_reference_verified_lower_bound": 8.347619109798706e-05,
+    "reference_shared_named_total": 2144324,
+    "scope_note": "Unrun and all failed outcomes stay in the denominator. Nondefault subsuites and unmatched/ambiguous URL variants are explicitly separated and retained in the raw bound. Whole-case and non-testharness conformance are separate.",
+    "stasis_case_counts": {
+      "error": 2,
+      "fail": 18,
+      "pass": 14,
+      "timeout": 2,
+      "unrun": 135573,
+      "unsupported": 50
+    },
+    "stasis_profile": "local-wpt-service-v4",
+    "stasis_runner_fingerprint": "fb5ef05348230de499b8edbd6f6f05dbccf86e19723f54d9bf16c2458ad1d996",
+    "stasis_runtime_fingerprint": "6bf01ce6d57e5d735e541d35367d902317ef92cc602667ccbd9671439c8a28e5",
+    "status": "diagnostic_lower_bound_not_release_score"
+  },
+  "stasis_pass_rate": null
+}

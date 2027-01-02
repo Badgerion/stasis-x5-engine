@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {serviceURL,serviceDocumentURL,serviceClassification,requestService,workerImportReferences,staticFramePlan,Prerequisite} from '../bench/conformance/wpt-service.mjs';
+import {serviceURL,serviceDocumentURL,serviceClassification,requestService,workerImportReferences,windowWorkerReferences,staticFramePlan,Prerequisite} from '../bench/conformance/wpt-service.mjs';
 test('WPT service transport accepts only named test domains and fixed HTTP(S) ports',async()=>{
  assert.equal(serviceURL('https://www1.not-web-platform.test:8443/a?b=1#x').href,'https://www1.not-web-platform.test:8443/a?b=1');
  for(const url of ['http://127.0.0.1:8000/','https://web-platform.test.evil.example:8443/','http://web-platform.test:80/','https://user@web-platform.test:8443/','file:///etc/passwd','http://web-platform.test:8443/']){
@@ -46,3 +46,10 @@ test('static frame plans admit only HTTPS cross-origin or opaque frames without 
  for(const html of ['<iframe src="child.html"></iframe>','<iframe srcdoc="x"></iframe>','<iframe sandbox="allow-scripts allow-same-origin" srcdoc="x"></iframe>','<iframe src="https://outside.example/"></iframe>','<iframe sandbox src="http://web-platform.test:8000/a"></iframe>','<iframe sandbox src="child.html?pipe=header(X,yes)"></iframe>','<iframe sandbox="allow-popups" src="child.html"></iframe>','<base href="https://web-platform.test:8443/"><iframe sandbox src="child.html"></iframe>'])
   assert.throws(()=>staticFramePlan(html,base),Prerequisite,html);
 });
+
+ test('window worker capture accepts explicit classic launches but refuses dynamic references',()=>{
+ assert.deepEqual(windowWorkerReferences(`/* new Worker(ignored) */ const x=new Worker("a.js"); const y=new Worker('b.js');`),['a.js','b.js']);
+ assert.deepEqual(windowWorkerReferences('const description="new Worker(ignored)";'),[]);
+ for(const code of ['new Worker(name)','new Worker("a.js", {type:"module"})','new window.Worker("a.js")','const W=Worker;new W("a.js")','new self["Worker"]("a.js")','new Worker("a\\u002ejs")','new Worker(`a.js`)'])assert.throws(()=>windowWorkerReferences(code),Prerequisite,code);
+ assert.deepEqual(workerImportReferences('/* importScripts(variable) */ importScripts("a.js", "b.js")'),['a.js','b.js']);
+ });
