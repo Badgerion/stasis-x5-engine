@@ -126,7 +126,8 @@ export function staticFramePlan(html,base){
   return {inline:false,url:target.href};
  });
 }
-export async function windowServiceTests(c,root,source,mode='service-window'){
+export async function windowServiceTests(c,root,source,mode='service-window',{harnessOutput='default'}={}){
+ if(!['default','off'].includes(harnessOutput))throw Error('Invalid harness output mode');
  const url=serviceDocumentURL(c),ca=fs.readFileSync(root+'/tools/certs/cacert.pem');
  const log=[];let bytes=0,e=null,frameInfo=null,workerInfo=null;
  async function get(target,options={}){
@@ -293,7 +294,12 @@ export async function windowServiceTests(c,root,source,mode='service-window'){
   const result=e.runScripts([{kind:'classic',src,code}],url);
   if(result.length!==1||result[0].status!=='ok')throw Error('script execution failed: '+JSON.stringify(result));
   if(src.endsWith('/resources/testharness.js')){
-   e.eval("globalThis.__wptServiceResult=null;add_completion_callback((tests,status)=>{__wptServiceResult={tests:tests.map(t=>({name:t.name,status:t.status,message:t.message})),status:status.status,message:status.message};});true");attached=true;
+   // Public upstream setup property: disables visual output and per-call
+   // assertion recording, never assertion evaluation. Apply only to the
+   // original top-level window harness, before author scripts; a test's
+   // later setup call may choose its own output mode.
+   if(harnessOutput==='off')e.eval('setup({output:false});true');
+   e.eval("globalThis.__wptServiceResult=null;add_completion_callback((tests,status,asserts)=>{__wptServiceResult={tests:tests.map(t=>({name:t.name,status:t.status,message:t.message})),status:status.status,message:status.message,harnessAssertRecordCount:Array.isArray(asserts)?asserts.length:null};});true");attached=true;
   }
  }
  if(!attached)throw new Prerequisite('official harness not attached');

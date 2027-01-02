@@ -1,0 +1,45 @@
+{
+  "format": "stasis-wpt-output-mode-comparison-v1",
+  "upstream": "378208ebc46feee452369329e2c06599f1d27ac8",
+  "manifestSha256": "4bedcc446ad53617424bd0ddfb0a13128eb3343e15b21d2fac367172bd6344bc",
+  "manifestVersion": 9,
+  "runtimeFingerprint": "c7819f81e01a68d5ba7d7e5463081a9feee27e6ff45bf1a7684efb5098e632c7",
+  "runnerFingerprint": "5d1ce0d14c7e01fe2d1716bde683f959c2bde58e00a609f340865b9451ecf68e",
+  "guestSha256": "2e44a092d11825633f19f393604de1118fc256f85ce322e9c355e19d0aee1f25",
+  "guestBootstrapSha256": "c5b4dec3a466aeee657e687c5f912ceace88d2c35df72cee7e2aaa4981017a7a",
+  "platform": "linux",
+  "arch": "x64",
+  "node": "v24.24.0",
+  "manifestCaseTotal": 135659,
+  "comparedCases": 14,
+  "identicalCaseAndNamedStatuses": 13,
+  "identicalCaseAndNamedVerdicts": 13,
+  "changes": [
+    {
+      "id": "[\"testharness\",\"workers/interfaces/DedicatedWorkerGlobalScope/postMessage/imagedata-cloned-canvas-in-array.html\",\"workers/interfaces/DedicatedWorkerGlobalScope/postMessage/imagedata-cloned-canvas-in-array.html\"]",
+      "sameStatus": false,
+      "defaultStatus": "timeout",
+      "headlessStatus": "pass",
+      "defaultVerdict": null,
+      "headlessVerdict": {
+        "status": 0,
+        "message": null,
+        "tests": [
+          {
+            "name": "posting an imagedata (from a cloned canvas) in an array",
+            "status": 0,
+            "message": null
+          }
+        ]
+      },
+      "defaultReason": "child wall deadline",
+      "headlessReason": null
+    }
+  ],
+  "recordCounts": {
+    "comparableRecordCases": 13,
+    "default": 41,
+    "headless": 0
+  },
+  "scope": "Harness assert records are diagnostics, not named subtest counts; unrun cases remain outside this comparison."
+}

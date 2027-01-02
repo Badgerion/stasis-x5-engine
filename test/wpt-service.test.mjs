@@ -29,6 +29,16 @@ test('merger refuses reports with mixed adapter profiles even if fingerprints ma
   for(const [n,v] of [['inv',inv],['a',{...common,profile:'bounded-source-v1'}],['b',{...common,profile:'local-wpt-service-v1'}]])writeFileSync(join(d,n),JSON.stringify(v));
   const p=spawnSync(process.execPath,['bench/conformance/wpt-merge.mjs',join(d,'inv'),join(d,'out'),join(d,'a'),join(d,'b')],{encoding:'utf8'});
   assert.notEqual(p.status,0);assert.match(p.stderr,/Mixed runtime\/report identity: profile/);
+  writeFileSync(join(d,'a'),JSON.stringify({...common,profile:'local-wpt-service-v4',harnessOutput:'default'}));
+  writeFileSync(join(d,'b'),JSON.stringify({...common,profile:'local-wpt-service-v4-headless-output-v1',harnessOutput:'off'}));
+  const mixed=spawnSync(process.execPath,['bench/conformance/wpt-merge.mjs',join(d,'inv'),join(d,'out'),join(d,'a'),join(d,'b')],{encoding:'utf8'});
+  assert.notEqual(mixed.status,0);assert.match(mixed.stderr,/Mixed runtime\/report identity: profile/);
+  writeFileSync(join(d,'a'),JSON.stringify({...common,profile:'local-wpt-service-v4-headless-output-v1'}));
+  const missing=spawnSync(process.execPath,['bench/conformance/wpt-merge.mjs',join(d,'inv'),join(d,'out'),join(d,'a')],{encoding:'utf8'});
+  assert.notEqual(missing.status,0);assert.match(missing.stderr,/Invalid harness output\/profile identity/);
+  writeFileSync(join(d,'a'),JSON.stringify({...common,profile:'local-wpt-service-v4-headless-output-v1',harnessOutput:'off'}));
+  const valid=spawnSync(process.execPath,['bench/conformance/wpt-merge.mjs',join(d,'inv'),join(d,'out'),join(d,'a')],{encoding:'utf8'});
+  assert.equal(valid.status,0,valid.stderr);assert.equal(JSON.parse((await import('node:fs')).readFileSync(join(d,'out'),'utf8')).harnessOutput,'off');
  }finally{rmSync(d,{recursive:true,force:true})}
 });
 
@@ -53,3 +63,17 @@ test('static frame plans admit only HTTPS cross-origin or opaque frames without 
  for(const code of ['new Worker(name)','new Worker("a.js", {type:"module"})','new window.Worker("a.js")','const W=Worker;new W("a.js")','new self["Worker"]("a.js")','new Worker("a\\u002ejs")','new Worker(`a.js`)'])assert.throws(()=>windowWorkerReferences(code),Prerequisite,code);
  assert.deepEqual(workerImportReferences('/* importScripts(variable) */ importScripts("a.js", "b.js")'),['a.js','b.js']);
  });
+
+test('output comparison preserves failures, compares only equal case identities, and keeps call records separate',async()=>{
+ const {compareOutputModes}=await import('../bench/conformance/wpt-output-comparison.mjs');
+ const f='a'.repeat(64),identity={upstream:'p',manifestSha256:'m',manifestVersion:9,runtimeFingerprint:f,runnerFingerprint:f,guestSha256:f,guestBootstrapSha256:f,node:process.version,platform:process.platform,arch:process.arch,counts:{total:10}};
+ const test={name:'intentional failure',status:1,message:'failed'};
+ const full={...identity,profile:'local-wpt-service-v4',harnessOutput:'default',results:[{id:'one',status:'fail',report:{status:0,tests:[test],harnessAssertRecordCount:50}},{id:'two',status:'timeout'}]};
+ const off={...identity,profile:'local-wpt-service-v4-headless-output-v1',harnessOutput:'off',results:[{id:'one',status:'fail',report:{status:0,tests:[test],harnessAssertRecordCount:0}},{id:'two',status:'pass',report:{status:0,tests:[{name:'done',status:0}]}}]};
+ const report=compareOutputModes(full,off);
+ assert.equal(report.manifestCaseTotal,10);assert.equal(report.comparedCases,2);assert.equal(report.identicalCaseAndNamedVerdicts,1);assert.equal(report.identicalCaseAndNamedStatuses,1);
+ assert.equal(report.changes[0].id,'two');assert.deepEqual(report.recordCounts,{comparableRecordCases:1,default:50,headless:0});
+ assert.throws(()=>compareOutputModes(full,{...off,results:off.results.slice(0,1)}),/case IDs differ/);
+ assert.throws(()=>compareOutputModes(full,{...off,runtimeFingerprint:'b'.repeat(64)}),/identity mismatch/);
+ assert.throws(()=>compareOutputModes(full,full),/paired explicit/);
+});
